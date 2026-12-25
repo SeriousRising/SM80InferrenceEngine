@@ -6,7 +6,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use crate::qwen38_27b::config::{ShardedSafetensors, TensorMeta};
+use crate::engine_util::{json_bool, json_f32, json_usize, parse_eos_ids};
+
+pub use crate::qwen38_27b::config::ShardedSafetensors;
 
 pub const DEFAULT_VOCAB_SIZE: usize = 202_048;
 pub const DEFAULT_HIDDEN_SIZE: usize = 6_656;
@@ -178,35 +180,8 @@ pub struct MuseFootprint {
     pub max_context: usize,
 }
 
-fn json_usize(obj: &Value, key: &str) -> Option<usize> {
-    obj.get(key).and_then(|v| v.as_u64()).map(|n| n as usize)
-}
-
 fn json_i32(obj: &Value, key: &str) -> Option<i32> {
     obj.get(key).and_then(|v| v.as_i64()).and_then(|n| i32::try_from(n).ok())
-}
-
-fn json_f32(obj: &Value, key: &str) -> Option<f32> {
-    obj.get(key).and_then(|v| v.as_f64()).map(|n| n as f32)
-}
-
-fn json_bool(obj: &Value, key: &str) -> Option<bool> {
-    obj.get(key).and_then(|v| v.as_bool())
-}
-
-fn parse_eos_ids(val: Option<&Value>) -> Vec<i32> {
-    match val {
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .and_then(|v| i32::try_from(v).ok())
-            .into_iter()
-            .collect(),
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 impl MuseGlimmerConfig {

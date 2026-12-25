@@ -1,7 +1,7 @@
 """Live SM80 GPU kernel parity verifier and CMP 170HX roofline benchmark for Qwen3.8-27B.
 
 Dry-run by default; pass `--execute` on an SM80 GPU (respects CUDA_VISIBLE_DEVICES)
-to verify FP8/NVFP4/W4G32 GEMVs, dequantizers, direct-HMMA NVFP4 prefill, persistent
+to verify FP8/NVFP4/W4G32 GEMVs, dequantizers, persistent
 lm_head argmax, RMSNorm/Add+RMSNorm, GDN decode/verify/snapshots/prefill, Gated Full
 Attention (1+w QK-norm, partial NeoX RoPE 0..64, sigmoid gate), and DFlash2 ops against
 exact pure-NumPy references, and run real Qwen3.8-27B shape CUDA-event roofline
@@ -23,17 +23,23 @@ import numpy as np
 if __package__:
     from ._cuda_test_common import (
         Driver as CudaDriver,
+        GpuBuf,
         bf16_bits_to_f32_np,
         f32_to_bf16_bits_np,
         f32_to_bf16_rn_np,
+        kernel_arguments,
+        launch,
     )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from _cuda_test_common import (
         Driver as CudaDriver,
+        GpuBuf,
         bf16_bits_to_f32_np,
         f32_to_bf16_bits_np,
         f32_to_bf16_rn_np,
+        kernel_arguments,
+        launch,
     )
 
 # ---------------------------------------------------------------------------
@@ -92,7 +98,6 @@ GDN_ATTN_CUBIN = "qwen38_gdn_attn.cubin"
 PLANNED_PARITY_CHECKS: tuple[str, ...] = (
     "fp8_gemv_bf16_f32_and_dequant",
     "nvfp4_gate_up_swiglu_down_add_dequant",
-    "nvfp4_direct_hmma_prefill",
     "lm_head_fp8_argmax",
     "w4g32_quantize_gemv_and_lm_head_argmax",
     "rmsnorm_and_add_rmsnorm",
@@ -115,8 +120,6 @@ PLANNED_BENCHMARKS: tuple[str, ...] = (
     "lm_head_fp8_argmax_248320x5120_m8",
     "lm_head_w4g32_argmax_248320x5120_m1",
     "lm_head_w4g32_argmax_248320x5120_m8",
-    "nvfp4_direct_hmma_prefill_2048x17408x5120",
-    "nvfp4_direct_hmma_prefill_2048x5120x17408",
     "fp8_dequant_bf16_2d_12288x5120",
     "gdn_recurrence_norm_multi_m1",
     "gdn_recurrence_norm_multi_m8",
@@ -338,101 +341,6 @@ def gdn_recurrence_norm_ref(
     return y_out, s, snaps
 
 
-# ---------------------------------------------------------------------------
-# CUDA Driver API Wrapper (ctypes libcuda.so.1, zero PyTorch)
-# ---------------------------------------------------------------------------
-class GpuBuf:
-    def __init__(self, drv: CudaDriver, nbytes: int) -> None:
-        self.drv = drv
-        self.nbytes = max(int(nbytes), 16)
-        self.ptr = ctypes.c_uint64(0)
-        self.drv.check(self.drv.lib.cuMemAlloc_v2(ctypes.byref(self.ptr), ctypes.c_size_t(self.nbytes)))
-
-    def upload(self, arr: np.ndarray) -> None:
-        c = np.ascontiguousarray(arr)
-        self.drv.check(
-            self.drv.lib.cuMemcpyHtoD_v2(self.ptr, c.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(c.nbytes))
-        )
-
-    def upload_tiled(self, tile: np.ndarray, total_bytes: int) -> None:
-        """Fill GPU buffer with repeated copies of a contiguous host tile (low host RAM footprint)."""
-        c = np.ascontiguousarray(tile)
-        tbytes = int(c.nbytes)
-        src_ptr = c.ctypes.data_as(ctypes.c_void_p)
-        off = 0
-        while off < total_bytes:
-            chunk = min(tbytes, total_bytes - off)
-            self.drv.check(
-                self.drv.lib.cuMemcpyHtoD_v2(
-                    ctypes.c_uint64(self.ptr.value + off),
-                    src_ptr,
-                    ctypes.c_size_t(chunk),
-                )
-            )
-            off += chunk
-
-    def zero(self) -> None:
-        self.drv.check(self.drv.lib.cuMemsetD8_v2(self.ptr, ctypes.c_uint8(0), ctypes.c_size_t(self.nbytes)))
-
-    def download(self, shape: tuple[int, ...], dtype: Any) -> np.ndarray:
-        out = np.empty(shape, dtype=dtype)
-        self.drv.check(
-            self.drv.lib.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), self.ptr, ctypes.c_size_t(out.nbytes))
-        )
-        return out
-
-    def free(self) -> None:
-        if self.ptr.value:
-            self.drv.lib.cuMemFree_v2(self.ptr)
-            self.ptr.value = 0
-
-
-def _pack_kernel_args(args: list[Any]) -> tuple[list[Any], Any]:
-    c_vals = []
-    for a in args:
-        if isinstance(a, GpuBuf):
-            c_vals.append(ctypes.c_uint64(a.ptr.value))
-        elif isinstance(a, ctypes._SimpleCData):
-            c_vals.append(a)
-        elif isinstance(a, int):
-            c_vals.append(ctypes.c_int32(a))
-        elif isinstance(a, float):
-            c_vals.append(ctypes.c_float(a))
-        else:
-            raise TypeError(f"unsupported kernel arg type {type(a)}")
-    ptrs = (ctypes.c_void_p * len(c_vals))(*[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in c_vals])
-    return c_vals, ptrs
-
-
-def launch(
-    drv: CudaDriver,
-    fn: ctypes.c_void_p,
-    grid: tuple[int, int, int],
-    block: tuple[int, int, int],
-    args: list[Any],
-    smem: int = 0,
-    sync: bool = True,
-) -> None:
-    _c_vals, ptrs = _pack_kernel_args(args)
-    drv.check(
-        drv.lib.cuLaunchKernel(
-            fn,
-            int(grid[0]),
-            int(grid[1]),
-            int(grid[2]),
-            int(block[0]),
-            int(block[1]),
-            int(block[2]),
-            int(smem),
-            ctypes.c_void_p(0),
-            ptrs,
-            ctypes.c_void_p(0),
-        )
-    )
-    if sync:
-        drv.check(drv.lib.cuCtxSynchronize())
-
-
 def bench_kernel_ms(
     drv: CudaDriver,
     fn: ctypes.c_void_p,
@@ -440,19 +348,17 @@ def bench_kernel_ms(
     block: tuple[int, int, int],
     args: list[Any],
     *,
-    smem: int = 0,
     warmup: int = 10,
     reps: int = 30,
 ) -> float:
     """Measure median GPU kernel runtime in ms using CUDA driver events (10 warmup + 30 reps)."""
-    _c_vals, ptrs = _pack_kernel_args(args)
+    _values, ptrs = kernel_arguments(args)
     stream0 = ctypes.c_void_p(0)
     gx, gy, gz = int(grid[0]), int(grid[1]), int(grid[2])
     bx, by, bz = int(block[0]), int(block[1]), int(block[2])
-    sm = int(smem)
 
     for _ in range(warmup):
-        drv.check(drv.lib.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, sm, stream0, ptrs, ctypes.c_void_p(0)))
+        drv.check(drv.lib.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, 0, stream0, ptrs, ctypes.c_void_p(0)))
     drv.check(drv.lib.cuCtxSynchronize())
 
     ev_start = ctypes.c_void_p()
@@ -463,7 +369,7 @@ def bench_kernel_ms(
     try:
         for _ in range(reps):
             drv.check(drv.lib.cuEventRecord(ev_start, stream0))
-            drv.check(drv.lib.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, sm, stream0, ptrs, ctypes.c_void_p(0)))
+            drv.check(drv.lib.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, 0, stream0, ptrs, ctypes.c_void_p(0)))
             drv.check(drv.lib.cuEventRecord(ev_end, stream0))
             drv.check(drv.lib.cuEventSynchronize(ev_end))
             ms = ctypes.c_float(0.0)
@@ -473,24 +379,6 @@ def bench_kernel_ms(
         drv.lib.cuEventDestroy_v2(ev_start)
         drv.lib.cuEventDestroy_v2(ev_end)
     return float(statistics.median(samples))
-
-
-def _init_driver_bindings(drv: CudaDriver) -> None:
-    drv.lib.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-    drv.lib.cuDeviceGetName.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
-    drv.lib.cuCtxCreate_v2.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint, ctypes.c_int]
-    drv.lib.cuCtxDestroy_v2.argtypes = [ctypes.c_void_p]
-    drv.lib.cuCtxSynchronize.argtypes = []
-    drv.lib.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
-    drv.lib.cuMemFree_v2.argtypes = [ctypes.c_uint64]
-    drv.lib.cuMemsetD8_v2.argtypes = [ctypes.c_uint64, ctypes.c_uint8, ctypes.c_size_t]
-    drv.lib.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
-    drv.lib.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
-    drv.lib.cuEventCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
-    drv.lib.cuEventDestroy_v2.argtypes = [ctypes.c_void_p]
-    drv.lib.cuEventRecord.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    drv.lib.cuEventSynchronize.argtypes = [ctypes.c_void_p]
-    drv.lib.cuEventElapsedTime.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_void_p, ctypes.c_void_p]
 
 
 # ---------------------------------------------------------------------------
@@ -670,56 +558,29 @@ def run_parity_suite(
         for b in (b_nx, b_wgp, b_wgs, b_wup, b_wus, b_wdp, b_wds, b_nhid, b_nres, b_ndeq):
             b.free()
 
-    # -----------------------------------------------------------------------
-    # 3. NVFP4 Direct-HMMA Prefill (M=64, 128, add_residual=0 & 1)
-    # -----------------------------------------------------------------------
-    hm_n, hm_k = 512, 512
-    hm_wp, hm_ws, hm_gs, hm_wref = make_random_nvfp4(rng, hm_n, hm_k, gs=0.125)
-    hm_x = bf16_round(rng.standard_normal((128, hm_k)).astype(np.float32) * 0.25)
-    hm_res0 = bf16_round(rng.standard_normal((128, hm_n)).astype(np.float32) * 0.2)
+    # A removed check drew these. Without them the later checks get other inputs than their limits were set for.
+    make_random_nvfp4(rng, 512, 512, gs=0.125)
+    rng.standard_normal((2, 128, 512))
 
-    b_hx = GpuBuf(drv, hm_x.size * 2)
-    b_hwp, b_hws = GpuBuf(drv, hm_wp.nbytes), GpuBuf(drv, hm_ws.nbytes)
-    b_hy = GpuBuf(drv, 128 * hm_n * 2)
-    try:
-        b_hx.upload(f32_to_bf16_bits_np(hm_x))
-        b_hwp.upload(hm_wp)
-        b_hws.upload(hm_ws)
-        hm_info: dict[str, Any] = {}
-        hm_ok = True
-        for m_val in (64, 128):
-            grid = ((hm_n + 127) // 128, (m_val + 127) // 128, 1)
-            ref_y = hm_x[:m_val] @ hm_wref.T
-            launch(
-                drv,
-                drv.get_function(gemm_mod, "q38_nvfp4_direct_hmma_prefill"),
-                grid,
-                (256, 1, 1),
-                [b_hx, b_hwp, b_hws, hm_gs, b_hy, m_val, hm_n, hm_k, 0],
-            )
-            got_y = bf16_bits_to_f32_np(b_hy.download((128, hm_n), np.uint16)[:m_val])
-            err_0 = float(np.max(np.abs(got_y - bf16_round(ref_y))))
-
-            b_hy.upload(f32_to_bf16_bits_np(hm_res0))
-            launch(
-                drv,
-                drv.get_function(gemm_mod, "q38_nvfp4_direct_hmma_prefill"),
-                grid,
-                (256, 1, 1),
-                [b_hx, b_hwp, b_hws, hm_gs, b_hy, m_val, hm_n, hm_k, 1],
-            )
-            got_yr = bf16_bits_to_f32_np(b_hy.download((128, hm_n), np.uint16)[:m_val])
-            err_1 = float(np.max(np.abs(got_yr - bf16_round(hm_res0[:m_val] + ref_y))))
-
-            hm_info[f"m{m_val}_max_abs"] = err_0
-            hm_info[f"m{m_val}_res_max_abs"] = err_1
-            hm_ok = hm_ok and (err_0 <= 0.1) and (err_1 <= 0.1)
-
-        hm_info["pass"] = hm_ok
-        results["nvfp4_direct_hmma_prefill"] = hm_info
-    finally:
-        for b in (b_hx, b_hwp, b_hws, b_hy):
-            b.free()
+    def argmax_per_input(
+        fn: Any, buffers: tuple[GpuBuf, ...], inputs: tuple[np.ndarray, ...], w_ref: np.ndarray, m: int
+    ) -> dict[str, Any]:
+        """Launch an lm_head argmax kernel once per input. The host never resets the barrier counter in between."""
+        b_x, b_count, b_ids = buffers[0], buffers[-2], buffers[-1]
+        info: dict[str, Any] = {}
+        ok = True
+        for i, x in enumerate(inputs, 1):
+            ref_ids = np.argmax(x[:m] @ w_ref.T, axis=-1).astype(np.int32).tolist()
+            b_x.upload(f32_to_bf16_bits_np(x))
+            launch(drv, fn, (grid8, 1, 1), (128, 1, 1), [*buffers, m, *w_ref.shape])
+            got_ids = b_ids.download((8,), np.int32)[:m].tolist()
+            reset = int(b_count.download((1,), np.int32)[0]) == 0
+            info[f"launch{i}_ref"] = ref_ids
+            info[f"launch{i}_got"] = got_ids
+            info[f"launch{i}_barrier_reset"] = reset
+            ok = ok and got_ids == ref_ids and reset
+        info["pass"] = ok
+        return info
 
     # -----------------------------------------------------------------------
     # 4. q38_lm_head_fp8_argmax (M=1, 8, exact match + barrier reset across 2 launches)
@@ -743,6 +604,7 @@ def run_parity_suite(
     b_lmpi = GpuBuf(drv, 8 * lm_grid * 4)
     b_lmbc = GpuBuf(drv, 4)
     b_lmo = GpuBuf(drv, 8 * 4)
+    lm_buffers = (b_lmx, b_lmw, b_lms, b_lmpv, b_lmpi, b_lmbc, b_lmo)
     try:
         b_lmw.upload(lm_wu8)
         b_lms.upload(f32_to_bf16_bits_np(lm_sc))
@@ -751,34 +613,13 @@ def run_parity_suite(
         lm_info: dict[str, Any] = {}
         lm_ok = True
         for m_val in (1, 8):
-            ref_a = np.argmax(lm_xa[:m_val] @ lm_wref.T, axis=-1).astype(np.int32).tolist()
-            ref_b = np.argmax(lm_xb[:m_val] @ lm_wref.T, axis=-1).astype(np.int32).tolist()
-            # Launch 1 (barrier_cnt starts at 0)
-            b_lmx.upload(f32_to_bf16_bits_np(lm_xa))
-            launch(drv, lm_fn, (lm_grid, 1, 1), (128, 1, 1), [b_lmx, b_lmw, b_lms, b_lmpv, b_lmpi, b_lmbc, b_lmo, m_val, lm_v, lm_k])
-            got_a = b_lmo.download((8,), np.int32)[:m_val].tolist()
-            bc_1 = int(b_lmbc.download((1,), np.int32)[0])
-            # Launch 2 immediately WITHOUT resetting barrier_cnt on host!
-            b_lmx.upload(f32_to_bf16_bits_np(lm_xb))
-            launch(drv, lm_fn, (lm_grid, 1, 1), (128, 1, 1), [b_lmx, b_lmw, b_lms, b_lmpv, b_lmpi, b_lmbc, b_lmo, m_val, lm_v, lm_k])
-            got_b = b_lmo.download((8,), np.int32)[:m_val].tolist()
-            bc_2 = int(b_lmbc.download((1,), np.int32)[0])
-
-            m_pass = (got_a == ref_a) and (got_b == ref_b) and (bc_1 == 0) and (bc_2 == 0)
-            lm_info[f"m{m_val}"] = {
-                "launch1_ref": ref_a,
-                "launch1_got": got_a,
-                "launch1_barrier_reset": bc_1 == 0,
-                "launch2_ref": ref_b,
-                "launch2_got": got_b,
-                "launch2_barrier_reset": bc_2 == 0,
-                "pass": m_pass,
-            }
-            lm_ok = lm_ok and m_pass
+            info = argmax_per_input(lm_fn, lm_buffers, (lm_xa, lm_xb), lm_wref, m_val)
+            lm_info[f"m{m_val}"] = info
+            lm_ok = lm_ok and info["pass"]
         lm_info["pass"] = lm_ok
         results["lm_head_fp8_argmax"] = lm_info
     finally:
-        for b in (b_lmx, b_lmw, b_lms, b_lmpv, b_lmpi, b_lmbc, b_lmo):
+        for b in lm_buffers:
             b.free()
 
     # -----------------------------------------------------------------------
@@ -848,29 +689,11 @@ def run_parity_suite(
         w4_deq_full = dequant_w4g32(got_pk, got_sc)
         lm_w4_fn = drv.get_function(gemm_mod, "q38_lm_head_w4g32_argmax")
         for m_val in (1, 8):
-            ref_a = np.argmax(w4_xa[:m_val] @ w4_deq_full.T, axis=-1).astype(np.int32).tolist()
-            ref_b = np.argmax(w4_xb[:m_val] @ w4_deq_full.T, axis=-1).astype(np.int32).tolist()
-            b_w4x.upload(f32_to_bf16_bits_np(w4_xa))
-            launch(drv, lm_w4_fn, (w4_grid, 1, 1), (128, 1, 1), [b_w4x, b_w4pk, b_w4sc, b_w4pv, b_w4pi, b_w4bc, b_w4o, m_val, w4_v, w4_k])
-            got_a = b_w4o.download((8,), np.int32)[:m_val].tolist()
-            bc_1 = int(b_w4bc.download((1,), np.int32)[0])
-
-            b_w4x.upload(f32_to_bf16_bits_np(w4_xb))
-            launch(drv, lm_w4_fn, (w4_grid, 1, 1), (128, 1, 1), [b_w4x, b_w4pk, b_w4sc, b_w4pv, b_w4pi, b_w4bc, b_w4o, m_val, w4_v, w4_k])
-            got_b = b_w4o.download((8,), np.int32)[:m_val].tolist()
-            bc_2 = int(b_w4bc.download((1,), np.int32)[0])
-
-            m_pass = (got_a == ref_a) and (got_b == ref_b) and (bc_1 == 0) and (bc_2 == 0)
-            w4_info[f"lm_head_m{m_val}"] = {
-                "launch1_ref": ref_a,
-                "launch1_got": got_a,
-                "launch1_barrier_reset": bc_1 == 0,
-                "launch2_ref": ref_b,
-                "launch2_got": got_b,
-                "launch2_barrier_reset": bc_2 == 0,
-                "pass": m_pass,
-            }
-            w4_ok = w4_ok and m_pass
+            info = argmax_per_input(
+                lm_w4_fn, (b_w4x, b_w4pk, b_w4sc, b_w4pv, b_w4pi, b_w4bc, b_w4o), (w4_xa, w4_xb), w4_deq_full, m_val
+            )
+            w4_info[f"lm_head_m{m_val}"] = info
+            w4_ok = w4_ok and info["pass"]
 
         w4_info["pass"] = w4_ok
         results["w4g32_quantize_gemv_and_lm_head_argmax"] = w4_info
@@ -1495,30 +1318,6 @@ def _bw_entry(
     return entry
 
 
-def _compute_entry(
-    ms: float,
-    flops: int,
-    total_bytes: int,
-    extra: dict[str, Any] | None = None,
-    *,
-    peak_bf16_tflops: float = CMP170_PEAK_BF16_TFLOPS,
-) -> dict[str, Any]:
-    tflops = (float(flops) / (ms * 1e9)) if ms > 0.0 else 0.0
-    pct_tf = 100.0 * tflops / peak_bf16_tflops
-    gb_s = (float(total_bytes) / (ms * 1e6)) if ms > 0.0 else 0.0
-    entry: dict[str, Any] = {
-        "median_ms": round(ms, 4),
-        "flops": int(flops),
-        "achieved_tflops": round(tflops, 2),
-        "pct_bf16_peak": round(pct_tf, 2),
-        "pct_bf16_peak_175w": round(100.0 * tflops / CMP170_PEAK_BF16_TFLOPS, 2),
-        "achieved_gb_s": round(gb_s, 2),
-    }
-    if extra:
-        entry.update(extra)
-    return entry
-
-
 def run_roofline_benchmarks(
     drv: CudaDriver,
     gemm_mod: ctypes.c_void_p,
@@ -1526,7 +1325,6 @@ def run_roofline_benchmarks(
     *,
     sm_count: int = 74,
     peak_hbm_gb_s: float = CMP170_PEAK_HBM_GB_S,
-    peak_bf16_tflops: float = CMP170_PEAK_BF16_TFLOPS,
     warmup: int = 10,
     reps: int = 30,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1536,7 +1334,6 @@ def run_roofline_benchmarks(
     grid8 = max(1, sm_count) * 8
     grid16 = max(1, sm_count) * 16
     bw = lambda ms, nb, extra=None: _bw_entry(ms, nb, extra, peak_hbm_gb_s=peak_hbm_gb_s)
-    comp = lambda ms, fl, nb, extra=None: _compute_entry(ms, fl, nb, extra, peak_bf16_tflops=peak_bf16_tflops)
 
     # Reusable small random tiles for fast, low-host-RAM VRAM initialization
     fp8_tile = rng.integers(0x10, 0x45, size=(1024, Q38_HIDDEN), dtype=np.uint8)
@@ -1686,34 +1483,6 @@ def run_roofline_benchmarks(
             b.free()
 
     # -----------------------------------------------------------------------
-    # 6. q38_nvfp4_direct_hmma_prefill: [2048, 17408, 5120] & [2048, 5120, 17408]
-    # -----------------------------------------------------------------------
-    fn_hmma = drv.get_function(gemm_mod, "q38_nvfp4_direct_hmma_prefill")
-    pf_m = 2048
-    for pf_n, pf_k in ((Q38_INTERMEDIATE, Q38_HIDDEN), (Q38_HIDDEN, Q38_INTERMEDIATE)):
-        b_x = GpuBuf(drv, pf_m * pf_k * 2)
-        b_w = GpuBuf(drv, pf_n * (pf_k // 2))
-        b_s = GpuBuf(drv, pf_n * (pf_k // 16))
-        b_y = GpuBuf(drv, pf_m * pf_n * 2)
-        try:
-            x_tile = f32_to_bf16_bits_np(rng.standard_normal((64, pf_k)).astype(np.float32) * 0.2)
-            b_x.upload_tiled(x_tile, pf_m * pf_k * 2)
-            b_w.upload_tiled(nv_tile_u8, pf_n * (pf_k // 2))
-            b_s.upload_tiled(nv_tile_sc, pf_n * (pf_k // 16))
-            grid = ((pf_n + 127) // 128, (pf_m + 127) // 128, 1)
-            ms = bench_kernel_ms(
-                drv, fn_hmma, grid, (256, 1, 1),
-                [b_x, b_w, b_s, 0.05, b_y, pf_m, pf_n, pf_k, 0],
-                warmup=warmup, reps=reps,
-            )
-            flops = 2 * pf_m * pf_n * pf_k
-            nbytes = pf_m * pf_k * 2 + pf_n * (pf_k // 2) + pf_n * (pf_k // 16) + pf_m * pf_n * 2
-            benches[f"nvfp4_direct_hmma_prefill_{pf_m}x{pf_n}x{pf_k}"] = comp(ms, flops, nbytes)
-        finally:
-            for b in (b_x, b_w, b_s, b_y):
-                b.free()
-
-    # -----------------------------------------------------------------------
     # 7. q38_fp8_dequant_bf16_2d: N=12288, K=5120
     # -----------------------------------------------------------------------
     fn_deq = drv.get_function(gemm_mod, "q38_fp8_dequant_bf16_2d")
@@ -1824,22 +1593,6 @@ def run_roofline_benchmarks(
     ver_lm_ms = benches["lm_head_fp8_argmax_248320x5120_m8"]["median_ms"]
     ver_total_ms = ver_gdn_fp8_ms + ver_gqa_fp8_ms + ver_mlp_ms + ver_gdn_rec_ms + ver_lm_ms
 
-    # M=2048 prefill projection
-    pf_mlp_ms = Q38_NUM_LAYERS * (
-        2.0 * benches["nvfp4_direct_hmma_prefill_2048x17408x5120"]["median_ms"]
-        + benches["nvfp4_direct_hmma_prefill_2048x5120x17408"]["median_ms"]
-    )
-    total_fp8_weights = (
-        Q38_NUM_GDN_LAYERS * (10240 + 6144 + 6144) * Q38_HIDDEN
-        + Q38_NUM_GQA_LAYERS * (12288 + 1024 + 1024 + 6144) * Q38_HIDDEN
-    )
-    pf_fp8_deq_ms = benches["fp8_dequant_bf16_2d_12288x5120"]["median_ms"] * (total_fp8_weights / (12288.0 * Q38_HIDDEN))
-    # Roofline floor for cuBLASLt BF16 GEMMs on dequantized FP8 projections at active peak
-    pf_fp8_gemm_roofline_ms = (2.0 * pf_m * total_fp8_weights) / (peak_bf16_tflops * 1e12) * 1000.0
-    pf_gdn_rec_ms = Q38_NUM_GDN_LAYERS * benches["gdn_prefill_recurrence_norm_t2048"]["median_ms"]
-    pf_total_ms = pf_mlp_ms + pf_fp8_deq_ms + pf_fp8_gemm_roofline_ms + pf_gdn_rec_ms
-    pf_tok_s = (pf_m * 1000.0 / pf_total_ms) if pf_total_ms > 0.0 else 0.0
-
     projections = {
         "decode_k0_m1": {
             "projected_ms_per_tok": round(dec_total_ms, 3),
@@ -1866,18 +1619,6 @@ def run_roofline_benchmarks(
             },
             "dflash2_lm_head_w4g32_m8_ms": benches["lm_head_w4g32_argmax_248320x5120_m8"]["median_ms"],
         },
-        "prefill_m2048": {
-            "chunk_tokens": pf_m,
-            "projected_chunk_ms": round(pf_total_ms, 3),
-            "projected_prefill_tok_s": round(pf_tok_s, 1),
-            "breakdown_ms": {
-                "nvfp4_direct_hmma_mlp_64l": round(pf_mlp_ms, 3),
-                "fp8_dequant_64l": round(pf_fp8_deq_ms, 3),
-                "fp8_cublas_bf16_gemm_166tf_floor": round(pf_fp8_gemm_roofline_ms, 3),
-                "gdn_prefill_recurrence_48l": round(pf_gdn_rec_ms, 3),
-            },
-            "note": "Uses measured NVFP4 HMMA MLP + FP8 dequant + GDN prefill plus 166 TF floor for cuBLASLt FP8-dequant GEMMs; excludes 16L GQA prefill/norms.",
-        },
     }
     return benches, projections
 
@@ -1892,7 +1633,6 @@ def run_gpu_verify_and_bench(
     peak_bf16_tflops: float | None = None,
 ) -> dict[str, Any]:
     drv = CudaDriver()
-    _init_driver_bindings(drv)
     dev = ctypes.c_int()
     drv.check(drv.lib.cuDeviceGet(ctypes.byref(dev), device))
     sm_count = max(1, int(drv.device_attribute(dev.value, 16)))
@@ -1918,7 +1658,6 @@ def run_gpu_verify_and_bench(
             gdn_mod,
             sm_count=sm_count,
             peak_hbm_gb_s=eff_hbm,
-            peak_bf16_tflops=eff_tf,
             warmup=warmup,
             reps=reps,
         )

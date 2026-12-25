@@ -13,34 +13,39 @@ import tempfile
 import types
 import unittest
 
+from _cuda_pack_fixtures import recording_fake_nvcc, write_fake_qsa_base
+
+from tools import (
+    gdn_chunk_cuda,
+    gdn_cuda,
+    hc_cuda,
+    marlin_moe,
+    qsa_cuda,
+    qsa_prefill_cuda,
+    router_cuda,
+    topk_cuda,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 
-
-def _make_fake_nvcc(directory: Path) -> tuple[Path, Path]:
-    """Create a fake nvcc script that records argv and emits a deterministic cubin."""
-    log_path = directory / "nvcc_invocations.jsonl"
-    nvcc = directory / "fake_nvcc.py"
-    nvcc.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, pathlib, re, sys\n"
-        f"log = pathlib.Path({str(log_path)!r})\n"
-        "with log.open('a', encoding='utf-8') as f:\n"
-        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
-        "defines = [a for a in sys.argv[1:] if a.startswith('-D')]\n"
-        "src_path = pathlib.Path(sys.argv[-1])\n"
-        "out.write_bytes(f'cubin:{src_path.name}:'.encode() + ','.join(defines).encode())\n"
-        "if any('ptxas' in a and '-v' in a for a in sys.argv[1:]):\n"
-        "    text = src_path.read_text(encoding='utf-8')\n"
-        "    names = re.findall(r'extern\\s+\"C\"\\s+__global__[\\s\\S]{0,120}?\\bvoid\\s+(?:__launch_bounds__\\([^)]*\\)\\s*)?([A-Za-z_][A-Za-z0-9_]*)\\s*\\(', text)\n"
-        "    for name in (names or ['mock']):\n"
-        "        sys.stderr.write(f\"ptxas info    : Compiling entry function '{name}' for 'sm_80'\\n\")\n"
-        "        sys.stderr.write('ptxas info    : Used 32 registers, 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\\n')\n"
-        "        sys.stderr.write('ptxas info    : Used 32 registers, 0 bytes smem, 360 bytes cmem[0]\\n')\n",
-        encoding="utf-8",
-    )
-    nvcc.chmod(0o755)
-    return nvcc, log_path
+# Flags --arch qwen4_35b must pass to nvcc.
+HC_DEFINES = [
+    "-DHC_H=2048",
+    "-DHC_R=256",
+    "-DHC_DOWN_MAX_N=272",
+    "-DHC_DOWN_SPLIT_K=4",
+    "-DHC_COMBINE_160_THREADS=128",
+]
+ROUTER_DEFINES = [
+    "-DROUTER_EXPERTS=256",
+    "-DROUTER_TOPK=8",
+    "-DROUTER_H=2048",
+    "-DROUTER_INTER=512",
+    "-DROUTER_BA_TOTAL=64",
+    "-DROUTER_HC_DOWN_N=272",
+    "-DROUTER_HC_R=256",
+    "-DROUTER_PLE_C=8192",
+]
 
 
 def _install_triton_stub():
@@ -114,7 +119,6 @@ class Qwen435bTritonSpecsTest(unittest.TestCase):
         self.assertEqual(by_name["hc_down_epilogue"].constants, {"R": 256, "HC": 4, "BLOCK_R": 512})
         self.assertEqual(by_name["hc_gated_mix_chunks"].constants, {"H": 2048, "HC": 4, "NSPLIT_H": 8, "BLOCK_H": 256})
         self.assertEqual(by_name["hc_gated_mix_chunks"].grid, "(M, 8, 1)")
-        self.assertEqual(by_name["mtp_hidden_norm"].constants, {"W": 8192, "LANES": 1024})
 
         # GDN
         self.assertEqual(by_name["causal_conv1d_update"].constants["dim"], 8192)
@@ -211,56 +215,13 @@ class Qwen435bTritonSpecsTest(unittest.TestCase):
         # checked_qsa_base enforces Qwen3.8 SHA/ABI pin on qwen38, skips it on qwen4_35b.
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory) / "qsa_base"
-            base.mkdir()
-            stock_entries = []
-            ref_entries = []
-            for spec in qsa_35b:
-                cubin_name = f"{spec.name}.cubin"
-                ptx_name = f"{spec.name}.ptx"
-                header = bytearray(64)
-                header[0:6] = b"\x7fELF\x02\x01"
-                header[18:20] = b"\xbe\x00"
-                header[48] = 80
-                cubin_bytes = bytes(header) + f":{spec.name}".encode()
-                (base / cubin_name).write_bytes(cubin_bytes)
-                (base / ptx_name).write_bytes(b"// fake ptx\n")
-                import hashlib
-
-                sha = hashlib.sha256(cubin_bytes).hexdigest()
-                entry = {
-                    "name": spec.name,
-                    "entry_symbol": spec.function.__name__,
-                    "cubin": cubin_name,
-                    "ptx": ptx_name,
-                    "sha256": sha,
-                    "arguments": [{"name": k, "type": v} for k, v in spec.types.items()],
-                    "hidden_arguments": [],
-                    "constexprs": dict(spec.constants),
-                    "num_warps": spec.num_warps,
-                    "num_stages": spec.num_stages,
-                    "shared_memory_bytes": 0,
-                    "grid": spec.grid,
-                }
-                stock_entries.append(entry)
-                ref_entries.append({**entry, "constexprs": {**spec.constants, "QKV_STRIDE": 13952}, "sha256": "f" * 64})
-            (base / "manifest.json").write_text(
-                json.dumps(
-                    {
-                        "format": "sm80-triton-kernels/v1",
-                        "triton_version": "3.7.1",
-                        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-                        "toolchain": {"triton": "3.7.1", "ptxas": "V12.8.93"},
-                        "kernels": stock_entries,
-                    }
-                ),
-                encoding="utf-8",
-            )
+            stock = write_fake_qsa_base(base, qsa_35b, sm=80)
             reference = {
-                "format": "sm80-triton-kernels/v1",
-                "triton_version": "3.7.1",
-                "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-                "toolchain": {"triton": "3.7.1", "ptxas": "V12.8.93"},
-                "kernels": ref_entries,
+                **stock,
+                "kernels": [
+                    {**entry, "constexprs": {**entry["constexprs"], "QKV_STRIDE": 13952}, "sha256": "f" * 64}
+                    for entry in stock["kernels"]
+                ],
             }
             selected = {
                 "qsa_attention_direct_pages": {
@@ -284,43 +245,15 @@ class Qwen435bCudaBuildersTest(unittest.TestCase):
         return json.loads(buf.getvalue())
 
     def test_all_cuda_builders_dry_run_and_symbol_parity(self) -> None:
-        from tools import (
-            gdn_chunk_cuda,
-            gdn_cuda,
-            hc_cuda,
-            marlin_moe,
-            qsa_cuda,
-            qsa_prefill_cuda,
-            router_cuda,
-            topk_cuda,
-        )
-
         builders = [
-            ("gdn_cuda", gdn_cuda, ["-DGDN_HV=32", "-DPLE_CHANNELS=8192"]),
+            ("gdn_cuda", gdn_cuda, ["-DGDN_HV=32"]),
             ("gdn_chunk_cuda", gdn_chunk_cuda, ["-DGDN_HV=32"]),
             ("qsa_cuda", qsa_cuda, None),  # per-source defines dict
             ("qsa_prefill_cuda", qsa_prefill_cuda, ["-DHEADS=16", "-DGROUP=8", "-DQKV_STRIDE=9856"]),
-            (
-                "hc_cuda",
-                hc_cuda,
-                ["-DHC_H=2048", "-DHC_R=256", "-DHC_DOWN_MAX_N=272", "-DHC_DOWN_SPLIT_K=4", "-DHC_COMBINE_160_THREADS=128"],
-            ),
-            (
-                "router_cuda",
-                router_cuda,
-                [
-                    "-DROUTER_EXPERTS=256",
-                    "-DROUTER_TOPK=8",
-                    "-DROUTER_H=2048",
-                    "-DROUTER_INTER=512",
-                    "-DROUTER_BA_TOTAL=64",
-                    "-DROUTER_HC_DOWN_N=272",
-                    "-DROUTER_HC_R=256",
-                    "-DROUTER_PLE_C=8192",
-                ],
-            ),
+            ("hc_cuda", hc_cuda, HC_DEFINES),
+            ("router_cuda", router_cuda, ROUTER_DEFINES),
             ("marlin_moe", marlin_moe, ["-DMARLIN_ALIGN_EXPERTS=256", "-DMARLIN_ALIGN_TOPK=8"]),
-            ("topk_cuda", topk_cuda, ["-DCHAIN_HIDDEN_SIZE=2048"]),
+            ("topk_cuda", topk_cuda, []),
         ]
 
         for label, mod, expected_defines in builders:
@@ -349,18 +282,13 @@ class Qwen435bCudaBuildersTest(unittest.TestCase):
                         self.assertEqual(payload_35b["defines"], expected_defines)
                     else:
                         self.assertEqual(default_payload["prep_defines"], [])
-                        self.assertEqual(default_payload["tree_defines"], [])
                         self.assertEqual(payload_35b["prep_defines"], ["-DHEADS=16"])
-                        self.assertEqual(
-                            payload_35b["tree_defines"],
-                            ["-DQSA_HEADS=16", "-DHC_WIDTH=8192"],
-                        )
 
                     # Every kernel name & entry_symbol is preserved identically!
                     if label == "qsa_cuda":
-                        m38 = mod.manifest_for_digest("0" * 64, tree_sha256_hex="1" * 64, prep_sha256_hex="2" * 64, arch="qwen38")
-                        m35b = mod.manifest_for_digest("0" * 64, tree_sha256_hex="1" * 64, prep_sha256_hex="2" * 64, arch="qwen4_35b")
-                        m_def = mod.manifest_for_digest("0" * 64, tree_sha256_hex="1" * 64, prep_sha256_hex="2" * 64)
+                        m38 = mod.manifest_for_digest("0" * 64, prep_sha256_hex="2" * 64, arch="qwen38")
+                        m35b = mod.manifest_for_digest("0" * 64, prep_sha256_hex="2" * 64, arch="qwen4_35b")
+                        m_def = mod.manifest_for_digest("0" * 64, prep_sha256_hex="2" * 64)
                     elif label == "marlin_moe":
                         d = {"marlin_moe.cubin": "0" * 64, "repack.cubin": "1" * 64}
                         m38 = mod.manifest_for_digests(d, arch="qwen38")
@@ -377,17 +305,6 @@ class Qwen435bCudaBuildersTest(unittest.TestCase):
                     )
 
     def test_exact_qwen4_35b_manifest_constexprs_and_grids(self) -> None:
-        from tools import (
-            gdn_chunk_cuda,
-            gdn_cuda,
-            hc_cuda,
-            marlin_moe,
-            qsa_cuda,
-            qsa_prefill_cuda,
-            router_cuda,
-            topk_cuda,
-        )
-
         # 1. gdn_cuda
         gdn_m = {k["name"]: k for k in gdn_cuda.manifest_for_digest("0" * 64, arch="qwen4_35b")["kernels"]}
         self.assertEqual(gdn_m["gdn_prefill_prepare"]["constexprs"], {"H": 16, "HV": 32, "K": 128, "V": 128, "CONV_DIM": 8192})
@@ -402,8 +319,6 @@ class Qwen435bCudaBuildersTest(unittest.TestCase):
         self.assertEqual(gdn_m["gdn_gated_rms_norm_cuda"]["grid"], "(M, 32, 1)")
         self.assertEqual(gdn_m["gdn_gated_rms_norm_v2_cuda"]["constexprs"], {"HV": 32, "V": 128, "VALUE_DIM": 4096})
         self.assertEqual(gdn_m["gdn_gated_rms_norm_v2_cuda"]["grid"], "(M, 8, 1)")
-        self.assertEqual(gdn_m["ple_short_conv_tree_k8_cuda"]["constexprs"]["C"], 8192)
-        self.assertEqual(gdn_m["ple_short_conv_tree_k8_cuda"]["grid"], "(M, 64, 1)")
         self.assertEqual(gdn_m["gdn_batch_commit_restore_cuda"]["constexprs"]["CONV_DIM"], 8192)
         self.assertEqual(gdn_m["gdn_batch_commit_restore_cuda"]["grid"], "(64, B, 1)")
 
@@ -422,20 +337,11 @@ class Qwen435bCudaBuildersTest(unittest.TestCase):
         qsa_m = {
             k["name"]: k
             for k in qsa_cuda.manifest_for_digest(
-                "0" * 64, tree_sha256_hex="1" * 64, prep_sha256_hex="2" * 64, arch="qwen4_35b"
+                "0" * 64, prep_sha256_hex="2" * 64, arch="qwen4_35b"
             )["kernels"]
         }
         self.assertEqual(qsa_m["qsa_prep_fused_cuda"]["constexprs"], {"RATIO": 4, "RING": 8})
         self.assertEqual(qsa_m["qsa_prep_fused_cuda"]["grid"], "(M, 25, 1)")
-        self.assertEqual(
-            qsa_m["qsa_qk_norm_rope_cache_tree_cuda"]["constexprs"],
-            {"HEADS": 16, "KV_HEADS": 2, "D": 256, "ROT": 64, "PAGE": 64},
-        )
-        self.assertEqual(qsa_m["qsa_qk_norm_rope_cache_tree_cuda"]["grid"], "(M, 20, 1)")
-        self.assertEqual(
-            qsa_m["qsa_tree_commit_compact_cuda"]["constexprs"],
-            {"KV_HEADS": 2, "D": 256, "INDEX_DIM": 128, "RATIO": 4, "RING": 8, "PAGE": 64, "MAX_TREE_DEPTH": 8},
-        )
 
         # 4. qsa_prefill_cuda
         qpref_m = {k["name"]: k for k in qsa_prefill_cuda.manifest_for_digest("0" * 64, arch="qwen4_35b")["kernels"]}
@@ -511,18 +417,6 @@ class Qwen435bCudaBuildersTest(unittest.TestCase):
         for align_name in ("marlin_moe_align8", "marlin_moe_align8_warp", "marlin_moe_align8_chunk256"):
             self.assertEqual(marlin_m[align_name]["constexprs"], {"EXPERTS": 256, "TOPK": 8})
 
-        # 8. topk_cuda
-        topk_m = {k["name"]: k for k in topk_cuda.manifest_for_digest("0" * 64, arch="qwen4_35b")["kernels"]}
-        for link_name in (
-            "mtp_chain_step_link_cuda",
-            "mtp_chain_step_link_v2_cuda",
-            "mtp_chain_step_link_v3_cuda",
-            "mtp_chain_step_link_v4_cuda",
-            "mtp_chain_step_link_batch_cuda",
-        ):
-            self.assertEqual(topk_m[link_name]["constexprs"], {"TOPK": 64, "HIDDEN_SIZE": 2048, "HC_STREAMS": 4})
-        self.assertEqual(topk_m["mtp_gather_last_rows_cuda"]["constexprs"], {"HIDDEN_SIZE": 2048, "HC_STREAMS": 4})
-
     def test_build_kernels_cli_dispatches_arch_qwen4_35b_to_all_cuda_packs(self) -> None:
         from tools import build_kernels as bk
 
@@ -541,7 +435,7 @@ class Qwen435bCudaBuildersTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            nvcc, log_path = _make_fake_nvcc(root)
+            nvcc, log_path = recording_fake_nvcc(root)
             for pack in packs:
                 out = root / pack
                 buf = io.StringIO()
@@ -562,27 +456,12 @@ class Qwen435bCudaBuildersTest(unittest.TestCase):
             all_flags = [flag for args in invocations for flag in args if flag.startswith("-D")]
             for expected_flag in (
                 "-DGDN_HV=32",
-                "-DPLE_CHANNELS=8192",
                 "-DHEADS=16",
-                "-DQSA_HEADS=16",
-                "-DHC_WIDTH=8192",
                 "-DGROUP=8",
-                "-DHC_H=2048",
-                "-DHC_R=256",
-                "-DHC_DOWN_MAX_N=272",
-                "-DHC_DOWN_SPLIT_K=4",
-                "-DHC_COMBINE_160_THREADS=128",
-                "-DROUTER_EXPERTS=256",
-                "-DROUTER_TOPK=8",
-                "-DROUTER_H=2048",
-                "-DROUTER_INTER=512",
-                "-DROUTER_BA_TOTAL=64",
-                "-DROUTER_HC_DOWN_N=272",
-                "-DROUTER_HC_R=256",
-                "-DROUTER_PLE_C=8192",
+                *HC_DEFINES,
+                *ROUTER_DEFINES,
                 "-DMARLIN_ALIGN_EXPERTS=256",
                 "-DMARLIN_ALIGN_TOPK=8",
-                "-DCHAIN_HIDDEN_SIZE=2048",
             ):
                 self.assertIn(expected_flag, all_flags)
 
@@ -593,7 +472,7 @@ class Qwen435bCudaSourceVerificationTest(unittest.TestCase):
         sources = [
             (
                 ROOT / "kernels/gdn_cuda/gdn_warp.cu",
-                ["-DGDN_HV=32", "-DPLE_CHANNELS=8192"],
+                ["-DGDN_HV=32"],
             ),
             (
                 ROOT / "kernels/gdn_chunk_cuda/gdn_chunk_prefill.cu",
@@ -604,29 +483,16 @@ class Qwen435bCudaSourceVerificationTest(unittest.TestCase):
                 ["-DHEADS=16"],
             ),
             (
-                ROOT / "kernels/qsa_cuda/qsa_tree.cu",
-                ["-DQSA_HEADS=16", "-DHC_WIDTH=8192"],
-            ),
-            (
                 ROOT / "kernels/qsa_prefill_cuda/qsa_prefill_attn.cu",
                 ["-DHEADS=16", "-DGROUP=8"],
             ),
             (
                 ROOT / "kernels/hc_cuda/hc_cuda.cu",
-                ["-DHC_H=2048", "-DHC_R=256", "-DHC_DOWN_MAX_N=272", "-DHC_DOWN_SPLIT_K=4", "-DHC_COMBINE_160_THREADS=128"],
+                HC_DEFINES,
             ),
             (
                 ROOT / "kernels/router_cuda/router_top10.cu",
-                [
-                    "-DROUTER_EXPERTS=256",
-                    "-DROUTER_TOPK=8",
-                    "-DROUTER_H=2048",
-                    "-DROUTER_INTER=512",
-                    "-DROUTER_BA_TOTAL=64",
-                    "-DROUTER_HC_DOWN_N=272",
-                    "-DROUTER_HC_R=256",
-                    "-DROUTER_PLE_C=8192",
-                ],
+                ROUTER_DEFINES,
             ),
             (
                 ROOT / "kernels/marlin_moe/repack.cu",
@@ -634,7 +500,7 @@ class Qwen435bCudaSourceVerificationTest(unittest.TestCase):
             ),
             (
                 ROOT / "kernels/topk_cuda/lm_topk_splitv.cu",
-                ["-DCHAIN_HIDDEN_SIZE=2048"],
+                [],
             ),
         ]
         with tempfile.TemporaryDirectory() as td:
@@ -657,7 +523,7 @@ class Qwen435bCudaSourceVerificationTest(unittest.TestCase):
 
     def test_repack_align_kernels_cpu_parity_for_qwen4_35b_e256_k8(self) -> None:
         """Execute marlin_moe_align8_warp & marlin_moe_align8_chunk256 with E=256, K=8 on CPU."""
-        from tests.test_marlin_alignment import HOST
+        from tests.test_marlin_alignment import HOST, align_kernels
 
         host_e256_k8 = (
             "#define MARLIN_ALIGN_EXPERTS 256\n"
@@ -671,14 +537,12 @@ class Qwen435bCudaSourceVerificationTest(unittest.TestCase):
             .replace(", 512>", ", 256>")
             .replace("{-1, 512, 70000, -5}", "{-1, 256, 70000, -5}")
         )
-        source = (ROOT / "kernels/marlin_moe/repack.cu").read_text(encoding="utf-8")
-        start = source.index('extern "C" __global__ void marlin_moe_align8_warp(')
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "align_kernel.inc").write_text(source[start:], encoding="utf-8")
+            (root / "align_kernel.inc").write_text(align_kernels(), encoding="utf-8")
             (root / "check_e256_k8.cpp").write_text(host_e256_k8, encoding="utf-8")
             compiled = subprocess.run(
-                ["g++", "-std=c++20", "-O2", "-pthread", str(root / "check_e256_k8.cpp"), "-o", str(root / "check")],
+                ["g++", "-std=c++20", "-O2", f"-I{ROOT / 'tests'}", str(root / "check_e256_k8.cpp"), "-o", str(root / "check")],
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -694,7 +558,7 @@ class Qwen435bCudaSourceVerificationTest(unittest.TestCase):
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <barrier>
+#include "cuda_fibers.hpp"
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -704,7 +568,6 @@ class Qwen435bCudaSourceVerificationTest(unittest.TestCase):
 #include <iostream>
 #include <memory>
 #include <random>
-#include <thread>
 #include <vector>
 
 using std::min;
@@ -730,8 +593,8 @@ thread_local Dim3 blockIdx;
 Dim3 blockDim{256, 1, 1};
 Dim3 gridDim{1, 1, 1};
 void __trap() { std::abort(); }
-static std::barrier<>* g_block_barrier = nullptr;
-static std::array<std::barrier<>*, 32> g_warp_barriers{};
+static fibers::barrier* g_block_barrier = nullptr;
+static std::array<fibers::barrier*, 32> g_warp_barriers{};
 static std::array<uint32_t, 1024> g_exchange{};
 void __syncthreads() { g_block_barrier->arrive_and_wait(); }
 void __syncwarp(unsigned = 0xffffffffu) { g_warp_barriers[threadIdx.x / 32]->arrive_and_wait(); }
@@ -739,16 +602,6 @@ unsigned atomicAdd(uint32_t* p, unsigned x) { return std::atomic_ref<uint32_t>(*
 int atomicAdd(int* p, int x) { return std::atomic_ref<int>(*p).fetch_add(x); }
 int __popc(unsigned x) { return std::popcount(x); }
 int __ffs(unsigned x) { return x == 0 ? 0 : (std::countr_zero(x) + 1); }
-int __clz(int x) { return std::countl_zero(static_cast<uint32_t>(x)); }
-uint32_t __ballot_sync(unsigned, int pred) {
-    g_exchange[threadIdx.x] = pred ? 1u : 0u;
-    g_warp_barriers[threadIdx.x / 32]->arrive_and_wait();
-    uint32_t mask = 0u;
-    for (int lane = 0; lane < 32; ++lane)
-        if (g_exchange[(threadIdx.x / 32) * 32 + lane]) mask |= (1u << lane);
-    g_warp_barriers[threadIdx.x / 32]->arrive_and_wait();
-    return mask;
-}
 unsigned __match_any_sync(unsigned, int value) {
     g_exchange[threadIdx.x] = static_cast<uint32_t>(value);
     g_warp_barriers[threadIdx.x / 32]->arrive_and_wait();
@@ -810,22 +663,15 @@ uint4 __ldg(const uint4* p) { return *p; }
 template <typename Fn>
 void launch_1d(int threads, Fn fn) {
     blockDim = {threads, 1, 1};
-    std::barrier<> bb(threads);
+    fibers::barrier bb(threads);
     g_block_barrier = &bb;
-    std::vector<std::unique_ptr<std::barrier<>>> wbs;
+    std::vector<std::unique_ptr<fibers::barrier>> wbs;
     for (int w = 0; w < threads / 32; ++w) {
-        wbs.push_back(std::make_unique<std::barrier<>>(32));
+        wbs.push_back(std::make_unique<fibers::barrier>(32));
         g_warp_barriers[w] = wbs.back().get();
     }
-    std::vector<std::thread> ts;
-    for (int t = 0; t < threads; ++t) {
-        ts.emplace_back([&, t] {
-            threadIdx = {t, 0, 0};
-            blockIdx = {0, 0, 0};
-            fn();
-        });
-    }
-    for (auto& th : ts) th.join();
+    blockIdx = {0, 0, 0};
+    fibers::run(threads, threadIdx, fn);
 }
 
 int main() {
@@ -937,7 +783,7 @@ int main() {
                     "g++",
                     "-std=c++20",
                     "-O2",
-                    "-pthread",
+                    f"-I{ROOT / 'tests'}",
                     "-DROUTER_EXPERTS=256",
                     "-DROUTER_TOPK=8",
                     "-DROUTER_H=2048",
@@ -946,6 +792,7 @@ int main() {
                     "-DROUTER_HC_DOWN_N=272",
                     "-DROUTER_HC_R=256",
                     "-DROUTER_PLE_C=8192",
+                    f"-I{ROOT / 'kernels/router_cuda'}",
                     str(root / "check_router.cpp"),
                     "-o",
                     str(root / "check_router"),

@@ -2,8 +2,10 @@
 //! + `pre_mm_projector_norm` + channel-major 2x2 `patch_merger` + `vision_language_adapter` (`GELU(tanh)`).
 
 use crate::cuda::{Blas, Context, DeviceBuffer, KernelArg, LaunchConfig, Stream};
+use crate::engine_util::upload;
 
 use super::config::{ShardedSafetensors, VisionEncoderConfig};
+use super::engine::{launch_add_to, launch_rmsnorm};
 use super::kernels::NemoChonkKernels;
 
 const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
@@ -12,8 +14,6 @@ const CLIP_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 #[derive(Clone, Debug)]
 pub struct PreprocessedImage {
     pub chw: Vec<f32>,
-    pub h_px: usize,
-    pub w_px: usize,
     pub h_p: usize,
     pub w_p: usize,
     pub nrows: usize,
@@ -176,8 +176,6 @@ pub fn preprocess_rgb_image(
 
     Ok(PreprocessedImage {
         chw,
-        h_px,
-        w_px,
         h_p: h_px / cfg.patch_size,
         w_p: w_px / cfg.patch_size,
         nrows,
@@ -219,16 +217,7 @@ impl<'ctx> PixtralVisionEncoder<'ctx> {
         lm_dim: usize,
         norm_eps: f32,
     ) -> Result<Self, String> {
-        let upload = |name: &str| -> Result<DeviceBuffer<'ctx, u16>, String> {
-            let (_meta, data) = sf.read_bf16_u16(name)?;
-            let buf = ctx
-                .allocate::<u16>(data.len())
-                .map_err(|e| format!("alloc {name}: {e}"))?;
-            stream
-                .copy_from_host_slice_at_async(&data, &buf, 0)
-                .map_err(|e| format!("upload {name}: {e}"))?;
-            Ok(buf)
-        };
+        let upload = |name: &str| upload(ctx, stream, &sf.read_bf16_u16(name)?.1, name);
 
         let patch_conv = upload("vision_encoder.patch_conv.weight")?;
         let ln_pre = upload("vision_encoder.ln_pre.weight")?;
@@ -311,6 +300,14 @@ impl<'ctx> PixtralVisionEncoder<'ctx> {
             .allocate::<u16>(n_patches * inter)
             .map_err(|e| e.to_string())?;
 
+        let gemm = |x: &DeviceBuffer<'ctx, u16>, w: &DeviceBuffer<'ctx, u16>, y: &DeviceBuffer<'ctx, u16>, m: usize, n: usize, k: usize| {
+            blas.gemm_bf16(stream, blas_ws, x, w, y, m as u32, n as u32, k as u32)
+                .map_err(|e| e.to_string())
+        };
+        let rmsnorm = |x: &DeviceBuffer<'ctx, u16>, w: &DeviceBuffer<'ctx, u16>, out: &DeviceBuffer<'ctx, u16>| {
+            launch_rmsnorm(stream, k, x, w, out, n_patches, d, self.norm_eps)
+        };
+
         // 1. Patchify -> patch_conv GEMM -> ln_pre
         stream
             .launch(
@@ -325,57 +322,17 @@ impl<'ctx> PixtralVisionEncoder<'ctx> {
                 ],
             )
             .map_err(|e| e.to_string())?;
-        blas.gemm_bf16(
-            stream,
-            blas_ws,
-            &d_patches,
-            &self.patch_conv,
-            &d_norm,
-            n_patches as u32,
-            d as u32,
-            feat_dim as u32,
-        )
-        .map_err(|e| e.to_string())?;
-        stream
-            .launch(
-                &k.rmsnorm_bf16,
-                LaunchConfig::new([n_patches as u32, 1, 1], [256, 1, 1], 0),
-                &[
-                    d_norm.as_arg(),
-                    self.ln_pre.as_arg(),
-                    d_x.as_arg(),
-                    KernelArg::from(n_patches as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        gemm(&d_patches, &self.patch_conv, &d_norm, n_patches, d, feat_dim)?;
+        rmsnorm(&d_norm, &self.ln_pre, &d_x)?;
 
         // 2. 30 Pixtral ViT blocks
-        let n_elems_d = (n_patches * d) as i64;
         let n_elems_ff = (n_patches * inter) as i64;
         for layer in &self.layers {
-            stream
-                .launch(
-                    &k.rmsnorm_bf16,
-                    LaunchConfig::new([n_patches as u32, 1, 1], [256, 1, 1], 0),
-                    &[
-                        d_x.as_arg(),
-                        layer.attn_norm.as_arg(),
-                        d_norm.as_arg(),
-                        KernelArg::from(n_patches as i32),
-                        KernelArg::from(d as i32),
-                        KernelArg::from(self.norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+            rmsnorm(&d_x, &layer.attn_norm, &d_norm)?;
 
-            blas.gemm_bf16(stream, blas_ws, &d_norm, &layer.wq, &d_q, n_patches as u32, d as u32, d as u32)
-                .map_err(|e| e.to_string())?;
-            blas.gemm_bf16(stream, blas_ws, &d_norm, &layer.wk, &d_k, n_patches as u32, d as u32, d as u32)
-                .map_err(|e| e.to_string())?;
-            blas.gemm_bf16(stream, blas_ws, &d_norm, &layer.wv, &d_v, n_patches as u32, d as u32, d as u32)
-                .map_err(|e| e.to_string())?;
+            gemm(&d_norm, &layer.wq, &d_q, n_patches, d, d)?;
+            gemm(&d_norm, &layer.wk, &d_k, n_patches, d, d)?;
+            gemm(&d_norm, &layer.wv, &d_v, n_patches, d, d)?;
 
             stream
                 .launch(
@@ -407,35 +364,13 @@ impl<'ctx> PixtralVisionEncoder<'ctx> {
                 )
                 .map_err(|e| e.to_string())?;
 
-            blas.gemm_bf16(stream, blas_ws, &d_attn, &layer.wo, &d_proj, n_patches as u32, d as u32, d as u32)
-                .map_err(|e| e.to_string())?;
-            stream
-                .launch(
-                    &k.add_bf16,
-                    LaunchConfig::one_dimensional((n_elems_d as u32).div_ceil(256), 256),
-                    &[d_x.as_arg(), d_proj.as_arg(), d_x.as_arg(), KernelArg::from(n_elems_d)],
-                )
-                .map_err(|e| e.to_string())?;
+            gemm(&d_attn, &layer.wo, &d_proj, n_patches, d, d)?;
+            launch_add_to(stream, k, &d_x, &d_proj, n_patches * d)?;
 
             // SwiGLU FFN
-            stream
-                .launch(
-                    &k.rmsnorm_bf16,
-                    LaunchConfig::new([n_patches as u32, 1, 1], [256, 1, 1], 0),
-                    &[
-                        d_x.as_arg(),
-                        layer.ffn_norm.as_arg(),
-                        d_norm.as_arg(),
-                        KernelArg::from(n_patches as i32),
-                        KernelArg::from(d as i32),
-                        KernelArg::from(self.norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-            blas.gemm_bf16(stream, blas_ws, &d_norm, &layer.w1, &d_g1, n_patches as u32, inter as u32, d as u32)
-                .map_err(|e| e.to_string())?;
-            blas.gemm_bf16(stream, blas_ws, &d_norm, &layer.w3, &d_g3, n_patches as u32, inter as u32, d as u32)
-                .map_err(|e| e.to_string())?;
+            rmsnorm(&d_x, &layer.ffn_norm, &d_norm)?;
+            gemm(&d_norm, &layer.w1, &d_g1, n_patches, inter, d)?;
+            gemm(&d_norm, &layer.w3, &d_g3, n_patches, inter, d)?;
             stream
                 .launch(
                     &k.vit_swiglu_bf16,
@@ -443,32 +378,12 @@ impl<'ctx> PixtralVisionEncoder<'ctx> {
                     &[d_g1.as_arg(), d_g3.as_arg(), d_g1.as_arg(), KernelArg::from(n_elems_ff)],
                 )
                 .map_err(|e| e.to_string())?;
-            blas.gemm_bf16(stream, blas_ws, &d_g1, &layer.w2, &d_proj, n_patches as u32, d as u32, inter as u32)
-                .map_err(|e| e.to_string())?;
-            stream
-                .launch(
-                    &k.add_bf16,
-                    LaunchConfig::one_dimensional((n_elems_d as u32).div_ceil(256), 256),
-                    &[d_x.as_arg(), d_proj.as_arg(), d_x.as_arg(), KernelArg::from(n_elems_d)],
-                )
-                .map_err(|e| e.to_string())?;
+            gemm(&d_g1, &layer.w2, &d_proj, n_patches, d, inter)?;
+            launch_add_to(stream, k, &d_x, &d_proj, n_patches * d)?;
         }
 
         // 3. pre_mm_projector_norm -> channel-major 2x2 patch_merger -> vision_language_adapter (GELU tanh)
-        stream
-            .launch(
-                &k.rmsnorm_bf16,
-                LaunchConfig::new([n_patches as u32, 1, 1], [256, 1, 1], 0),
-                &[
-                    d_x.as_arg(),
-                    self.pre_mm_norm.as_arg(),
-                    d_norm.as_arg(),
-                    KernelArg::from(n_patches as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        rmsnorm(&d_x, &self.pre_mm_norm, &d_norm)?;
 
         let d_unfold = ctx
             .allocate::<u16>(n_merged * d * 4)
@@ -488,32 +403,12 @@ impl<'ctx> PixtralVisionEncoder<'ctx> {
             .map_err(|e| e.to_string())?;
 
         let d_merged = ctx.allocate::<u16>(n_merged * d).map_err(|e| e.to_string())?;
-        blas.gemm_bf16(
-            stream,
-            blas_ws,
-            &d_unfold,
-            &self.patch_merger,
-            &d_merged,
-            n_merged as u32,
-            d as u32,
-            (d * 4) as u32,
-        )
-        .map_err(|e| e.to_string())?;
+        gemm(&d_unfold, &self.patch_merger, &d_merged, n_merged, d, d * 4)?;
 
         let d_adapt = ctx
             .allocate::<u16>(n_merged * self.lm_dim)
             .map_err(|e| e.to_string())?;
-        blas.gemm_bf16(
-            stream,
-            blas_ws,
-            &d_merged,
-            &self.adapter_w_in,
-            &d_adapt,
-            n_merged as u32,
-            self.lm_dim as u32,
-            d as u32,
-        )
-        .map_err(|e| e.to_string())?;
+        gemm(&d_merged, &self.adapter_w_in, &d_adapt, n_merged, self.lm_dim, d)?;
 
         let adapt_elems = (n_merged * self.lm_dim) as i64;
         stream
@@ -527,17 +422,7 @@ impl<'ctx> PixtralVisionEncoder<'ctx> {
         let d_out = ctx
             .allocate::<u16>(n_merged * self.lm_dim)
             .map_err(|e| e.to_string())?;
-        blas.gemm_bf16(
-            stream,
-            blas_ws,
-            &d_adapt,
-            &self.adapter_w_out,
-            &d_out,
-            n_merged as u32,
-            self.lm_dim as u32,
-            self.lm_dim as u32,
-        )
-        .map_err(|e| e.to_string())?;
+        gemm(&d_adapt, &self.adapter_w_out, &d_out, n_merged, self.lm_dim, self.lm_dim)?;
         Ok(d_out)
     }
 }

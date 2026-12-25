@@ -9,12 +9,15 @@ e.g. inside the serving image) runs the same checks through JIT-compiled kernels
 from dataclasses import replace
 import importlib.util
 import os
-import subprocess
 import sys
 import unittest
 from pathlib import Path
 
 import numpy as np
+
+from _triton_fixtures import (
+    Buffer, copy_from_cuda, cuda_tensor, from_bf16, patch_interpreter_bf16_dot, run_script, to_bf16,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TRITON = importlib.util.find_spec("triton") is not None
@@ -23,108 +26,11 @@ HAS_TRITON = importlib.util.find_spec("triton") is not None
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
 class QsaKernelInterpreterTest(unittest.TestCase):
     def test_kernels_match_reference(self):
-        result = subprocess.run(
-            [sys.executable, __file__],
-            env={**os.environ, "TRITON_INTERPRET": "1"},
-            capture_output=True,
-            text=True,
-            timeout=1800,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-
-class _Dtype:
-    def __init__(self, name):
-        self.name = name
-
-    def __str__(self):
-        return f"torch.{self.name}"
-
-    def __hash__(self):
-        return hash(self.name)
-
-    def __eq__(self, other):
-        return isinstance(other, _Dtype) and other.name == self.name
-
-
-class _Storage:
-    def __init__(self, array):
-        self.array = array
-
-    def data_ptr(self):
-        return self.array.ctypes.data
-
-    def cpu(self):
-        return self
-
-    def copy_(self, other):
-        return self
-
-
-class Buffer:
-    """The parts of torch.Tensor the interpreter touches, over a numpy array in host memory."""
-
-    NAMES = {np.dtype(np.float32): "float32", np.dtype(np.int32): "int32", np.dtype(np.uint16): "bfloat16"}
-
-    def __init__(self, array):
-        self.array = array
-        self.dtype = _Dtype(self.NAMES[array.dtype])
-
-    def data_ptr(self):
-        return self.array.ctypes.data
-
-    def untyped_storage(self):
-        return _Storage(self.array)
-
-    def new_empty(self, *args, **kwargs):
-        return self
-
-    def set_(self, *args):
-        return self
-
-    def storage_offset(self):
-        return 0
-
-    def size(self):
-        return self.array.shape
-
-    def stride(self):
-        return tuple(step // self.array.itemsize for step in self.array.strides)
-
-    def copy_(self, other):
-        return self
-
-
-def to_bf16(values):
-    from reference_qsa import bf16_round
-
-    return (bf16_round(values).view(np.uint32) >> 16).astype(np.uint16)
-
-
-def from_bf16(bits):
-    return (bits.astype(np.uint32) << 16).view(np.float32)
+        run_script(__file__)
 
 
 def grid(expression, m, b, n):
     return eval(expression, {"cdiv": lambda a, d: -(-a // d), "M": m, "B": b, "N": n})  # noqa: S307
-
-
-def patch_interpreter_bf16_dot():
-    """Triton 3.7.1's interpreter hands BF16 dot operands to numpy as raw uint16 bits; widen them
-    to float32 (exact) so the interpreter computes what the GPU MMA does with FP32 accumulation."""
-    from triton.runtime import interpreter
-
-    original = interpreter.InterpreterBuilder.create_dot
-
-    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
-        def widen(handle):
-            if handle.dtype.scalar == interpreter.tl.bfloat16:
-                return interpreter.TensorHandle(from_bf16(handle.data), interpreter.tl.float32)
-            return handle
-
-        return original(self, widen(a), widen(b), d, input_precision, max_num_imprecise_acc)
-
-    interpreter.InterpreterBuilder.create_dot = create_dot
 
 
 def run_checks(gpu=False):
@@ -151,20 +57,14 @@ def run_checks(gpu=False):
             return
         import torch
 
-        def device(array):
-            if array.dtype == np.uint16:
-                return torch.from_numpy(array.view(np.int16)).view(torch.bfloat16).cuda()
-            return torch.from_numpy(array).cuda()
-
-        tensors = {k: device(v) if isinstance(v, np.ndarray) else v for k, v in arguments.items()}
+        tensors = {k: cuda_tensor(v) if isinstance(v, np.ndarray) else v for k, v in arguments.items()}
         spec.function[grid(spec.grid, m, b, n)](
             *tensors.values(), **spec.constants, num_warps=spec.num_warps, num_stages=spec.num_stages
         )
         torch.cuda.synchronize()
         for key, array in arguments.items():
             if isinstance(array, np.ndarray):
-                result = tensors[key].cpu()
-                array[...] = (result.view(torch.int16).numpy().view(np.uint16) if array.dtype == np.uint16 else result.numpy())
+                copy_from_cuda(tensors[key], array)
 
     select = specs["qsa_select"].constants
     topk, group, capacity = select["BLOCK_TOPK"], select["SELECT_GROUP"], select["SELECT_CANDIDATES"]

@@ -1,33 +1,19 @@
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::cuda_pack_test::TempDir;
 use super::*;
 use crate::cuda::ffi::mock::{self, Operation};
 use crate::execution_package::sha256;
 
-static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+pub(super) const REAL_MANIFEST: &str = include_str!("../../../docs/kernels-layer0.manifest.json");
 
-const REAL_MANIFEST: &str = include_str!("../../../docs/kernels-layer0.manifest.json");
-
-pub(super) struct Directory(pub(super) PathBuf);
-
-impl Directory {
-    fn new() -> Self {
-        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "sm80-layer0-executor-{}-{sequence}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+/// The model of the synthetic packages.
+const MODEL: QwenModelSpec = QwenModelSpec::QWEN38_FLASH_NEXT;
+const CONV_DIM: usize = 10240;
+const RECURRENT_STATE_ELEMENTS: usize = 48 * 128 * 128;
+const HC_WIDTH: usize = HC_STREAMS * HIDDEN_SIZE;
+const PLE_STATE_ELEMENTS: usize = HC_WIDTH * PLE_STATE_LEN;
+const PLE_EMBED: usize = 2560;
 
 fn context() -> Context {
     mock::reset();
@@ -41,7 +27,7 @@ fn decode_ids(request: Request, ids: &[i64]) -> DecodeRequest {
     }
 }
 
-fn dtype(dtype: DType) -> &'static str {
+pub(super) fn dtype(dtype: DType) -> &'static str {
     match dtype {
         DType::U8 => "u8",
         DType::I8 => "i8",
@@ -54,7 +40,7 @@ fn dtype(dtype: DType) -> &'static str {
     }
 }
 
-fn layout(layout: Layout) -> &'static str {
+pub(super) fn layout(layout: Layout) -> &'static str {
     match layout {
         Layout::RowMajor => "row-major",
         Layout::DimMajor => "dim-major",
@@ -72,116 +58,162 @@ fn layout(layout: Layout) -> &'static str {
     }
 }
 
+/// `shape` as a package header spells it.
+pub(super) fn dims(shape: &[u64]) -> String {
+    let dims: Vec<_> = shape.iter().map(u64::to_string).collect();
+    dims.join(",")
+}
+
 fn tiny_package() -> Vec<u8> {
     package_with(|_| false)
 }
 
-const PLE_TABLE_FILE: &str = "ple-table.bin";
+pub(super) const PLE_TABLE_FILE: &str = "ple-table.bin";
 
-/// 16 rows of 160 FP8 bytes: one row per n-gram head when every head size is 1.
-fn ple_table() -> Vec<u8> {
-    (0..16 * 160).map(|index| (index % 0x7e) as u8).collect()
+/// Table scale 1.0, so staged embeddings equal the FP8 table values.
+const PLE_SCALE: (DType, &[u8]) = (DType::Bf16, &0x3f80_u16.to_le_bytes());
+
+/// 16 rows of FP8 bytes: one row per n-gram head when every head size is 1.
+pub(super) fn ple_table(model: QwenModelSpec) -> Vec<u8> {
+    (0..model.ple_embed)
+        .map(|index| (index % 0x7e) as u8)
+        .collect()
 }
 
-/// PLE tensors for layer 1 with real hash metadata (every head maps to its own row).
-fn ple_tensors() -> Vec<(String, DType, Vec<u64>, Vec<u8>)> {
-    let i64s = |values: &[i64]| -> Vec<u8> {
-        values
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect()
-    };
-    let mut tensors: Vec<_> = PLE_TENSOR_SPECS
-        .iter()
-        .filter(|spec| spec.dtype != DType::I64)
-        .map(|spec| {
-            // The table scale is 1.0 so staged embeddings equal the FP8 table values.
-            let payload = if spec.name.ends_with("weight_scale") {
-                0x3f80_u16.to_le_bytes().to_vec()
-            } else {
-                vec![0; spec.dtype.byte_width() as usize]
-            };
-            (
-                format!("layers.1.ple.{}", spec.name),
-                spec.dtype,
-                vec![1],
-                payload,
-            )
-        })
-        .collect();
+/// Name, type, shape, layout and payload.
+pub(super) type TestTensor = (String, DType, Vec<u64>, Layout, Vec<u8>);
+
+fn stub_tensor(name: String, spec: &OwnedTensorSpec) -> TestTensor {
+    (
+        name,
+        spec.dtype,
+        vec![1],
+        spec.layout,
+        vec![0; spec.dtype.byte_width() as usize],
+    )
+}
+
+/// The records of host tensor `name`, which is all of `file`.
+pub(super) fn host_tensor(
+    name: &str,
+    kind: DType,
+    shape: &[u64],
+    file: &str,
+    bytes: &[u8],
+) -> [String; 2] {
+    [
+        format!(
+            "host_tensor {name} {} {} row-major {file} 0 {} {}",
+            dtype(kind),
+            dims(shape),
+            bytes.len(),
+            sha256(bytes).hex()
+        ),
+        format!("provenance {name} host-copy synthetic"),
+    ]
+}
+
+/// Adds PLE on layer 1: real hash metadata (every head maps to its own row), the given table
+/// scale, and `ple_table` as a host tensor in PLE_TABLE_FILE.
+pub(super) fn add_ple(
+    model: QwenModelSpec,
+    (scale_dtype, scale): (DType, &[u8]),
+    tensors: &mut Vec<TestTensor>,
+    extra: &mut Vec<String>,
+) {
+    for spec in ple_tensor_specs_for(model) {
+        if spec.dtype == DType::I64 {
+            continue;
+        }
+        let mut tensor = stub_tensor(format!("layers.1.ple.{}", spec.name), &spec);
+        if spec.name.ends_with("weight_scale") {
+            (tensor.1, tensor.4) = (scale_dtype, scale.to_vec());
+        }
+        tensors.push(tensor);
+    }
     for (name, values) in [
         ("layer_multipliers", vec![3, 5, 7]),
         ("ngram_heads_vocab_sizes", vec![1; 16]),
         ("ngram_heads_offsets", (0..16).collect()),
-        ("eos_token_id", vec![248044]),
+        ("eos_token_id", vec![248044_i64]),
     ] {
         tensors.push((
             format!("layers.1.ple.ple_embedding.{name}"),
             DType::I64,
             vec![values.len() as u64],
-            i64s(&values),
+            Layout::RowMajor,
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
         ));
     }
-    tensors
+    let table = ple_table(model);
+    extra.extend(host_tensor(
+        "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        DType::Fp8E4m3,
+        &[16, table.len() as u64 / 16],
+        PLE_TABLE_FILE,
+        &table,
+    ));
 }
 
-type TestTensor = (String, DType, Vec<u64>, Vec<u8>);
-
-fn stub_tensor(name: String, spec: &TensorSpec) -> TestTensor {
-    (
-        name,
-        spec.dtype,
-        vec![1],
-        vec![0; spec.dtype.byte_width() as usize],
-    )
+/// The tensors of one layer; on a QSA layer full attention replaces the linear mixer.
+pub(super) fn layer_specs(model: QwenModelSpec, qsa: bool) -> Vec<OwnedTensorSpec> {
+    let mut specs = tensor_specs_for(model);
+    if qsa {
+        specs.retain(|spec| !spec.name.starts_with("linear_attn."));
+        specs.extend(qsa_tensor_specs_for(model));
+    }
+    specs
 }
 
-fn layer_tensors(layers: impl Iterator<Item = u32>, hybrid: bool) -> Vec<TestTensor> {
+pub(super) fn layer_tensors(
+    model: QwenModelSpec,
+    layers: impl Iterator<Item = u32>,
+    hybrid: bool,
+) -> Vec<TestTensor> {
     layers
         .flat_map(|layer| {
-            let qsa = hybrid && layer % 4 == 3;
-            let mixer = if qsa { QSA_TENSOR_SPECS } else { &[] };
-            TENSOR_SPECS
-                .iter()
-                .filter(move |spec| !(qsa && spec.name.starts_with("linear_attn.")))
-                .chain(mixer)
-                .map(move |spec| stub_tensor(format!("layers.{layer}.{}", spec.name), spec))
+            layer_specs(model, hybrid && layer % 4 == 3)
+                .into_iter()
+                .map(move |spec| stub_tensor(format!("layers.{layer}.{}", spec.name), &spec))
         })
         .collect()
 }
 
-fn head_tensors() -> impl Iterator<Item = TestTensor> {
-    HEAD_TENSOR_SPECS
-        .iter()
-        .map(|spec| stub_tensor(spec.name.to_owned(), spec))
+pub(super) fn head_tensors(model: QwenModelSpec) -> impl Iterator<Item = TestTensor> {
+    head_tensor_specs_for(model)
+        .into_iter()
+        .map(|spec| stub_tensor(spec.name.to_owned(), &spec))
 }
 
 /// Layers 0..=last with `[1]` shapes (plus PLE on layer 1 when asked); the table lives in
 /// PLE_TABLE_FILE, which `ple_directory` writes.
 fn range_package(last: u32, ple: bool) -> Vec<u8> {
-    let mut tensors = layer_tensors(0..=last, false);
+    let mut tensors = layer_tensors(MODEL, 0..=last, false);
     let mut extra = vec![format!("shape gdn_decode 0-{last} 1 16 4")];
     if ple {
-        tensors.extend(ple_tensors());
-        extra.push(format!(
-            "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,160 row-major {PLE_TABLE_FILE} 0 2560 {}",
-            digest_hex(sha256(&ple_table()).as_bytes())
-        ));
-        extra.push(
-            "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
-                .to_owned(),
-        );
+        add_ple(MODEL, PLE_SCALE, &mut tensors, &mut extra);
     }
     build_package(&tensors, &extra)
 }
 
-fn ple_directory() -> Directory {
-    let directory = Directory::new();
-    std::fs::write(directory.0.join(PLE_TABLE_FILE), ple_table()).unwrap();
+fn ple_directory() -> TempDir {
+    let directory = TempDir::new("layer0-executor");
+    std::fs::write(directory.0.join(PLE_TABLE_FILE), ple_table(MODEL)).unwrap();
     directory
 }
 
-fn ple_options(package: &[u8], directory: &Directory) -> ExecutorOptions {
+pub(super) fn open_host_tensors(
+    package_bytes: &[u8],
+    options: &ExecutorOptions,
+) -> Result<(ExecutorOptions, f64), ExecutorError> {
+    let package = ExecutionPackage::parse(package_bytes)?;
+    open_host_tensors_from_manifest(package.manifest(), options)
+}
+
+fn ple_options(package: &[u8], directory: &TempDir) -> ExecutorOptions {
     let options = ExecutorOptions {
         host_dir: Some(directory.0.clone()),
         ..ExecutorOptions::default()
@@ -198,12 +230,12 @@ fn package_with_gemm_weights() -> Vec<u8> {
     })
 }
 
-fn package_with(real_shape: impl Fn(&TensorSpec) -> bool) -> Vec<u8> {
-    let tensors: Vec<_> = TENSOR_SPECS
+fn package_with(real_shape: impl Fn(&OwnedTensorSpec) -> bool) -> Vec<u8> {
+    let tensors: Vec<_> = tensor_specs_for(MODEL)
         .iter()
         .map(|spec| {
             let shape = if real_shape(spec) {
-                spec.shape.to_vec()
+                spec.shape.clone()
             } else {
                 vec![1]
             };
@@ -212,6 +244,7 @@ fn package_with(real_shape: impl Fn(&TensorSpec) -> bool) -> Vec<u8> {
                 format!("layers.0.{}", spec.name),
                 spec.dtype,
                 shape,
+                spec.layout,
                 vec![0; width],
             )
         })
@@ -219,22 +252,40 @@ fn package_with(real_shape: impl Fn(&TensorSpec) -> bool) -> Vec<u8> {
     build_package(&tensors, &["shape gdn_decode 0 1 16 4".to_owned()])
 }
 
-/// A package of `(name, dtype, shape, payload)` tensors with every layer-0 state and tolerance;
-/// `extra` holds the shape record plus any host-tensor/provenance records.
-fn build_package(tensors: &[(String, DType, Vec<u64>, Vec<u8>)], extra: &[String]) -> Vec<u8> {
-    let shapes: Vec<_> = tensors.iter().map(|tensor| tensor.2.clone()).collect();
-    let widths: Vec<_> = tensors.iter().map(|tensor| tensor.3.len()).collect();
-    let payloads: Vec<_> = tensors.iter().map(|tensor| tensor.3.clone()).collect();
-    let digests: Vec<_> = payloads
+pub(super) fn all_states(model: QwenModelSpec) -> Vec<OwnedStateSpec> {
+    let mut states = state_specs_for(model);
+    states.extend(ple_state_specs_for(model));
+    states.extend(qsa_state_specs_for(model));
+    states
+}
+
+/// A package of `MODEL` with every state, each of shape `[1]`.
+fn build_package(tensors: &[TestTensor], extra: &[String]) -> Vec<u8> {
+    let mut states = all_states(MODEL);
+    for state in &mut states {
+        state.shape = vec![1];
+    }
+    build_model_package("synthetic", &states, tensors, extra)
+}
+
+/// A package whose `model` line is `model_name`; `extra` holds the shape record plus any
+/// host-tensor/device-tensor/provenance records.
+pub(super) fn build_model_package(
+    model_name: &str,
+    states: &[OwnedStateSpec],
+    tensors: &[TestTensor],
+    extra: &[String],
+) -> Vec<u8> {
+    let digests: Vec<_> = tensors
         .iter()
-        .map(|payload| digest_hex(sha256(payload).as_bytes()))
+        .map(|tensor| sha256(&tensor.4).hex())
         .collect();
     let mut offsets = vec![0_usize; tensors.len()];
     let mut file_bytes = 0_usize;
     for _ in 0..8 {
         let mut lines = vec![
             "sm80-exec/v2".to_owned(),
-            "model synthetic".to_owned(),
+            format!("model {model_name}"),
             format!("config_sha256 {}", "00".repeat(32)),
             format!("checkpoint synthetic-shard {}", "00".repeat(32)),
             format!("kernel synthetic revision {}", "00".repeat(32)),
@@ -243,16 +294,13 @@ fn build_package(tensors: &[(String, DType, Vec<u64>, Vec<u8>)], extra: &[String
             "alignment 256".to_owned(),
             format!("file_bytes {file_bytes}"),
         ];
-        for spec in STATE_SPECS
-            .iter()
-            .chain(PLE_STATE_SPECS)
-            .chain(QSA_STATE_SPECS)
-        {
+        for state in states {
             lines.push(format!(
-                "state {} {} 1 {}",
-                spec.name,
-                dtype(spec.dtype),
-                layout(spec.layout)
+                "state {} {} {} {}",
+                state.name,
+                dtype(state.dtype),
+                dims(&state.shape),
+                layout(state.layout)
             ));
         }
         for name in [
@@ -266,37 +314,25 @@ fn build_package(tensors: &[(String, DType, Vec<u64>, Vec<u8>)], extra: &[String
             lines.push(format!("tolerance {name} 0.02 0.02"));
         }
         lines.push(format!("tensor_count {}", tensors.len()));
-        for (index, (name, dtype_value, _, _)) in tensors.iter().enumerate() {
-            let shape = shapes[index]
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
+        for (index, (name, kind, shape, order, payload)) in tensors.iter().enumerate() {
             lines.push(format!(
-                "tensor {} {} {shape} {} {} {} {}",
-                name,
-                dtype(*dtype_value),
-                layout(Layout::RowMajor),
+                "tensor {name} {} {} {} {} {} {}",
+                dtype(*kind),
+                dims(shape),
+                layout(*order),
                 offsets[index],
-                widths[index],
+                payload.len(),
                 digests[index]
             ));
-            lines.push(format!("provenance {} copy synthetic.source.{index}", name));
+            lines.push(format!("provenance {name} copy synthetic.source.{index}"));
         }
         lines.extend(extra[1..].iter().cloned());
         lines.push("end".to_owned());
-        let header = lines.join("\n") + "\n";
-        let mut next = header.len().div_ceil(256) * 256;
-        for (index, width) in widths.iter().enumerate() {
-            offsets[index] = next;
-            next += width;
-            next = next.div_ceil(256) * 256;
-        }
-        let mut bytes = header.into_bytes();
-        bytes.resize(offsets[0], 0);
-        for (index, payload) in payloads.iter().enumerate() {
-            bytes.resize(offsets[index], 0);
-            bytes.extend_from_slice(payload);
+        let mut bytes = (lines.join("\n") + "\n").into_bytes();
+        for (offset, tensor) in offsets.iter_mut().zip(tensors) {
+            *offset = bytes.len().next_multiple_of(256);
+            bytes.resize(*offset, 0);
+            bytes.extend_from_slice(&tensor.4);
         }
         if file_bytes == bytes.len() {
             return bytes;
@@ -306,19 +342,21 @@ fn build_package(tensors: &[(String, DType, Vec<u64>, Vec<u8>)], extra: &[String
     panic!("package layout did not converge")
 }
 
-fn digest_hex(digest: &[u8; 32]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+fn kernels() -> TempDir {
+    mock_kernel_pack(REAL_MANIFEST, "mock cubin", |_| ())
 }
 
-fn kernels() -> Directory {
-    mock_kernel_pack(REAL_MANIFEST, "mock cubin")
-}
-
-fn mock_kernel_pack(template: &str, image_label: &str) -> Directory {
-    let directory = Directory::new();
+/// The kernels of `template` with mock cubins; `patch` runs on every kernel and variant first.
+pub(super) fn mock_kernel_pack(
+    template: &str,
+    image_label: &str,
+    patch: impl Fn(&mut Value),
+) -> TempDir {
+    let directory = TempDir::new("layer0-executor");
     let mut manifest: Value = serde_json::from_str(template).unwrap();
     for entry in manifest["kernels"].as_array_mut().unwrap() {
         let build = |entry: &mut Value| {
+            patch(entry);
             let cubin = entry["cubin"].as_str().unwrap();
             let image = format!("{image_label} for {cubin}");
             std::fs::write(directory.0.join(cubin), &image).unwrap();
@@ -333,11 +371,11 @@ fn mock_kernel_pack(template: &str, image_label: &str) -> Directory {
     directory
 }
 
-fn read_manifest(directory: &Directory) -> Value {
+fn read_manifest(directory: &TempDir) -> Value {
     serde_json::from_slice(&std::fs::read(directory.0.join("manifest.json")).unwrap()).unwrap()
 }
 
-fn write_manifest(directory: &Directory, manifest: &Value) {
+fn write_manifest(directory: &TempDir, manifest: &Value) {
     std::fs::write(
         directory.0.join("manifest.json"),
         serde_json::to_string_pretty(manifest).unwrap(),
@@ -353,18 +391,14 @@ fn cuda_manifest(entries: Vec<Value>) -> Value {
     })
 }
 
-fn mock_pack(write: impl FnOnce(&Path)) -> Directory {
-    let directory = Directory::new();
+fn mock_pack(write: impl FnOnce(&Path)) -> TempDir {
+    let directory = TempDir::new("layer0-executor");
     write(&directory.0);
     directory
 }
 
-fn marlin_kernels() -> Directory {
-    marlin_kernels_with_dual_scale(true)
-}
-
-fn marlin_kernels_with_dual_scale(dual_w13_global_scale: bool) -> Directory {
-    let directory = Directory::new();
+pub(super) fn marlin_kernels() -> TempDir {
+    let directory = TempDir::new("layer0-executor");
     let gemm_arguments = serde_json::json!([
         {"name":"A","type":"*bf16"}, {"name":"B","type":"*u8"},
         {"name":"C","type":"*bf16"}, {"name":"C_tmp","type":"*fp32"},
@@ -379,19 +413,16 @@ fn marlin_kernels_with_dual_scale(dual_w13_global_scale: bool) -> Directory {
         {"name":"use_atomic_add","type":"i32"}, {"name":"use_fp32_reduce","type":"i32"}
     ]);
     let mut entries = Vec::new();
-    let marlin_digest = digest_hex(sha256(b"marlin mock cubin").as_bytes());
+    let marlin_digest = sha256(b"marlin mock cubin").hex();
     for (name, k, n, threads, shared) in [
         ("marlin_nvfp4_m8_k128_n128_t256", 128, 128, 256, 57_600),
         ("marlin_nvfp4_m8_k64_n128_t128", 64, 128, 128, 28_928),
         ("marlin_nvfp4_m8_k128_n64_t128", 128, 64, 128, 37_120),
     ] {
-        let mut constexprs = serde_json::json!({
+        let constexprs = serde_json::json!({
             "MOE_BLOCK_SIZE": 8, "THREAD_K": k, "THREAD_N": n,
-            "THREADS": threads, "STAGES": 4, "GROUP_BLOCKS": 1
+            "THREADS": threads, "STAGES": 4, "GROUP_BLOCKS": 1, "dual_w13_global_scale": 1
         });
-        if dual_w13_global_scale {
-            constexprs["dual_w13_global_scale"] = serde_json::json!(1);
-        }
         entries.push(serde_json::json!({
             "name": name, "entry_symbol": name, "arguments": gemm_arguments.clone(),
             "hidden_arguments": [], "constexprs": constexprs,
@@ -400,7 +431,7 @@ fn marlin_kernels_with_dual_scale(dual_w13_global_scale: bool) -> Directory {
             "cubin": "marlin_moe.cubin", "sha256": marlin_digest.clone()
         }));
     }
-    let repack_digest = digest_hex(sha256(b"repack mock cubin").as_bytes());
+    let repack_digest = sha256(b"repack mock cubin").hex();
     for (name, arguments, warps, shared) in [
         (
             "marlin_repack_nvfp4",
@@ -462,7 +493,7 @@ fn marlin_kernels_with_dual_scale(dual_w13_global_scale: bool) -> Directory {
             0,
         ),
     ] {
-        let constexprs = if dual_w13_global_scale && name == "marlin_nvfp4_process_global_scales" {
+        let constexprs = if name == "marlin_nvfp4_process_global_scales" {
             serde_json::json!({"dual_w13_global_scale": 1})
         } else {
             serde_json::json!({})
@@ -480,14 +511,8 @@ fn marlin_kernels_with_dual_scale(dual_w13_global_scale: bool) -> Directory {
     directory
 }
 
-fn load<'ctx>(ctx: &'ctx Context, package: &[u8], directory: &Directory) -> Layer0Executor<'ctx> {
-    Layer0Executor::load_impl(
-        ctx,
-        ExecutionPackage::parse(package).unwrap(),
-        &directory.0,
-        false,
-    )
-    .unwrap()
+fn load<'ctx>(ctx: &'ctx Context, package: &[u8], directory: &TempDir) -> Layer0Executor<'ctx> {
+    load_with(ctx, package, directory, &ExecutorOptions::default()).unwrap()
 }
 
 fn decode(request: Request, tokens: usize) -> DecodeRequest {
@@ -495,10 +520,6 @@ fn decode(request: Request, tokens: usize) -> DecodeRequest {
         request,
         tokens_bf16: vec![0; tokens * HC_WIDTH],
         token_ids: (0..tokens as i64).map(|token| 100 + token).collect(),
-        entry_pending: None,
-        layer_inputs: Vec::new(),
-        mtp_glue: None,
-        device_inputs: false,
     }
 }
 
@@ -573,8 +594,8 @@ fn golden(m: u32, batch: u32) -> Vec<(String, [u32; 3])> {
     .collect()
 }
 
-fn gdn_cuda_decode_pack() -> Directory {
-    let directory = mock_pack(gdn_cuda::write_mock_pack_with_tree);
+fn gdn_cuda_decode_pack() -> TempDir {
+    let directory = mock_pack(gdn_cuda::write_mock_pack);
     let mut manifest = read_manifest(&directory);
     manifest["kernels"].as_array_mut().unwrap().retain(|entry| {
         matches!(
@@ -615,43 +636,6 @@ fn load_reports_a_kernel_set_built_before_the_commit_restore() {
 }
 
 #[test]
-fn load_reports_a_kernel_set_built_before_the_drafter_hidden_norm() {
-    let ctx = context();
-    let (glue, records) = mtp_glue_directory();
-    let package = mtp_package(&records);
-    let (directory, qsa) = (kernels(), qsa_kernels());
-    let mut manifest = read_manifest(&directory);
-    manifest["kernels"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|kernel| kernel["name"] != "mtp_hidden_norm");
-    write_manifest(&directory, &manifest);
-    let options = ExecutorOptions {
-        qsa_kernels: Some(qsa.0.clone()),
-        mtp_head: true,
-        external_lm_head: true,
-        ..ple_options(&package, &glue)
-    };
-    let error = load_with(&ctx, &package, &directory, &options)
-        .err()
-        .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("no mtp_hidden_norm (drafter hidden norm); rebuild the layer-0 kernel set"),
-        "{error}"
-    );
-    // Only the drafter launches it: the other ranks still load.
-    load_with(
-        &ctx,
-        &tiny_package(),
-        &directory,
-        &ExecutorOptions::default(),
-    )
-    .unwrap();
-}
-
-#[test]
 fn load_uploads_with_one_fence() {
     let ctx = context();
     let package = tiny_package();
@@ -664,7 +648,7 @@ fn load_uploads_with_one_fence() {
             .iter()
             .filter(|operation| **operation == Operation::CopyHostToDevice)
             .count(),
-        TENSOR_SPECS.len()
+        tensor_specs_for(MODEL).len()
     );
     assert_eq!(
         calls
@@ -680,7 +664,7 @@ fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
     let ctx = context();
     mock::enable_upload_contents();
     let directory = kernels();
-    let checkpoint = Directory::new();
+    let checkpoint = TempDir::new("layer0-executor");
     let reference_name = "layers.0.linear_attn.dt_bias";
     let reference_bytes = [0x34, 0x12, 0x56, 0x78, 0, 0];
     std::fs::write(
@@ -688,7 +672,7 @@ fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
         [0, 0, 0, 0x34, 0x12, 0, 0, 0, 0, 0x56, 0x78],
     )
     .unwrap();
-    let tensors: Vec<_> = TENSOR_SPECS
+    let tensors: Vec<_> = tensor_specs_for(MODEL)
         .iter()
         .map(|spec| {
             let (shape, payload) = if spec.name == "linear_attn.dt_bias" {
@@ -700,6 +684,7 @@ fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
                 format!("layers.0.{}", spec.name),
                 spec.dtype,
                 shape,
+                spec.layout,
                 payload,
             )
         })
@@ -711,11 +696,11 @@ fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
         format!("device_tensor {reference_name} bf16 3 row-major 2 2"),
         format!(
             "device_range {reference_name} weights.bin 3 2 {}",
-            digest_hex(sha256(&reference_bytes[..2]).as_bytes())
+            sha256(&reference_bytes[..2]).hex()
         ),
         format!(
             "device_range {reference_name} weights.bin 9 2 {}",
-            digest_hex(sha256(&reference_bytes[2..4]).as_bytes())
+            sha256(&reference_bytes[2..4]).hex()
         ),
         format!("provenance {reference_name} host-copy synthetic.source"),
     ];
@@ -795,7 +780,7 @@ fn multi_range_weights_upload_the_same_bytes_as_embedded_weights() {
 
 #[test]
 fn startup_cubins_share_bytes_across_ranks_and_verify_each_manifest() {
-    let directory = Directory::new();
+    let directory = TempDir::new("layer0-executor");
     let mut spec = KernelManifest::parse(REAL_MANIFEST)
         .unwrap()
         .kernels
@@ -886,7 +871,7 @@ fn slot_exhaustion_and_double_release_are_typed_errors() {
         Err(ExecutorError::DoubleRelease)
     ));
     assert!(matches!(
-        executor.step(&[decode(requests[0], 1)]),
+        executor.step_generation_timed(&[decode(requests[0], 1)]),
         Err(ExecutorError::InvalidRequest)
     ));
 }
@@ -911,7 +896,7 @@ fn slot_state_rejects_illegal_transitions() {
 
     let mut free = Slot::free(MAX_STEP_TOKENS);
     assert!(matches!(
-        free.begin_step(StepKind::Reference),
+        free.begin_step(StepKind::GenerationDecode),
         Err(ExecutorError::DoubleRelease)
     ));
     assert!(matches!(
@@ -927,7 +912,9 @@ fn commit_selects_only_the_requested_snapshot() {
     let directory = kernels();
     let mut executor = load(&ctx, &package, &directory);
     let request = executor.acquire().unwrap();
-    executor.step(&[decode(request, 5)]).unwrap();
+    executor
+        .step_generation_timed(&[decode(request, 5)])
+        .unwrap();
     assert_eq!(executor.staging.conv_accepted.as_slice().unwrap()[0], 1);
     assert_eq!(
         executor.staging.recurrent_accepted.as_slice().unwrap()[0],
@@ -949,7 +936,9 @@ fn commit_selects_only_the_requested_snapshot() {
     let pool = executor.states[0].gdn().unwrap();
     let (snapshots, conv) = (pool.conv_snapshots.address(), pool.conv.address());
     assert_eq!(restore_launches(), [(snapshots, conv, vec![(0, 2)])]);
-    executor.step(&[decode(request, 1)]).unwrap();
+    executor
+        .step_generation_timed(&[decode(request, 1)])
+        .unwrap();
     assert_eq!(
         executor.staging.recurrent_accepted.as_slice().unwrap()[0],
         3
@@ -978,7 +967,7 @@ fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
         .collect();
     mock::clear_calls();
     mock::clear_launches();
-    let eager_output = eager.step(&eager_decodes).unwrap();
+    eager.step_generation_timed(&eager_decodes).unwrap();
     let calls = mock::calls();
     assert!(!calls.contains(&Operation::StreamBeginCapture), "{calls:?}");
     assert!(!calls.contains(&Operation::GraphLaunch), "{calls:?}");
@@ -1000,9 +989,7 @@ fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
     mock::clear_device_copies();
     mock::clear_uploads();
     mock::clear_graph_launches();
-    let (captured_output, timing) = graph.step_timed(&decodes).unwrap();
-    assert!(timing.graph.instantiate_seconds.is_some());
-    assert!(!timing.graph.replay);
+    graph.step_generation_timed(&decodes).unwrap();
     let expected = golden(4, 2);
     let captured: Vec<_> = mock::captured_launches()
         .into_iter()
@@ -1018,10 +1005,6 @@ fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
     let (eager_copies, capture_copies) = copies.split_at(copies.len() / 2);
     assert_eq!(eager_copies, capture_copies);
     assert_eq!(mock::captured_copies(), capture_copies);
-    assert_eq!(
-        timing.graph.nodes,
-        Some(expected.len() + capture_copies.len())
-    );
     let calls = mock::calls();
     assert_eq!(
         calls
@@ -1032,10 +1015,6 @@ fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
     );
     assert_eq!(mock::graph_launch_count(), 0);
     assert_eq!(graph.graph_bucket_count(), 1);
-    assert_eq!(
-        super::outputs_first_bit_difference(&eager_output, &captured_output),
-        None
-    );
     let first_uploads = mock::uploads();
     for request in &requests {
         graph.commit(*request, 1).unwrap();
@@ -1046,17 +1025,10 @@ fn cuda_graph_capture_matches_eager_and_replays_with_one_launch() {
     mock::clear_launches();
     mock::clear_uploads();
     mock::clear_graph_launches();
-    let (replay_output, timing) = graph.step_timed(&decodes).unwrap();
-    assert!(timing.graph.replay);
-    assert_eq!(timing.graph.instantiate_seconds, None);
+    graph.step_generation_timed(&decodes).unwrap();
     assert!(mock::launches().is_empty());
     assert_eq!(mock::graph_launch_count(), 1);
     assert_eq!(mock::uploads(), first_uploads);
-    let eager_output = eager.step(&eager_decodes).unwrap();
-    assert_eq!(
-        super::outputs_first_bit_difference(&eager_output, &replay_output),
-        None
-    );
 }
 
 #[test]
@@ -1070,45 +1042,18 @@ fn cuda_graph_id_only_requests_use_token_count() {
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     let request = executor.acquire().unwrap();
-    executor.initialize(request, &fresh_state()).unwrap();
+    executor.initialize_fresh(request).unwrap();
     let embedded = || DecodeRequest {
         tokens_bf16: Vec::new(),
         token_ids: vec![2, 5],
         ..decode(request, 0)
     };
-    executor.step(&[embedded()]).unwrap();
+    executor.step_generation_timed(&[embedded()]).unwrap();
     assert_eq!(executor.graph_bucket_count(), 1);
     executor.commit(request, 1).unwrap();
     mock::clear_graph_launches();
-    executor.step(&[embedded()]).unwrap();
+    executor.step_generation_timed(&[embedded()]).unwrap();
     assert_eq!(mock::graph_launch_count(), 1);
-}
-
-#[test]
-fn cuda_graph_key_distinguishes_layer_input_mode() {
-    let ctx = context();
-    let package = hybrid_package();
-    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
-    let options = ExecutorOptions {
-        layer_inputs: true,
-        cuda_graph: true,
-        ..hybrid_options(&package, &table, &qsa)
-    };
-    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
-    let request = executor.acquire().unwrap();
-    executor.initialize(request, &fresh_state()).unwrap();
-    executor.step(&[decode(request, 2)]).unwrap();
-    assert_eq!(executor.graph_bucket_count(), 1);
-    executor.commit(request, 1).unwrap();
-    let input = || LayerInput {
-        streams_bf16: vec![0; 2 * HC_WIDTH],
-        block_bf16: vec![0; 2 * HIDDEN_SIZE],
-        injection_bf16: vec![0; 2 * HC_STREAMS],
-    };
-    let mut isolated = decode(request, 2);
-    isolated.layer_inputs = (1..4).map(|_| input()).collect();
-    executor.step(&[isolated]).unwrap();
-    assert_eq!(executor.graph_bucket_count(), 2);
 }
 
 #[test]
@@ -1126,7 +1071,7 @@ fn cuda_graph_non_uniform_batch_stays_eager() {
     mock::clear_calls();
     mock::clear_launches();
     executor
-        .step(&[decode(first, 1), decode(second, 3)])
+        .step_generation_timed(&[decode(first, 1), decode(second, 3)])
         .unwrap();
     assert!(!mock::calls().contains(&Operation::StreamBeginCapture));
     assert_eq!(executor.graph_bucket_count(), 0);
@@ -1138,10 +1083,10 @@ fn cuda_graph_non_uniform_batch_stays_eager() {
     assert_eq!(actual, expected);
 }
 
-fn load_with<'ctx>(
+pub(super) fn load_with<'ctx>(
     ctx: &'ctx Context,
     package: &[u8],
-    kernels: &Directory,
+    kernels: &TempDir,
     options: &ExecutorOptions,
 ) -> Result<Layer0Executor<'ctx>, ExecutorError> {
     Layer0Executor::load_timed_impl(
@@ -1164,7 +1109,9 @@ fn range_commit_restores_every_layer_and_the_ple_state() {
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     let request = executor.acquire().unwrap();
     assert_eq!(executor.slots[0].ngram_context, [248044; 2]);
-    executor.step(&[decode(request, 3)]).unwrap();
+    executor
+        .step_generation_timed(&[decode(request, 3)])
+        .unwrap();
     mock::clear_device_copies();
     mock::clear_launches();
     executor.commit(request, 1).unwrap();
@@ -1207,7 +1154,6 @@ fn long_prefill_with_ple_hashes_all_rows_and_commits_only_final_history() {
     let directory = kernels();
     let table = ple_directory();
     let options = ExecutorOptions {
-        pipeline_payload: true,
         cuda_graph: true,
         ..ple_options(&package, &table)
     };
@@ -1215,12 +1161,10 @@ fn long_prefill_with_ple_hashes_all_rows_and_commits_only_final_history() {
     let request = executor.acquire().unwrap();
     executor.initialize_fresh(request).unwrap();
     mock::clear_launches();
-    let (output, timing) = executor
+    executor
         .step_generation_timed(&[decode(request, 80)])
         .unwrap();
-    assert_eq!(output.requests[0].payload_bf16.len(), 80 * HC_WIDTH);
-    assert!(!timing.graph.replay);
-    assert_eq!(timing.graph.instantiate_seconds, None);
+    assert_eq!(executor.graph_bucket_count(), 0);
     assert!(
         mock::launches()
             .iter()
@@ -1282,7 +1226,7 @@ fn ple_packages_need_their_host_table_and_token_ids() {
     let mut missing = decode(request, 2);
     missing.token_ids.clear();
     assert!(matches!(
-        executor.step(&[missing]),
+        executor.step_generation_timed(&[missing]),
         Err(ExecutorError::InvalidBatch(_))
     ));
 
@@ -1297,14 +1241,14 @@ fn ple_packages_need_their_host_table_and_token_ids() {
     ));
 }
 
-const QSA_MANIFEST: &str = include_str!("../../../docs/kernels-qsa.manifest.json");
+pub(super) const QSA_MANIFEST: &str = include_str!("../../../docs/kernels-qsa.manifest.json");
 
 /// GDN layers 0..=2 (PLE on layer 1) and QSA layer 3 with `[1]` shapes, `hybrid_decode 0-3`.
 fn hybrid_package() -> Vec<u8> {
     hybrid_package_through(3, false)
 }
 
-const EMBEDDING_FILE: &str = "embed.bin";
+pub(super) const EMBEDDING_FILE: &str = "embed.bin";
 
 const TEST_VOCAB: usize = 8;
 
@@ -1318,35 +1262,27 @@ fn embedding_table() -> Vec<u8> {
 /// Layers 0..=last in the real [linear x3, full] pattern (QSA at 3, 7, ...), PLE at layer 1, and
 /// optionally the token embedding as a host tensor.
 fn hybrid_package_through(last: u32, embedding: bool) -> Vec<u8> {
-    let mut tensors = layer_tensors(0..=last, true);
-    tensors.extend(ple_tensors());
-    let mut extra = vec![
-        format!("shape hybrid_decode 0-{last} 1 16 4"),
-        format!(
-            "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,160 row-major {PLE_TABLE_FILE} 0 2560 {}",
-            digest_hex(sha256(&ple_table()).as_bytes())
-        ),
-        "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
-            .to_owned(),
-    ];
+    let mut tensors = layer_tensors(MODEL, 0..=last, true);
+    let mut extra = vec![format!("shape hybrid_decode 0-{last} 1 16 4")];
+    add_ple(MODEL, PLE_SCALE, &mut tensors, &mut extra);
     if embedding {
-        let table = embedding_table();
-        extra.push(format!(
-            "host_tensor {EMBEDDING} bf16 {TEST_VOCAB},{HIDDEN_SIZE} row-major {EMBEDDING_FILE} 0 {} {}",
-            table.len(),
-            digest_hex(sha256(&table).as_bytes())
+        extra.extend(host_tensor(
+            EMBEDDING,
+            DType::Bf16,
+            &[TEST_VOCAB as u64, HIDDEN_SIZE as u64],
+            EMBEDDING_FILE,
+            &embedding_table(),
         ));
-        extra.push(format!("provenance {EMBEDDING} host-copy synthetic"));
     }
     build_package(&tensors, &extra)
 }
 
 /// The QSA manifest with mock cubins, in its own directory like a `--set qsa` build.
-fn qsa_kernels() -> Directory {
-    mock_kernel_pack(QSA_MANIFEST, "mock qsa cubin")
+fn qsa_kernels() -> TempDir {
+    mock_kernel_pack(QSA_MANIFEST, "mock qsa cubin", |_| ())
 }
 
-fn hybrid_options(package: &[u8], table: &Directory, qsa: &Directory) -> ExecutorOptions {
+fn hybrid_options(package: &[u8], table: &TempDir, qsa: &TempDir) -> ExecutorOptions {
     ExecutorOptions {
         qsa_kernels: Some(qsa.0.clone()),
         ..ple_options(package, table)
@@ -1359,22 +1295,26 @@ fn qsa_stable_splits_keep_buckets_fixed_across_attention_tiles() {
     let package = hybrid_package();
     let (directory, table, qsa_kernels) = (kernels(), ple_directory(), qsa_kernels());
     let options = hybrid_options(&package, &table, &qsa_kernels);
-    let baseline = load_with(&ctx, &package, &directory, &options).unwrap();
-    assert_eq!(baseline.qsa_decode_bucket_for_pos(1, 31).0, 1);
-    assert_eq!(baseline.qsa_decode_bucket_for_pos(1, 32).0, 2);
+    let mut baseline = load_with(&ctx, &package, &directory, &options).unwrap();
+    let bucket = |executor: &mut Layer0Executor<'_>, tokens: u32, position: u32| {
+        executor.qsa.as_mut().unwrap().max_position = position;
+        executor.qsa_decode_bucket(tokens)
+    };
+    assert_eq!(bucket(&mut baseline, 1, 31).0, 1);
+    assert_eq!(bucket(&mut baseline, 1, 32).0, 2);
 
     let options = ExecutorOptions {
         qsa_stable_splits: true,
         ..options
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
-    assert_eq!(executor.footprint(), baseline.footprint());
+    assert_eq!(executor.footprint, baseline.footprint);
     let first_scored_pos = ((qsa::BLOCK_TOPK + 1) * qsa::COMPRESS_RATIO - 1) as u32;
     let partial_slots = executor.qsa.as_ref().unwrap().partial_slots;
     for tokens in 1..=64 {
-        let short_bucket = executor.qsa_decode_bucket_for_pos(tokens, 0);
-        let scored_bucket = executor.qsa_decode_bucket_for_pos(tokens, first_scored_pos);
-        assert_eq!(short_bucket.0, qsa::stable_splits(tokens));
+        let short_bucket = bucket(&mut executor, tokens, 0);
+        let scored_bucket = bucket(&mut executor, tokens, first_scored_pos);
+        assert_eq!(short_bucket.0, qsa::stable_splits_for_sms(tokens, 74));
         assert!((1..=qsa::MAX_SPLITS).contains(&short_bucket.0));
         assert!(tokens as usize * short_bucket.0 as usize <= partial_slots);
         assert_eq!(scored_bucket.0, short_bucket.0);
@@ -1386,18 +1326,18 @@ fn qsa_stable_splits_keep_buckets_fixed_across_attention_tiles() {
                 scored_bucket
             };
             assert_eq!(
-                executor.qsa_decode_bucket_for_pos(tokens, position),
+                bucket(&mut executor, tokens, position),
                 expected,
                 "tokens={tokens}, position={position}"
             );
         }
     }
-    assert_eq!(executor.qsa_decode_bucket_for_pos(1, 4096).0, 16);
+    assert_eq!(bucket(&mut executor, 1, 4096).0, 16);
 
     for (slots, expected) in [(23, 7), (11, 3), (5, 1)] {
         executor.qsa.as_mut().unwrap().partial_slots = slots;
-        assert_eq!(executor.qsa_decode_bucket_for_pos(3, 0).0, expected);
-        assert_eq!(executor.qsa_decode_bucket_for_pos(3, 32).0, expected);
+        assert_eq!(bucket(&mut executor, 3, 0).0, expected);
+        assert_eq!(bucket(&mut executor, 3, 32).0, expected);
         assert!(3 * expected as usize <= slots);
     }
 }
@@ -1419,7 +1359,7 @@ fn qsa_stable_splits_replay_decode_graph_and_preserve_prefill_splits() {
     let batch = [decode(request, 1)];
 
     mock::clear_launches();
-    executor.step(&batch).unwrap();
+    executor.step_generation_timed(&batch).unwrap();
     assert_eq!(executor.qsa.as_ref().unwrap().max_position, 31);
     assert!(
         mock::launches()
@@ -1430,7 +1370,7 @@ fn qsa_stable_splits_replay_decode_graph_and_preserve_prefill_splits() {
     executor.commit(request, 0).unwrap();
 
     mock::clear_calls();
-    executor.step(&batch).unwrap();
+    executor.step_generation_timed(&batch).unwrap();
     assert_eq!(executor.qsa.as_ref().unwrap().max_position, 32);
     assert!(mock::calls().contains(&Operation::GraphLaunch));
     assert_eq!(executor.graph_bucket_count(), 1);
@@ -1447,33 +1387,6 @@ fn qsa_stable_splits_replay_decode_graph_and_preserve_prefill_splits() {
     );
 }
 
-fn fresh_state() -> InitialState {
-    fresh_state_for(&[false, false, false, true])
-}
-
-fn fresh_state_for(kinds: &[bool]) -> InitialState {
-    InitialState {
-        layers: kinds
-            .iter()
-            .copied()
-            .map(|qsa| {
-                if qsa {
-                    LayerState::default()
-                } else {
-                    LayerState {
-                        conv_history_bf16: vec![0; CONV_HISTORY_ELEMENTS],
-                        recurrent_f32: vec![0.0; RECURRENT_STATE_ELEMENTS],
-                        qsa: None,
-                    }
-                }
-            })
-            .collect(),
-        position: -1,
-        ngram_context: vec![1, 2],
-        ple_conv_bf16: Vec::new(),
-    }
-}
-
 #[test]
 fn qsa_caches_follow_the_accepted_count_without_restore_copies() {
     let ctx = context();
@@ -1483,29 +1396,11 @@ fn qsa_caches_follow_the_accepted_count_without_restore_copies() {
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
     let _first = executor.acquire().unwrap();
     let request = executor.acquire().unwrap();
-    // History for positions 0..=5: six K/V rows, one compressed block, an open group 4..=5.
-    let mut state = fresh_state();
-    state.position = 5;
-    state.layers[3].qsa = Some(QsaHistory {
-        key_bf16: vec![1; 6 * QSA_ROW],
-        value_bf16: vec![2; 6 * QSA_ROW],
-        ring_bf16: vec![3; RING * INDEX_DIM],
-        compressed_bf16: vec![4; INDEX_DIM],
-    });
-    let mut short = state.clone();
-    short.layers[3]
-        .qsa
-        .as_mut()
-        .unwrap()
-        .compressed_bf16
-        .clear();
-    assert!(matches!(
-        executor.initialize(request, &short),
-        Err(ExecutorError::InvalidBatch(_))
-    ));
-    executor.initialize(request, &state).unwrap();
+    executor.slots[request.slot_index()].position = 5;
 
-    executor.step(&[decode(request, 5)]).unwrap();
+    executor
+        .step_generation_timed(&[decode(request, 5)])
+        .unwrap();
     let staged = |executor: &Layer0Executor<'_>, len: usize| {
         executor
             .qsa
@@ -1543,29 +1438,21 @@ fn qsa_caches_follow_the_accepted_count_without_restore_copies() {
         executor.ple.as_ref().unwrap().state.address() + (2 * PLE_STATE_ELEMENTS * 2) as u64
     );
     // Tokens 0..=1 accepted: the next step rewrites rejected positions 8.. from position 8.
-    let output = executor.step(&[decode(request, 2)]).unwrap();
+    executor
+        .step_generation_timed(&[decode(request, 2)])
+        .unwrap();
     assert_eq!(staged(&executor, 2), [8, 9]);
     assert_eq!(executor.qsa.as_ref().unwrap().max_position, 9);
-    assert_eq!(output.layers[3].requests[0].snapshots[1].position, 9);
     executor.commit(request, 1).unwrap();
     // A step past the allocated context is rejected before anything is staged.
-    let mut far = fresh_state();
-    far.position = DEFAULT_MAX_CONTEXT as i64 - 3;
-    far.layers[3].qsa = Some(QsaHistory {
-        key_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) * QSA_ROW],
-        value_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) * QSA_ROW],
-        // Position MAX-3 leaves an open compression group (MAX-2 positions), so the ring is due.
-        ring_bf16: vec![0; RING * INDEX_DIM],
-        compressed_bf16: vec![0; (DEFAULT_MAX_CONTEXT - 2) / 4 * INDEX_DIM],
-    });
-    executor.initialize(request, &far).unwrap();
+    executor.slots[request.slot_index()].position = DEFAULT_MAX_CONTEXT as i64 - 3;
     assert!(matches!(
-        executor.step(&[decode(request, 3)]),
+        executor.step_generation_timed(&[decode(request, 3)]),
         Err(ExecutorError::InvalidBatch(_))
     ));
 }
 
-fn embedding_directory() -> Directory {
+fn embedding_directory() -> TempDir {
     let directory = ple_directory();
     std::fs::write(directory.0.join(EMBEDDING_FILE), embedding_table()).unwrap();
     directory
@@ -1573,22 +1460,20 @@ fn embedding_directory() -> Directory {
 
 #[test]
 fn footprint_is_exactly_what_the_executor_allocates() {
-    for (last, layer_inputs) in [(3, false), (7, true)] {
+    for last in [3, 7] {
         let ctx = context();
         let package = hybrid_package_through(last, false);
         let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
         let options = ExecutorOptions {
             gemm: GemmBackend::MockCublas,
-            layer_inputs,
             max_context: Some(1024),
             ..hybrid_options(&package, &table, &qsa)
         };
         let executor = load_with(&ctx, &package, &directory, &options).unwrap();
-        let footprint = executor.footprint();
+        let footprint = &executor.footprint;
         assert_eq!(footprint.allocated(), mock::allocated_bytes());
         assert_eq!(footprint.reserve, DEVICE_RESERVE_BYTES);
         assert!(footprint.qsa_cache > 0 && footprint.ple_state > 0);
-        assert_eq!(footprint.layer_inputs > 0, layer_inputs);
         assert!(footprint.to_string().contains("gdn_state="));
     }
 }
@@ -1601,7 +1486,7 @@ fn load_refuses_a_range_that_does_not_fit_in_free_device_memory() {
     let options = hybrid_options(&package, &table, &qsa);
     let needed = load_with(&ctx, &package, &directory, &options)
         .unwrap()
-        .footprint()
+        .footprint
         .total();
     mock::set_memory_info(needed - 1, 64 << 30);
     let allocated = mock::allocated_bytes();
@@ -1638,53 +1523,14 @@ fn reused_slots_never_read_the_previous_requests_qsa_ring() {
         &hybrid_options(&package, &table, &qsa),
     )
     .unwrap();
-    let kinds: Vec<_> = executor.layer_kinds().collect();
     // acquire clears the slot's ring rows in each of the two QSA layers.
     mock::clear_calls();
-    let request = executor.acquire().unwrap();
+    executor.acquire().unwrap();
     let uploads = mock::calls()
         .iter()
         .filter(|call| **call == Operation::CopyHostToDevice)
         .count();
     assert_eq!(uploads, 2);
-    // Position 5: positions 4..=5 form an open group whose ring rows must be supplied.
-    let history = |ring: usize| QsaHistory {
-        key_bf16: vec![0; 6 * QSA_ROW],
-        value_bf16: vec![0; 6 * QSA_ROW],
-        ring_bf16: vec![0; ring],
-        compressed_bf16: vec![0; INDEX_DIM],
-    };
-    let mut state = fresh_state_for(&kinds);
-    state.position = 5;
-    for layer in [3, 7] {
-        state.layers[layer].qsa = Some(history(0));
-    }
-    assert!(matches!(
-        executor.initialize(request, &state),
-        Err(ExecutorError::InvalidBatch(_))
-    ));
-    for layer in [3, 7] {
-        state.layers[layer].qsa = Some(history(RING * INDEX_DIM));
-    }
-    executor.initialize(request, &state).unwrap();
-    // Position 7 closes the group: an empty ring is accepted and uploaded as zeros (ring,
-    // key, value and compressed rows per QSA layer).
-    state.position = 7;
-    for layer in [3, 7] {
-        state.layers[layer].qsa = Some(QsaHistory {
-            key_bf16: vec![0; 8 * QSA_ROW],
-            value_bf16: vec![0; 8 * QSA_ROW],
-            ring_bf16: Vec::new(),
-            compressed_bf16: vec![0; 2 * INDEX_DIM],
-        });
-    }
-    mock::clear_calls();
-    executor.initialize(request, &state).unwrap();
-    let uploads = mock::calls()
-        .iter()
-        .filter(|call| **call == Operation::CopyHostToDevice)
-        .count();
-    assert!(uploads >= 2 * 4, "{uploads}");
 }
 
 #[test]
@@ -1750,130 +1596,22 @@ fn max_context_must_be_a_page_multiple_before_anything_is_allocated() {
 
 /// Layers 24..=47 in the real [linear x3, full] pattern plus the final head; no PLE.
 fn rank1_package() -> Vec<u8> {
-    let mut tensors = layer_tensors(24..=47, true);
-    tensors.extend(head_tensors());
+    let mut tensors = layer_tensors(MODEL, 24..=47, true);
+    tensors.extend(head_tensors(MODEL));
     build_package(&tensors, &["shape hybrid_decode 24-47 1 16 4".to_owned()])
 }
 
-const MTP_GLUE_FILE: &str = "mtp-glue.bin";
-
-/// Embedding + glue host tensors for the MTP package, one zeroed file.
-fn mtp_glue_directory() -> (Directory, Vec<String>) {
-    mtp_glue_directory_with(TEST_VOCAB, false)
-}
-
-/// `distinct`: one-hot embedding rows (id i -> 1.0 at column i) and unit
-/// norm weights, so the glue output depends on the token id.
-fn mtp_glue_directory_with(vocab: usize, distinct: bool) -> (Directory, Vec<String>) {
-    let directory = Directory::new();
-    let parts: [(&str, String, usize); 3] = [
-        (
-            EMBEDDING,
-            format!("{vocab},{HIDDEN_SIZE}"),
-            vocab * HIDDEN_SIZE * 2,
-        ),
-        (
-            "mtp.pre_fc_norm_embedding.weight",
-            format!("{HIDDEN_SIZE}"),
-            HIDDEN_SIZE * 2,
-        ),
-        (
-            "mtp.pre_fc_norm_hidden.weight",
-            format!("{}", HC_STREAMS * HIDDEN_SIZE),
-            HC_STREAMS * HIDDEN_SIZE * 2,
-        ),
-    ];
-    let mut bytes = Vec::new();
-    let mut extra = Vec::new();
-    for (name, shape, len) in parts {
-        let offset = bytes.len();
-        bytes.resize(offset + len, 0);
-        if distinct {
-            let one = 0x3F80u16.to_le_bytes();
-            let part = &mut bytes[offset..];
-            if name == EMBEDDING {
-                for id in 0..vocab.min(HIDDEN_SIZE) {
-                    let at = (id * HIDDEN_SIZE + id) * 2;
-                    part[at..at + 2].copy_from_slice(&one);
-                }
-            } else {
-                for value in part.as_chunks_mut::<2>().0 {
-                    value.copy_from_slice(&one);
-                }
-            }
-        }
-        extra.push(format!(
-            "host_tensor {name} bf16 {shape} row-major {MTP_GLUE_FILE} {offset} {len} {}",
-            digest_hex(sha256(&bytes[offset..]).as_bytes())
-        ));
-        extra.push(format!("provenance {name} host-copy synthetic"));
-    }
-    std::fs::write(directory.0.join(MTP_GLUE_FILE), bytes).unwrap();
-    (directory, extra)
-}
-
-/// The layer-48 MTP package: one QSA layer, the mixer (no lm_head — shared
-/// from rank 1 at load), glue hosts.
-fn mtp_package(glue_records: &[String]) -> Vec<u8> {
-    let mut tensors: Vec<_> = TENSOR_SPECS
-        .iter()
-        .filter(|spec| !spec.name.starts_with("linear_attn."))
-        .chain(QSA_TENSOR_SPECS)
-        .map(|spec| {
-            (
-                format!("layers.{MTP_LAYER}.{}", spec.name),
-                spec.dtype,
-                vec![1],
-                vec![0; spec.dtype.byte_width() as usize],
-            )
-        })
-        .collect();
-    for spec in HEAD_TENSOR_SPECS
-        .iter()
-        .filter(|spec| spec.name != "lm_head.weight")
-    {
-        tensors.push((
-            spec.name.to_owned(),
-            spec.dtype,
-            vec![1],
-            vec![0; spec.dtype.byte_width() as usize],
-        ));
-    }
-    for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"] {
-        tensors.push((name.to_owned(), DType::Bf16, vec![1], vec![0; 2]));
-    }
-    let mut extra = vec!["shape hybrid_decode 48 1 16 4".to_owned()];
-    extra.extend(glue_records.iter().cloned());
-    build_package(&tensors, &extra)
-}
-
+/// A drafter reads a step's taps by address, with no wait across the two
+/// streams. That is sound only while the step has completed on the device
+/// before it returns: an event sync must follow its last launch.
 #[test]
-fn rewind_rejects_gdn_executors_and_forward_moves() {
-    let ctx = context();
-    let package = tiny_package();
-    let directory = kernels();
-    let mut executor = load(&ctx, &package, &directory);
-    let request = executor.acquire().unwrap();
-    executor.initialize_fresh(request).unwrap();
-    assert!(matches!(
-        executor.rewind(request, -1),
-        Err(ExecutorError::InvalidPackage(_))
-    ));
-}
-
-/// A drafter reads a kept-multi step's rows by address, with no wait across
-/// the two executors' streams. That is sound only while the step has
-/// completed on the device before it returns: an event sync must follow its
-/// last launch.
-#[test]
-fn keep_multi_step_completes_on_device_and_names_its_rows() {
+fn generation_step_completes_on_device_and_downloads_only_the_argmax() {
     let ctx = context();
     let package = rank1_package();
     let (directory, qsa) = (kernels(), qsa_kernels());
     let options = ExecutorOptions {
         qsa_kernels: Some(qsa.0.clone()),
         final_head: true,
-        head_multi: true,
         ..ExecutorOptions::default()
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
@@ -1881,11 +1619,10 @@ fn keep_multi_step_completes_on_device_and_names_its_rows() {
     for &request in &requests {
         executor.initialize_fresh(request).unwrap();
     }
-    assert!(executor.device_multi_rows(requests[1]).is_err());
     mock::clear_calls();
     mock::clear_uploads();
     let batch = [decode(requests[0], 5), decode(requests[1], 5)];
-    let (output, _) = executor.step_generation_keep_multi(&batch, false).unwrap();
+    let (output, _) = executor.step_generation_timed(&batch).unwrap();
     let calls = mock::calls();
     let last_launch = calls
         .iter()
@@ -1893,43 +1630,11 @@ fn keep_multi_step_completes_on_device_and_names_its_rows() {
         .unwrap();
     assert!(calls[last_launch..].contains(&Operation::EventSynchronize));
 
-    // Every row's argmax comes down; the multi rows do not.
     assert_eq!(mock::downloads(), [10 * 4]);
-    for request in &output.requests {
-        assert_eq!(request.argmax.len(), 5);
-        assert!(request.multi_bf16.is_empty());
-    }
-    let rows = executor.device_multi_rows(requests[1]).unwrap();
-    assert_eq!(
-        rows,
-        DeviceMultiRows {
-            buffer: executor.scratch.streams_a.address(),
-            context: ctx.raw_handle(),
-            first_row: 5,
-            rows: 5,
-        }
-    );
-    assert_eq!(rows.prefix(3), Some(DeviceMultiRows { rows: 3, ..rows }));
-    assert_eq!(rows.prefix(0), None);
-    assert_eq!(rows.prefix(6), None);
-    assert_eq!(
-        rows.last(),
-        DeviceMultiRows {
-            first_row: 9,
-            rows: 1,
-            ..rows
-        }
-    );
+    assert!(output.requests.iter().all(|out| out.next_token.is_some()));
     executor
         .commit_many(&[(requests[0], 4), (requests[1], 4)])
         .unwrap();
-    // A step without request 1 overwrites its rows, so its handle is refused.
-    executor
-        .step_generation_keep_multi(&[decode(requests[0], 1)], false)
-        .unwrap();
-    assert!(executor.device_multi_rows(requests[1]).is_err());
-    assert_eq!(executor.device_multi_rows(requests[0]).unwrap().rows(), 1);
-    executor.commit(requests[0], 0).unwrap();
     for request in requests {
         executor.release(request).unwrap();
     }
@@ -1941,7 +1646,6 @@ fn commit_many_restores_decode_entries_with_one_launch_per_gdn_pool() {
     let package = hybrid_package();
     let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
     let options = ExecutorOptions {
-        pipeline_payload: true,
         ..hybrid_options(&package, &table, &qsa)
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
@@ -2057,20 +1761,25 @@ fn commit_many_validates_every_entry_before_mutating_state() {
     let b = executor.acquire().unwrap();
     executor.initialize_fresh(a).unwrap();
     executor.initialize_fresh(b).unwrap();
-    executor.step(&[decode(a, 1), decode(b, 1)]).unwrap();
-    let before: Vec<_> = executor
-        .slots
-        .iter()
-        .map(|slot| {
-            (
-                slot.is_pending(),
-                slot.recurrent_index,
-                slot.position,
-                slot.ngram_context,
-                slot.step_tokens.clone(),
-            )
-        })
-        .collect();
+    executor
+        .step_generation_timed(&[decode(a, 1), decode(b, 1)])
+        .unwrap();
+    let slot_states = |executor: &Layer0Executor<'_>| -> Vec<_> {
+        executor
+            .slots
+            .iter()
+            .map(|slot| {
+                (
+                    slot.is_pending(),
+                    slot.recurrent_index,
+                    slot.position,
+                    slot.ngram_context,
+                    slot.step_tokens.clone(),
+                )
+            })
+            .collect()
+    };
+    let before = slot_states(&executor);
     mock::clear_uploads();
     mock::clear_device_copies();
     assert!(matches!(
@@ -2081,20 +1790,11 @@ fn commit_many_validates_every_entry_before_mutating_state() {
         executor.commit_many(&[(a, 0), (b, 1)]),
         Err(ExecutorError::InvalidAcceptance { maximum: 0 })
     ));
-    let after: Vec<_> = executor
-        .slots
-        .iter()
-        .map(|slot| {
-            (
-                slot.is_pending(),
-                slot.recurrent_index,
-                slot.position,
-                slot.ngram_context,
-                slot.step_tokens.clone(),
-            )
-        })
-        .collect();
-    assert_eq!(after, before, "a later invalid entry commits nothing");
+    assert_eq!(
+        slot_states(&executor),
+        before,
+        "a later invalid entry commits nothing"
+    );
     assert!(mock::uploads().is_empty());
     assert!(mock::device_copies().is_empty());
     executor.commit_many(&[(a, 0), (b, 0)]).unwrap();
@@ -2118,9 +1818,9 @@ fn cuda_graph_capture_stays_eager_below_the_free_memory_floor() {
     executor.initialize_fresh(request).unwrap();
     mock::set_memory_info(GRAPH_CAPTURE_FREE_FLOOR - 1, 64 << 30);
     for expected_eager in 1..=2 {
-        let (_, timing) = executor.step_timed(&[decode(request, 1)]).unwrap();
-        assert!(!timing.graph.replay);
-        assert_eq!(timing.graph.instantiate_seconds, None);
+        executor
+            .step_generation_timed(&[decode(request, 1)])
+            .unwrap();
         assert_eq!(executor.graph_bucket_count(), 0);
         assert_eq!(mock::graph_launch_count(), 0);
         assert_eq!(
@@ -2160,7 +1860,7 @@ fn fast_pipeline_stage_elides_redundant_target_uploads_and_preserves_launches() 
 
     mock::clear_launches();
     mock::clear_uploads();
-    legacy.step(&legacy_batch).unwrap();
+    legacy.step_generation_timed(&legacy_batch).unwrap();
     let legacy_launches: Vec<_> = mock::launches()
         .into_iter()
         .map(|l| (l.name, l.grid, l.block))
@@ -2169,7 +1869,7 @@ fn fast_pipeline_stage_elides_redundant_target_uploads_and_preserves_launches() 
 
     mock::clear_launches();
     mock::clear_uploads();
-    fast.step(&fast_batch).unwrap();
+    fast.step_generation_timed(&fast_batch).unwrap();
     let fast_launches: Vec<_> = mock::launches()
         .into_iter()
         .map(|l| (l.name, l.grid, l.block))
@@ -2201,7 +1901,7 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
     let package = tiny_package();
     let directory = kernels();
     let marlin_dir = marlin_kernels();
-    let router_dir = Directory::new();
+    let router_dir = TempDir::new("layer0-executor");
     router_cuda::write_mock_pack(&router_dir.0);
 
     let default_exec = load_with(
@@ -2271,11 +1971,11 @@ fn dynamic_large_prefill_default_has_zero_vram_delta_and_bounds_check() {
 }
 
 #[test]
-fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() {
+fn enqueue_device_group_detects_corrupt_range_and_deterministic_earliest_error() {
     use crate::execution_package::{DeviceRangeDescriptor, Sha256};
     use std::num::NonZeroU64;
 
-    let dir = Directory::new();
+    let dir = TempDir::new("layer0-executor");
     let file_path = dir.0.join("weights.bin");
     let data: Vec<u8> = (0usize..128 * 1024)
         .map(|i| ((i.wrapping_mul(29) ^ 0x5a) & 0xff) as u8)
@@ -2332,12 +2032,15 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
     let (desc, sources, total) = make_tensor("layers.0.moe.w2_weight", 64, 1024, &[37]);
     let mut staging = ctx.allocate_pinned::<u8>(total).unwrap();
     let mut tensors = HashMap::new();
-    let err = upload_device_group(
+    let err = enqueue_device_group(
         &ctx,
         &stream,
         &mut staging,
         vec![(desc, sources)],
         &mut tensors,
+        false,
+        None,
+        false,
     )
     .unwrap_err();
     assert!(
@@ -2353,12 +2056,15 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
         let (desc1, sources1, total1) = make_tensor("tensor_second", 16, 128, &[0, 5]);
         let mut staging = ctx.allocate_pinned::<u8>(total0 + total1).unwrap();
         let mut tensors = HashMap::new();
-        let err = upload_device_group(
+        let err = enqueue_device_group(
             &ctx,
             &stream,
             &mut staging,
             vec![(desc0, sources0), (desc1, sources1)],
             &mut tensors,
+            false,
+            None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -2424,12 +2130,15 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
         }];
         let mut staging = ctx.allocate_pinned::<u8>(race_len + tiny_len).unwrap();
         let mut tensors = HashMap::new();
-        let err = upload_device_group(
+        let err = enqueue_device_group(
             &ctx,
             &stream,
             &mut staging,
             vec![(first_desc, first_sources), (second_desc, second_sources)],
             &mut tensors,
+            false,
+            None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -2438,99 +2147,29 @@ fn upload_device_group_detects_corrupt_range_and_deterministic_earliest_error() 
         );
         assert!(tensors.is_empty());
     }
-}
 
-#[test]
-fn load_validated_with_options_matches_load_with_options_on_mock_cuda() {
-    let package_bytes = tiny_package();
-    let directory = kernels();
-    let options = ExecutorOptions::default();
-
-    // Public `load_validated_with_options` (strict_shapes = true) must match
-    // `load_with_options` on strict-shape checks and context activation.
-    let ctx_raw = context();
-    let raw_err = Layer0Executor::load_with_options(
-        &ctx_raw,
-        ExecutionPackage::parse(&package_bytes).unwrap(),
-        &directory.0,
-        &options,
-    )
-    .err()
-    .unwrap();
-    let ctx_val = context();
-    let validated = ExecutionPackage::parse(&package_bytes)
-        .unwrap()
-        .validate_with_max_workers(2)
-        .unwrap();
-    let val_err =
-        Layer0Executor::load_validated_with_options(&ctx_val, validated, &directory.0, &options)
-            .err()
-            .unwrap();
-    assert_eq!(raw_err.to_string(), val_err.to_string());
-
-    // Full mock-CUDA executor load via `load_validated_impl` must produce bit-identical
-    // device uploads and identical footprint to `load_timed_impl`, with zero local
-    // package_validation_seconds when pre-validated.
-    let ctx_a = context();
-    mock::enable_upload_contents();
-    let (exec_a, timing_a) = Layer0Executor::load_timed_impl(
-        &ctx_a,
-        ExecutionPackage::parse(&package_bytes).unwrap(),
-        &directory.0,
-        false,
-        &options,
-    )
-    .unwrap();
-    let uploads_a = mock::upload_contents();
-    let footprint_a = exec_a.footprint();
-    let layers_a = exec_a.layers().to_vec();
-
-    let ctx_b = context();
-    mock::enable_upload_contents();
-    let validated = ExecutionPackage::parse(&package_bytes)
-        .unwrap()
-        .validate_with_max_workers(2)
-        .unwrap();
-    let (exec_b, timing_b) = Layer0Executor::load_validated_impl(
-        &ctx_b,
-        validated,
-        &directory.0,
-        false,
-        &options,
-        0.0,
-        None,
-        None,
-        0,
-    )
-    .unwrap();
-    let uploads_b = mock::upload_contents();
-    assert_eq!(exec_b.footprint(), footprint_a);
-    assert_eq!(exec_b.layers(), layers_a.as_slice());
-    assert_eq!(uploads_b, uploads_a);
-    assert!(timing_a.package_validation_seconds >= 0.0);
-    assert_eq!(timing_b.package_validation_seconds, 0.0);
-
-    // `open_host_tensors_from_manifest_cached` matches `open_host_tensors_cached`.
-    let pkg = range_package(1, true);
-    let ple_dir = ple_directory();
-    let host_opts = ExecutorOptions {
-        host_dir: Some(ple_dir.0.clone()),
-        ..ExecutorOptions::default()
-    };
-    let mut cache_bytes = VerifiedHostCache::new();
-    let (opened_bytes, _) = open_host_tensors_cached(&pkg, &host_opts, &mut cache_bytes).unwrap();
-    let validated_range = ExecutionPackage::parse(&pkg).unwrap().validate().unwrap();
-    let mut cache_manifest = VerifiedHostCache::new();
-    let (opened_manifest, _) = open_host_tensors_from_manifest_cached(
-        validated_range.manifest(),
-        &host_opts,
-        &mut cache_manifest,
-    )
-    .unwrap();
-    assert_eq!(cache_manifest.len(), cache_bytes.len());
-    assert_eq!(cache_manifest.misses(), cache_bytes.misses());
-    assert!(opened_bytes.host_tensors.is_some());
-    assert!(opened_manifest.host_tensors.is_some());
+    // Case 4: a failed read (#5) and a corrupt range share a batch; the lower index wins.
+    let empty_path = dir.0.join("empty.bin");
+    std::fs::write(&empty_path, b"").unwrap();
+    let empty = std::fs::File::open(&empty_path).unwrap();
+    for corrupt in [2, 6] {
+        let (desc, mut sources, total) = make_tensor("mixed", 8, 1024, &[corrupt]);
+        sources[5].file = &empty;
+        let mut staging = ctx.allocate_pinned::<u8>(total).unwrap();
+        let err = enqueue_device_group(
+            &ctx,
+            &stream,
+            &mut staging,
+            vec![(desc, sources)],
+            &mut HashMap::new(),
+            false,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let read_failed = matches!(err, ExecutorError::Io { .. });
+        assert_eq!(read_failed, corrupt > 5, "corrupt range {corrupt}: {err:?}");
+    }
 }
 
 #[test]
@@ -2551,29 +2190,14 @@ fn fast_startup_single_pass_matches_two_pass_and_rejects_single_flipped_byte() {
     // 1. Valid single-pass load produces bit-identical uploaded tensors and footprint.
     let ctx_base = context();
     mock::enable_upload_contents();
-    let (exec_base, _) = Layer0Executor::load_timed_impl(
-        &ctx_base,
-        ExecutionPackage::parse(&package_bytes).unwrap(),
-        &directory.0,
-        false,
-        &baseline_opts,
-    )
-    .unwrap();
+    let exec_base = load_with(&ctx_base, &package_bytes, &directory, &baseline_opts).unwrap();
     let uploads_base = mock::upload_contents();
-    let footprint_base = exec_base.footprint();
 
     let ctx_fast = context();
     mock::enable_upload_contents();
-    let (exec_fast, _) = Layer0Executor::load_timed_impl(
-        &ctx_fast,
-        ExecutionPackage::parse(&package_bytes).unwrap(),
-        &directory.0,
-        false,
-        &single_pass_opts,
-    )
-    .unwrap();
+    let exec_fast = load_with(&ctx_fast, &package_bytes, &directory, &single_pass_opts).unwrap();
     let uploads_fast = mock::upload_contents();
-    assert_eq!(exec_fast.footprint(), footprint_base);
+    assert_eq!(exec_fast.footprint, exec_base.footprint);
     assert_eq!(uploads_fast, uploads_base);
 
     // 2. Flip a single byte in a SELECTED inline `.qep` tensor (layer 0): single-pass MUST reject
@@ -2589,15 +2213,9 @@ fn fast_startup_single_pass_matches_two_pass_and_rejects_single_flipped_byte() {
     let mut corrupt_selected = package_bytes.clone();
     corrupt_selected[selected_tensor.offset as usize] ^= 0x01;
     let ctx_err1 = context();
-    let err1 = Layer0Executor::load_timed_impl(
-        &ctx_err1,
-        ExecutionPackage::parse(&corrupt_selected).unwrap(),
-        &directory.0,
-        false,
-        &single_pass_opts,
-    )
-    .err()
-    .expect("single-pass load must reject single flipped byte in selected inline tensor");
+    let err1 = load_with(&ctx_err1, &corrupt_selected, &directory, &single_pass_opts)
+        .err()
+        .expect("single-pass load must reject single flipped byte in selected inline tensor");
     assert!(
         matches!(
             err1,
@@ -2619,11 +2237,10 @@ fn fast_startup_single_pass_matches_two_pass_and_rejects_single_flipped_byte() {
     let mut corrupt_unselected = package_bytes.clone();
     corrupt_unselected[unselected_tensor.offset as usize + 1] ^= 0x80;
     let ctx_err2 = context();
-    let err2 = Layer0Executor::load_timed_impl(
+    let err2 = load_with(
         &ctx_err2,
-        ExecutionPackage::parse(&corrupt_unselected).unwrap(),
-        &directory.0,
-        false,
+        &corrupt_unselected,
+        &directory,
         &single_pass_opts,
     )
     .err()
@@ -2640,7 +2257,7 @@ fn fast_startup_single_pass_matches_two_pass_and_rejects_single_flipped_byte() {
     // 4. External `device_tensors` uploader with `fast_startup = true` (full-group equal-length
     //    8-wide AVX2 batching across alternating heterogeneous tensor sizes): catches a single
     //    flipped byte and preserves lowest-`(tensor_idx, range_idx)` precedence across corruptions.
-    let shard_dir = Directory::new();
+    let shard_dir = TempDir::new("layer0-executor");
     let shard_path = shard_dir.0.join("weights.safetensors");
     let sizes = [4096usize, 512, 4096, 512, 4096, 512, 4096, 512];
     let mut shard_bytes = Vec::new();
@@ -2727,7 +2344,7 @@ fn fast_startup_single_pass_matches_two_pass_and_rejects_single_flipped_byte() {
     );
 }
 
-fn kernels_with_k8() -> Directory {
+fn kernels_with_k8() -> TempDir {
     let directory = kernels();
     let mut doc = read_manifest(&directory);
     let list = doc["kernels"].as_array_mut().unwrap();
@@ -2745,7 +2362,7 @@ fn kernels_with_k8() -> Directory {
         entry["name"] = serde_json::json!(dst_name);
         entry["cubin"] = serde_json::json!(cubin_name);
         entry["ptx"] = serde_json::json!(format!("{dst_name}.ptx"));
-        entry["sha256"] = serde_json::json!(digest_hex(sha256(image.as_bytes()).as_bytes()));
+        entry["sha256"] = serde_json::json!(sha256(image.as_bytes()).hex());
         entry["constexprs"][key] = serde_json::json!(val);
         if let Some(obj) = entry.as_object_mut() {
             obj.remove("variants");
@@ -2788,13 +2405,13 @@ fn kernels_with_k8() -> Directory {
         "grid": "(M, 1, 1)",
         "cubin": "qsa_ring_snapshot_k8.cubin",
         "ptx": "qsa_ring_snapshot_k8.ptx",
-        "sha256": digest_hex(sha256(ring_image).as_bytes())
+        "sha256": sha256(ring_image).hex()
     }));
     write_manifest(&directory, &doc);
     directory
 }
 
-fn gdn_cuda_kernels_k8() -> Directory {
+fn gdn_cuda_kernels_k8() -> TempDir {
     let directory = gdn_cuda_decode_pack();
     let mut doc = read_manifest(&directory);
     let list = doc["kernels"].as_array_mut().unwrap();
@@ -2832,13 +2449,12 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
     let k8_layer0 = kernels_with_k8();
     let k8_gdn_cuda = gdn_cuda_kernels_k8();
     let qsa_dir = qsa_kernels();
-    let prefill_pack = Directory::new();
+    let prefill_pack = TempDir::new("layer0-executor");
     qsa_prefill_cuda::write_mock_pack(&prefill_pack.0);
     let hybrid_pkg = hybrid_package_through(3, true);
     let embed_dir = embedding_directory();
 
     let opts = ExecutorOptions {
-        pipeline_payload: true,
         cuda_graph: true,
         gdn_kernels: GdnKernels::CudaWarp,
         gdn_decode_fast: true,
@@ -2880,8 +2496,6 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_contiguous_pages: true,
         qsa_uniform_five: false,
         qsa_extended_ring: true,
-        qsa_skip_ring_write: false,
-        qsa_reuse_selection: false,
         gdn_skip_conv_snapshot: false,
     };
     let key_128 = exec
@@ -2896,8 +2510,8 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
     );
 
     mock::clear_launches();
-    let (_, timing_128) = exec.step_generation_timed(&batch_128).unwrap();
-    assert!(!timing_128.graph.replay);
+    exec.step_generation_timed(&batch_128).unwrap();
+    assert_eq!(mock::graph_launch_count(), 0);
     let launches_128 = mock::launches();
     let split_128 = launches_128
         .iter()
@@ -2928,8 +2542,6 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
         qsa_contiguous_pages: true,
         qsa_uniform_five: true,
         qsa_extended_ring: false,
-        qsa_skip_ring_write: false,
-        qsa_reuse_selection: false,
         gdn_skip_conv_snapshot: false,
     };
     let key_80 = exec
@@ -2954,83 +2566,6 @@ fn wave_q27_qsa_decode_cuda_splits_capped_by_slim_scratch_partial_slots() {
     }
 }
 
-/// Finding #11: releasing a slot clears its output metadata and bumps generation,
-/// so a recycled slot with zero steps never returns the previous request's
-/// `DeviceMultiRows` handle.
-#[test]
-fn recycled_slot_does_not_return_stale_device_multi_rows() {
-    let ctx = context();
-    let package = rank1_package();
-    let directory = kernels();
-    let qsa = qsa_kernels();
-    let mut executor = load_with(
-        &ctx,
-        &package,
-        &directory,
-        &ExecutorOptions {
-            qsa_kernels: Some(qsa.0.clone()),
-            final_head: true,
-            head_multi: true,
-            ..ExecutorOptions::default()
-        },
-    )
-    .unwrap();
-
-    let req_a = executor.acquire().unwrap();
-    executor.initialize_fresh(req_a).unwrap();
-    let slot_index = req_a.slot_index();
-    let decode = |request, tokens| DecodeRequest {
-        request,
-        tokens_bf16: vec![0u16; tokens * HC_WIDTH],
-        token_ids: vec![1; tokens],
-        entry_pending: None,
-        layer_inputs: Vec::new(),
-        mtp_glue: None,
-        device_inputs: false,
-    };
-
-    executor
-        .step_generation_keep_multi(&[decode(req_a, 3)], false)
-        .unwrap();
-    let rows_a = executor.device_multi_rows(req_a).unwrap();
-    assert_eq!(rows_a.rows(), 3);
-    executor.commit(req_a, 2).unwrap();
-    executor.release(req_a).unwrap();
-
-    // Acquire recycles slot 0 with bumped generation; before taking any step,
-    // `device_multi_rows(req_b)` must fail rather than returning `req_a`'s handle.
-    let req_b = executor.acquire().unwrap();
-    assert_eq!(req_b.slot_index(), slot_index);
-    assert_ne!(req_b, req_a);
-    assert!(
-        matches!(
-            executor.device_multi_rows(req_b),
-            Err(ExecutorError::InvalidBatch(_))
-        ),
-        "recycled slot before any step must not return stale device_multi_rows"
-    );
-
-    // After B takes its own 2-row step, `device_multi_rows(req_b)` succeeds with 2 rows.
-    executor
-        .step_generation_keep_multi(&[decode(req_b, 2)], false)
-        .unwrap();
-    let rows_b = executor.device_multi_rows(req_b).unwrap();
-    assert_eq!(rows_b.rows(), 2);
-    executor.commit(req_b, 1).unwrap();
-
-    // Forking B into a free slot also starts with no step outputs for the fork.
-    let req_c = executor.fork(req_b).unwrap();
-    assert!(
-        matches!(
-            executor.device_multi_rows(req_c),
-            Err(ExecutorError::InvalidBatch(_))
-        ),
-        "forked slot before any step must not expose stale device_multi_rows"
-    );
-    executor.release(req_c).unwrap();
-    executor.release(req_b).unwrap();
-}
-
 /// Finding #21: fresh admission zeroes only the committed recurrent row (row 0,
 /// `RECURRENT_STATE_ELEMENTS` = 3 MiB/layer instead of 15 MiB/layer) across all
 /// GDN layers + PLE behind a single stream sync, and reused slots remain sound
@@ -3048,7 +2583,6 @@ fn fresh_admission_zeroes_only_committed_recurrent_row_with_single_sync_and_reus
         &package,
         &directory,
         &ExecutorOptions {
-            pipeline_payload: true,
             slots: Some(4),
             ..ple_options(&package, &embed_dir)
         },
@@ -3136,10 +2670,6 @@ fn fresh_admission_zeroes_only_committed_recurrent_row_with_single_sync_and_reus
         request,
         tokens_bf16: Vec::new(),
         token_ids: vec![1; tokens],
-        entry_pending: None,
-        layer_inputs: Vec::new(),
-        mtp_glue: None,
-        device_inputs: false,
     };
 
     // Dirty all 5 recurrent snapshot rows on slot 0 and commit row 3 (`recurrent_index = 3`).
@@ -3203,10 +2733,10 @@ fn fresh_admission_zeroes_only_committed_recurrent_row_with_single_sync_and_reus
 }
 
 #[test]
-fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_rejection() {
+fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_and_multi_prefill() {
     let package = tiny_package();
     let directory = kernels();
-    let gdn_dir = Directory::new();
+    let gdn_dir = TempDir::new("layer0-executor");
     super::gdn_cuda::write_mock_pack_with_delta_replay(&gdn_dir.0);
     let ctx = context();
     let mut exec = load_with(
@@ -3215,7 +2745,6 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
         &directory,
         &ExecutorOptions {
             slots: Some(4),
-            pipeline_payload: true,
             gdn_kernels: GdnKernels::CudaWarp,
             gdn_decode_fast: true,
             gdn_delta_replay: true,
@@ -3229,35 +2758,14 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
         request: req,
         tokens_bf16: vec![0u16; tokens * HC_WIDTH],
         token_ids: vec![1i64; tokens],
-        entry_pending: None,
-        layer_inputs: Vec::new(),
-        mtp_glue: None,
-        device_inputs: false,
     };
 
     let req0 = exec.acquire().unwrap();
     exec.initialize_fresh(req0).unwrap();
 
-    // 1. M2: Reference / capture / bench_step paths are rejected when --gdn-delta-replay is on.
-    let err_step = exec.step(&[decode(req0, 1)]).unwrap_err();
-    assert!(
-        matches!(err_step, ExecutorError::InvalidBatch(_)),
-        "step() must reject --gdn-delta-replay, got {err_step:?}"
-    );
-    let err_timed = exec.step_timed(&[decode(req0, 1)]).unwrap_err();
-    assert!(
-        matches!(err_timed, ExecutorError::InvalidBatch(_)),
-        "step_timed() must reject --gdn-delta-replay, got {err_timed:?}"
-    );
-    let err_bench = exec.bench_step(&[decode(req0, 1)]).unwrap_err();
-    assert!(
-        matches!(err_bench, ExecutorError::InvalidBatch(_)),
-        "bench_step() must reject --gdn-delta-replay, got {err_bench:?}"
-    );
-
-    // 2. Round 1 decode (M=5 chain, fresh slot 0 -> ping row 1, write bank 0, prev_acc=0).
+    // 1. Round 1 decode (M=5 chain, fresh slot 0 -> ping row 1, write bank 0, prev_acc=0).
     mock::clear_launches();
-    let _ = exec.bench_step_generation(&[decode(req0, 5)]).unwrap();
+    let _ = exec.step_generation_timed(&[decode(req0, 5)]).unwrap();
     let r1_launches = mock::launches();
     assert!(
         r1_launches
@@ -3294,8 +2802,8 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
         assert_eq!(slot0.recurrent_index, 1);
     }
 
-    // 3. Round 2 decode (M=5 chain -> replays bank 0 [0,1,2] base=1->dst=2, writes bank 1).
-    let _ = exec.bench_step_generation(&[decode(req0, 5)]).unwrap();
+    // 2. Round 2 decode (M=5 chain -> replays bank 0 [0,1,2] base=1->dst=2, writes bank 1).
+    let _ = exec.step_generation_timed(&[decode(req0, 5)]).unwrap();
     {
         let GdnDeltaReplayScratch::Legacy(scratch) =
             exec.gdn_delta_replay_scratch.as_ref().unwrap()
@@ -3326,7 +2834,7 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
         assert_eq!(slot0.recurrent_index, 0);
     }
 
-    // 4. M1 Scenario A: fork(req0) flushes pending delta and synchronizes pinned scratch so the
+    // 3. M1 Scenario A: fork(req0) flushes pending delta and synchronizes pinned scratch so the
     //    immediately following decode step on [req0, req1] never hits HostInFlight.
     mock::clear_launches();
     let req1 = exec.fork(req0).unwrap();
@@ -3342,27 +2850,18 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
 
     // Decode BOTH req0 and req1 cleanly right after fork(), then commit both so both hold pending deltas.
     let _ = exec
-        .bench_step_generation(&[decode(req0, 3), decode(req1, 3)])
+        .step_generation_timed(&[decode(req0, 3), decode(req1, 3)])
         .unwrap();
     exec.commit(req0, 1).unwrap();
     exec.commit(req1, 0).unwrap();
     assert!(exec.slots[req0.slot_index()].delta_pending.is_some());
     assert!(exec.slots[req1.slot_index()].delta_pending.is_some());
 
-    // 5. M1 Scenario B: multi-slot prefill continuation flushes BOTH pending slots sequentially
-    //    without HostInFlight and clears both pending deltas (while prepare_generation_staging
-    //    issues zero CUDA launches).
+    // 4. M1 Scenario B: multi-slot prefill continuation flushes BOTH pending slots sequentially
+    //    without HostInFlight and clears both pending deltas.
     mock::clear_launches();
-    let prefill_batch = [decode(req0, 4), decode(req1, 4)];
-    let prepared = exec
-        .prepare_generation_staging(&prefill_batch, StepKind::GenerationPrefill)
-        .unwrap();
-    assert!(
-        mock::launches().is_empty(),
-        "prepare_generation_staging must remain strictly pure-host with zero CUDA launches"
-    );
     let _ = exec
-        .step_generation_prefill_prepared(&prefill_batch, prepared)
+        .step_generation_prefill_timed(&[decode(req0, 4), decode(req1, 4)])
         .unwrap();
     let prefill_flushes = mock::launches()
         .into_iter()
@@ -3381,7 +2880,7 @@ fn gdn_delta_replay_slot_lifecycle_ping_pong_fork_multi_prefill_and_reference_re
 }
 
 #[test]
-fn w2_packed_lookahead_upload_matches_legacy_rows_and_fences_reuse() {
+fn gpu_embed_ple_upload_carries_the_rows_the_host_path_stages() {
     let ctx = context();
     let kernels = kernels();
     let qsa = qsa_kernels();
@@ -3390,15 +2889,17 @@ fn w2_packed_lookahead_upload_matches_legacy_rows_and_fences_reuse() {
     let router = mock_pack(router_cuda::write_mock_pack);
     let mut manifest = read_manifest(&router);
     let opts = hybrid_options(&package, &host, &qsa);
-    let packed_options = ExecutorOptions {
-        fast_packed_lookahead: true,
+    let gpu_options = ExecutorOptions {
+        moe_zero_copy_overlap: true,
+        fast_ple_stage: true,
+        fast_gpu_embed_ple_upload: true,
         router_cuda_kernels: Some(router.0.clone()),
         ..opts.clone()
     };
-    let missing = load_with(&ctx, &package, &kernels, &packed_options)
+    let missing = load_with(&ctx, &package, &kernels, &gpu_options)
         .err()
         .unwrap();
-    assert!(missing.to_string().contains("--fast-packed-lookahead"));
+    assert!(missing.to_string().contains("--fast-gpu-embed-ple-upload"));
     let entries = manifest["kernels"].as_array_mut().unwrap();
     let digest = entries[0]["sha256"].clone();
     entries.push(serde_json::json!({
@@ -3420,56 +2921,29 @@ fn w2_packed_lookahead_upload_matches_legacy_rows_and_fences_reuse() {
     }));
     write_manifest(&router, &manifest);
     let mut legacy = load_with(&ctx, &package, &kernels, &opts).unwrap();
-    let mut packed = load_with(&ctx, &package, &kernels, &packed_options).unwrap();
-    let gpu_stage = ExecutorOptions {
-        moe_zero_copy_overlap: true,
-        fast_ple_stage: true,
-        fast_gpu_embed_ple_upload: true,
-        fast_packed_lookahead: false,
-        ..packed_options
-    };
-    let existing_lut = load_with(&ctx, &package, &kernels, &gpu_stage).unwrap();
-    let shared_lut = load_with(
-        &ctx,
-        &package,
-        &kernels,
-        &ExecutorOptions {
-            fast_packed_lookahead: true,
-            ..gpu_stage
-        },
-    )
-    .unwrap();
-    assert_eq!(existing_lut.footprint(), shared_lut.footprint());
-    let mut expected = legacy.footprint().clone();
-    expected.ple_state += 256 * size_of::<u16>();
-    assert_eq!(packed.footprint(), &expected);
+    let mut packed = load_with(&ctx, &package, &kernels, &gpu_options).unwrap();
     let old_request = legacy.acquire().unwrap();
     let new_request = packed.acquire().unwrap();
     legacy.initialize_fresh(old_request).unwrap();
     packed.initialize_fresh(new_request).unwrap();
     let ids = [1, 3, 2, 7, 5, 4, 3, 1];
-    let kind = StepKind::GenerationPrefill;
-    let hint = legacy
-        .prepare_ple_and_embed_lookahead(old_request, &ids, 0, None, kind)
-        .unwrap()
+    legacy
+        .prepare_host_staging(&[decode_ids(old_request, &ids)])
         .unwrap();
-    let expected_embed = hint.embed_bf16;
-    let expected_ple = hint.ple_bf16.unwrap();
-    let first = packed
-        .prepare_ple_and_embed_lookahead(new_request, &ids, 0, None, kind)
-        .unwrap()
-        .unwrap();
-    let first_key = first.packed.unwrap();
-    let batch = [decode_ids(new_request, &ids)];
-    let (prepared, hit) = packed
-        .prepare_generation_staging_with_lookahead(&batch, kind, Some(first))
-        .unwrap();
-    assert!(hit);
-    packed.step_kind.set(kind);
+    let expected_embed: Vec<u16> = legacy.staging.inputs.as_slice().unwrap()
+        [..ids.len() * HC_WIDTH]
+        .chunks_exact(HC_WIDTH)
+        .flat_map(|streams| &streams[..HIDDEN_SIZE])
+        .copied()
+        .collect();
+    let host_ple = legacy.ple.as_ref().unwrap().staged.as_slice().unwrap();
+    let expected_ple = &host_ple[..ids.len() * PLE_EMBED];
     mock::enable_upload_contents();
     mock::clear_uploads();
     mock::clear_launches();
-    packed.upload_prepared_staging(prepared, &batch).unwrap();
+    packed
+        .stage_inputs(&[decode_ids(new_request, &ids)])
+        .unwrap();
     assert!(
         mock::launches()
             .iter()
@@ -3503,44 +2977,6 @@ fn w2_packed_lookahead_upload_matches_legacy_rows_and_fences_reuse() {
         all.iter()
             .all(|content| content.len() != ids.len() * HC_WIDTH * 2)
     );
-
-    let second = packed
-        .prepare_ple_and_embed_lookahead(new_request, &[2, 4], 0, None, kind)
-        .unwrap()
-        .unwrap()
-        .packed
-        .unwrap();
-    assert_ne!(first_key.slot, second.slot);
-    {
-        let buffers = packed.packed_lookahead.as_ref().unwrap().borrow();
-        assert_eq!(
-            buffers.buffers[first_key.slot].as_slice().err(),
-            Some(CudaError::HostInFlight)
-        );
-        packed
-            .stream
-            .copy_from_host_prefix_async(
-                &buffers.buffers[second.slot],
-                &packed.scratch.normed,
-                packed_embed_ple_len(2, true),
-            )
-            .unwrap();
-    }
-    assert!(
-        packed
-            .prepare_ple_and_embed_lookahead(new_request, &[6], 0, None, kind)
-            .unwrap()
-            .is_none()
-    );
-    packed.stream.synchronize().unwrap();
-    let third = packed
-        .prepare_ple_and_embed_lookahead(new_request, &[6], 0, None, kind)
-        .unwrap()
-        .unwrap()
-        .packed
-        .unwrap();
-    assert_eq!(first_key.slot, third.slot);
-    assert_ne!(first_key.generation, third.generation);
 }
 
 #[test]
@@ -3598,7 +3034,7 @@ fn ple_decode_cuda_separates_prompt_and_decode_graph_keys() {
         ..base
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
-    assert_eq!(executor.footprint(), baseline.footprint());
+    assert_eq!(executor.footprint, baseline.footprint);
     let legacy_router = mock_pack(router_cuda::write_mock_pack);
     let error = load_with(
         &ctx,
@@ -3620,8 +3056,6 @@ fn ple_decode_cuda_separates_prompt_and_decode_graph_keys() {
         qsa_contiguous_pages: false,
         qsa_uniform_five: false,
         qsa_extended_ring: false,
-        qsa_skip_ring_write: false,
-        qsa_reuse_selection: false,
         gdn_skip_conv_snapshot: false,
     };
     executor.step_kind.set(StepKind::GenerationPrompt);
@@ -3696,8 +3130,8 @@ fn dense_gemm_entry(
     })
 }
 
-pub(super) fn marlin_dense_kernels() -> Directory {
-    let directory = Directory::new();
+pub(super) fn marlin_dense_kernels() -> TempDir {
+    let directory = TempDir::new("layer0-executor");
     let mut entries: Vec<_> = [
         (8, 128, 128, 256, 82_944),
         (8, 64, 128, 128, 41_984),
@@ -3718,7 +3152,7 @@ pub(super) fn marlin_dense_kernels() -> Directory {
     .into_iter()
     .map(|(m, k, n, threads, shared)| dense_gemm_entry(m, k, n, threads, 4, shared, false))
     .collect();
-    let repack_digest = digest_hex(sha256(b"dense repack mock cubin").as_bytes());
+    let repack_digest = sha256(b"dense repack mock cubin").hex();
     for (name, arguments, warps, shared) in [
         (
             "marlin_dense_pack_u8",
@@ -3775,10 +3209,10 @@ pub(super) fn marlin_dense_kernels() -> Directory {
 }
 
 fn extend_dense_pack(
-    directory: Directory,
+    directory: TempDir,
     entries: impl IntoIterator<Item = Value>,
     expected_count: usize,
-) -> Directory {
+) -> TempDir {
     let mut manifest = read_manifest(&directory);
     let kernels = manifest["kernels"].as_array_mut().unwrap();
     kernels.extend(entries);
@@ -3787,7 +3221,7 @@ fn extend_dense_pack(
     directory
 }
 
-pub(super) fn marlin_dense_kernels_with_fast_decode() -> Directory {
+pub(super) fn marlin_dense_kernels_with_fast_decode() -> TempDir {
     let variants = [
         (64, 128, 31_488),
         (64, 64, 18_816),
@@ -3801,7 +3235,7 @@ pub(super) fn marlin_dense_kernels_with_fast_decode() -> Directory {
     )
 }
 
-pub(super) fn marlin_dense_kernels_with_n32_decode() -> Directory {
+pub(super) fn marlin_dense_kernels_with_n32_decode() -> TempDir {
     let variants = [(8, 24_768), (16, 24_768), (32, 37_056)];
     extend_dense_pack(
         marlin_dense_kernels_with_fast_decode(),
@@ -3810,7 +3244,7 @@ pub(super) fn marlin_dense_kernels_with_n32_decode() -> Directory {
     )
 }
 
-pub(super) fn marlin_dense_kernels_with_sk4_decode() -> Directory {
+pub(super) fn marlin_dense_kernels_with_sk4_decode() -> TempDir {
     extend_dense_pack(
         marlin_dense_kernels_with_n32_decode(),
         [dense_gemm_entry(8, 128, 64, 128, 3, 37_248, true)],
@@ -3818,7 +3252,7 @@ pub(super) fn marlin_dense_kernels_with_sk4_decode() -> Directory {
     )
 }
 
-pub(super) fn marlin_dense_kernels_with_p1() -> Directory {
+pub(super) fn marlin_dense_kernels_with_p1() -> TempDir {
     let variants = [
         (16, 64, 128, 31_488, false),
         (32, 64, 128, 37_632, false),
@@ -3876,7 +3310,6 @@ fn v18_hc_down_epilogue_and_moe_silu_reduce_use_existing_device_scratch() {
     epilogue["grid"] = json!("(M, 1, 1)");
     epilogue["num_warps"] = json!(3);
     let baseline = ExecutorOptions {
-        pipeline_payload: true,
         gemm: GemmBackend::MockCublas,
         hc_kernels: HcKernels::FusedExact,
         qwen_hc_cuda: QwenHcCudaMode::Bf16,
@@ -3913,19 +3346,15 @@ fn v18_hc_down_epilogue_and_moe_silu_reduce_use_existing_device_scratch() {
 
     let mut stock = load_with(&ctx, &package, &directory, &baseline).unwrap();
     let mut enabled = load_with(&ctx, &package, &directory, &active).unwrap();
-    assert_eq!(stock.footprint(), enabled.footprint());
+    assert_eq!(stock.footprint, enabled.footprint);
     for (executor, fast) in [(&mut stock, false), (&mut enabled, true)] {
         let req = executor.acquire().unwrap();
         executor.initialize_fresh(req).unwrap();
         for rows in [5, 17] {
             mock::clear_launches();
-            if rows == 5 {
-                executor.step(&[decode(req, rows)]).unwrap();
-            } else {
-                executor
-                    .step_generation_prefill_timed(&[decode(req, rows)])
-                    .unwrap();
-            }
+            executor
+                .step_generation_timed(&[decode(req, rows)])
+                .unwrap();
             let launches = mock::launches();
             for (old, new, active) in [
                 (
@@ -3967,7 +3396,7 @@ fn v18_hc_down_epilogue_and_moe_silu_reduce_use_existing_device_scratch() {
     }
 }
 
-fn marlin_dense_kernels_with_quantizer() -> Directory {
+fn marlin_dense_kernels_with_quantizer() -> TempDir {
     let quantizer = json!({
         "name": marlin_dense::QUANTIZE_BF16_ROWS,
         "entry_symbol": marlin_dense::QUANTIZE_BF16_ROWS,
@@ -3988,4 +3417,52 @@ fn marlin_dense_kernels_with_quantizer() -> Directory {
         "sha256": sha256(b"dense repack mock cubin").hex()
     });
     extend_dense_pack(marlin_dense_kernels(), [quantizer], 20)
+}
+
+#[test]
+fn load_with_options_refuses_a_package_with_other_shapes() {
+    let (ctx, package, directory) = (context(), tiny_package(), kernels());
+    let options = ExecutorOptions::default();
+    load_with(&ctx, &package, &directory, &options).unwrap();
+    let package = ExecutionPackage::parse(&package).unwrap();
+    assert!(Layer0Executor::load_with_options(&ctx, package, &directory.0, &options).is_err());
+}
+
+#[test]
+fn fork_copies_the_written_rows_of_the_qsa_caches() {
+    let ctx = context();
+    let package = hybrid_package();
+    let (directory, table, qsa) = (kernels(), ple_directory(), qsa_kernels());
+    let options = hybrid_options(&package, &table, &qsa);
+    let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
+    let source = executor.acquire().unwrap();
+    executor.initialize_fresh(source).unwrap();
+    executor
+        .step_generation_timed(&[decode(source, 5)])
+        .unwrap();
+    executor.commit(source, 4).unwrap();
+
+    mock::clear_device_copies();
+    let fork = executor.fork(source).unwrap();
+    let (from, to) = (source.slot_index() as u64, fork.slot_index() as u64);
+    assert_ne!(from, to);
+    let max_context = executor.qsa.as_ref().unwrap().max_context;
+    let caches = executor.states.iter().find_map(|pool| match pool {
+        LayerPools::Qsa(caches) => Some(caches),
+        LayerPools::Gdn(_) => None,
+    });
+    let caches = caches.unwrap();
+    let copies = mock::device_copies();
+    let blocks = max_context / COMPRESS_RATIO;
+    for (buffer, stride, len) in [
+        (&caches.key, max_context * QSA_ROW, 5 * QSA_ROW),
+        (&caches.value, max_context * QSA_ROW, 5 * QSA_ROW),
+        (&caches.compressed, blocks * INDEX_DIM, INDEX_DIM),
+        (&caches.ring, RING * INDEX_DIM, RING * INDEX_DIM),
+    ] {
+        let slot = |slot: u64| buffer.address() + slot * (stride * 2) as u64;
+        assert!(copies.iter().any(|copy| {
+            (copy.source, copy.destination, copy.bytes) == (slot(from), slot(to), len * 2)
+        }));
+    }
 }

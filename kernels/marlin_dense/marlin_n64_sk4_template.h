@@ -2,8 +2,8 @@
 // Wave D8 (Q48) + Wave P1b: Coalesced N=64 parallel self-cleaning Split-K=4
 // 3-stage SM80 BF16/U8B128 dense Marlin decode kernel (`thread_n = 64`,
 // `thread_k = 128`, `threads = 128`, `stages = 3`, `SPLIT_K = 4`), supporting
-// `m8` (`thread_m_blocks = 1, m_block_size_8 = true`) and `m16`/`m32`/`m48`/`m64`
-// (`thread_m_blocks = 1..4, m_block_size_8 = false`).
+// `m8` (`thread_m_blocks = 1, m_block_size_8 = true`) and `m16`/`m32`/`m48`
+// (`thread_m_blocks = 1..3, m_block_size_8 = false`).
 //
 // Reads the existing 16x64 Marlin-repacked weights (`repack.cu`) with 100%
 // coalesced 16-byte accesses (zero stride-2 over-fetch) and 32-column permuted
@@ -28,11 +28,24 @@
 
 namespace MARLIN_NAMESPACE_NAME {
 
-template <const int threads,          // 128 (4 warps splitting K=128)
-          const int thread_m_blocks,  // 1 (m8/m16), 2 (m32), 3 (m48), or 4 (m64)
-          const bool m_block_size_8,  // true (M <= 8) or false (M <= 16*thread_m_blocks)
-          const int stages,           // 3 pipeline stages
-          const int split_k           // 4 parallel K splits per N=64 tile
+__device__ inline int4 ld_global_cg_i4(const int4* ptr) {
+  int4 v;
+  asm volatile("ld.global.cg.v4.s32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr)
+               : "memory");
+  return v;
+}
+
+__device__ inline void st_global_cg_i4(int4* ptr, const int4& v) {
+  asm volatile("st.global.cg.v4.s32 [%0], {%1, %2, %3, %4};\n"
+               :
+               : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+template <const int thread_m_blocks,  // 1 (m8/m16), 2 (m32), or 3 (m48)
+          const bool m_block_size_8   // true (M <= 8) or false (M <= 16*thread_m_blocks)
           >
 __device__ inline void MarlinDeviceU8N64SplitK(
     const int4* __restrict__ A0,
@@ -40,38 +53,21 @@ __device__ inline void MarlinDeviceU8N64SplitK(
     int4* __restrict__ C0,
     int4* __restrict__ C_tmp,
     const int4* __restrict__ b_bias_ptr,
-    const float* __restrict__ /*a_scales_ptr*/,
     const int4* __restrict__ scales_ptr,
-    const float* __restrict__ /*global_scale_ptr*/,
-    const int4* __restrict__ /*zp_ptr*/,
     int prob_m,
     int prob_n,
     int prob_k,
     int lda,
     int* locks,
-    bool has_bias,
-    bool /*use_atomic_add*/,
-    bool /*use_fp32_reduce*/,
-    int /*max_shared_mem*/) {
-  static_assert(threads == 128,
-                "MarlinDeviceU8N64SplitK requires 128 threads (4 warps)");
+    bool has_bias) {
   static_assert((m_block_size_8 && thread_m_blocks == 1) ||
                     (!m_block_size_8 && thread_m_blocks >= 1 &&
-                     thread_m_blocks <= 4),
-                "MarlinDeviceU8N64SplitK supports m8 (m_blocks=1) and m16/m32/m48/m64 (m_blocks=1..4)");
-  static_assert(stages == 3,
-                "MarlinDeviceU8N64SplitK requires 3 pipeline stages");
-  static_assert(split_k == 4,
-                "MarlinDeviceU8N64SplitK requires split_k == 4");
+                     thread_m_blocks <= 3),
+                "MarlinDeviceU8N64SplitK supports m8 (m_blocks=1) and m16/m32/m48 (m_blocks=1..3)");
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-  return;
-#else
-  if constexpr (thread_m_blocks == 4) {
-    MarlinDeviceU8M64<true>(A0, B, C0, C_tmp, b_bias_ptr, scales_ptr,
-                            prob_m, prob_n, prob_k, lda, locks, has_bias);
-    return;
-  }
+  constexpr int threads = 128;  // 4 warps splitting K=128
+  constexpr int stages = 3;
+  constexpr int split_k = 4;  // parallel K splits per N=64 tile
   constexpr int m_block_size = m_block_size_8 ? 8 : (16 * thread_m_blocks);
   if (prob_m <= 0 || prob_m > m_block_size || prob_n <= 0 || prob_k <= 0 ||
       (prob_n % 64) != 0 || (prob_k % 128) != 0) {
@@ -101,19 +97,6 @@ __device__ inline void MarlinDeviceU8N64SplitK(
   const int kt_start = k_split * base_k + (k_split < rem_k ? k_split : rem_k);
   const int kt_count = base_k + (k_split < rem_k ? 1 : 0);
   const int kt_end = kt_start + kt_count;
-
-  constexpr auto a_type_id = vllm::kBFloat16.id();
-  constexpr auto b_type_id = vllm::kU8B128.id();
-  constexpr auto c_type_id = vllm::kBFloat16.id();
-
-  using Cdtype = MarlinScalarType<c_type_id>;
-  using scalar_32bit_t = typename MarlinScalarType<a_type_id>::scalar_32bit_t;
-  using c_scalar_t = typename MarlinScalarType<c_type_id>::scalar_t;
-  using c_scalar_t2 = typename MarlinScalarType<c_type_id>::scalar_t2;
-  using FragA = typename MarlinScalarType<a_type_id>::FragA;
-  using FragB = typename MarlinScalarType<a_type_id>::FragB;
-  using FragC = typename MarlinScalarType<a_type_id>::FragC;
-  using FragS = typename MarlinScalarType<c_type_id>::FragS;
 
   // Shared memory layout matches kernel_cache_size(128, 64, thread_m_blocks, 3):
   //   sh_b / sh_red: 3 * 512 = 1,536 int4s (24,576 B)
@@ -222,7 +205,7 @@ __device__ inline void MarlinDeviceU8N64SplitK(
     int4* sh_a_stage = sh_a + a_sh_stage * pipe;
 #pragma unroll
     for (int m = 0; m < thread_m_blocks; m++) {
-      ldsm<m_block_size_8 ? 2 : 4, a_type_id>(
+      ldsm<m_block_size_8 ? 2 : 4>(
           frag_a[k][m], &sh_a_stage[a_sh_rd_trans[k][m]]);
     }
     int4* sh_b_stage = sh_b + b_sh_stage * pipe;
@@ -232,45 +215,15 @@ __device__ inline void MarlinDeviceU8N64SplitK(
   };
 
   auto matmul = [&](int k) {
-    const int* q_ptr = reinterpret_cast<const int*>(frag_b_quant[k]);
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-      FragB frag_b0;
-      FragB frag_b1;
-      dequant<scalar_32bit_t, b_type_id, false>(
-          q_ptr[j * 2 + 0], reinterpret_cast<scalar_32bit_t*>(&frag_b0));
-      dequant<scalar_32bit_t, b_type_id, false>(
-          q_ptr[j * 2 + 1], reinterpret_cast<scalar_32bit_t*>(&frag_b1));
-#pragma unroll
-      for (int m = 0; m < thread_m_blocks; m++) {
-        if constexpr (m_block_size_8) {
-          mma_trans<a_type_id, false>(frag_a[k][m], frag_b0, frag_b1,
-                                      frag_c[m][j][0]);
-        } else {
-          mma<a_type_id, false>(frag_a[k][m], frag_b0, frag_c[m][j][0]);
-          mma<a_type_id, false>(frag_a[k][m], frag_b1, frag_c[m][j][1]);
-        }
-      }
-    }
+    matmul_u8<m_block_size_8>(reinterpret_cast<const int*>(frag_b_quant[k]),
+                              frag_a[k], frag_c);
   };
 
   // Prologue: fill stages 0 and 1, zero accumulators, wait for stage 0.
   fetch_to_shared(0, kt_start, true);
   fetch_to_shared(1, kt_start + 1, kt_start + 1 < kt_end);
 
-#pragma unroll
-  for (int m = 0; m < thread_m_blocks; m++) {
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-#pragma unroll
-      for (int np = 0; np < c_n_parts; np++) {
-#pragma unroll
-        for (int e = 0; e < 4; e++) {
-          frag_c[m][j][np][e] = 0.0f;
-        }
-      }
-    }
-  }
+  zero_accums(frag_c);
 
   cp_async_wait<1>();
   __syncthreads();
@@ -422,11 +375,11 @@ __device__ inline void MarlinDeviceU8N64SplitK(
     reinterpret_cast<int4*>(frag_s)[1] = sh_s[s_sh_rd + 4];
     if constexpr (m_block_size_8) {
       const bool hi_half = ((lane / 4) & 1) != 0;
-      c_scalar_t2* frag_s_h2 = reinterpret_cast<c_scalar_t2*>(frag_s);
+      nv_bfloat162* frag_s_h2 = reinterpret_cast<nv_bfloat162*>(frag_s);
 #pragma unroll
       for (int i = 0; i < 8; i++) {
         frag_s_h2[i] =
-            Cdtype::num2num2(hi_half ? frag_s_h2[i].y : frag_s_h2[i].x);
+            Bf16::num2num2(hi_half ? frag_s_h2[i].y : frag_s_h2[i].x);
       }
     }
 
@@ -439,36 +392,35 @@ __device__ inline void MarlinDeviceU8N64SplitK(
     for (int m = 0; m < thread_m_blocks; m++) {
 #pragma unroll
       for (int j = 0; j < 4; j++) {
-        scale_float<c_type_id>(reinterpret_cast<float*>(&frag_c[m][j][0][0]),
-                               frag_s[2 * j + 0]);
-        scale_float<c_type_id>(
-            reinterpret_cast<float*>(&frag_c[m][j][0][2]),
-            frag_s[2 * j + (m_block_size_8 ? 1 : 0)]);
+        scale_float(reinterpret_cast<float*>(&frag_c[m][j][0][0]),
+                    frag_s[2 * j + 0]);
+        scale_float(reinterpret_cast<float*>(&frag_c[m][j][0][2]),
+                    frag_s[2 * j + (m_block_size_8 ? 1 : 0)]);
         if constexpr (!m_block_size_8) {
-          scale_float<c_type_id>(reinterpret_cast<float*>(&frag_c[m][j][1][0]),
-                                 frag_s[2 * j + 1]);
-          scale_float<c_type_id>(reinterpret_cast<float*>(&frag_c[m][j][1][2]),
-                                 frag_s[2 * j + 1]);
+          scale_float(reinterpret_cast<float*>(&frag_c[m][j][1][0]),
+                      frag_s[2 * j + 1]);
+          scale_float(reinterpret_cast<float*>(&frag_c[m][j][1][2]),
+                      frag_s[2 * j + 1]);
         }
       }
     }
 
     auto write_pair = [&](int idx, float c0, float c1, FragS& b_bias) {
-      c_scalar_t2 res =
-          Cdtype::nums2num2(Cdtype::float2num(c0), Cdtype::float2num(c1));
+      nv_bfloat162 res =
+          Bf16::nums2num2(Bf16::float2num(c0), Bf16::float2num(c1));
       if (has_bias) {
-        c_scalar_t2 tmp_bias = b_bias[0];
+        nv_bfloat162 tmp_bias = b_bias[0];
         if constexpr (m_block_size_8) {
           const bool bias_hi = ((lane % 8) / 4) != 0;
-          tmp_bias = Cdtype::num2num2(bias_hi ? b_bias[0].y : b_bias[0].x);
+          tmp_bias = Bf16::num2num2(bias_hi ? b_bias[0].y : b_bias[0].x);
         }
         res = __hadd2(res, tmp_bias);
       }
       if constexpr (m_block_size_8) {
-        reinterpret_cast<c_scalar_t*>(sh_red)[idx] = res.x;
-        reinterpret_cast<c_scalar_t*>(sh_red)[idx + 8 * c_sh_stride] = res.y;
+        reinterpret_cast<nv_bfloat16*>(sh_red)[idx] = res.x;
+        reinterpret_cast<nv_bfloat16*>(sh_red)[idx + 8 * c_sh_stride] = res.y;
       } else {
-        reinterpret_cast<c_scalar_t2*>(sh_red)[idx] = res;
+        reinterpret_cast<nv_bfloat162*>(sh_red)[idx] = res;
       }
     };
 
@@ -527,7 +479,6 @@ __device__ inline void MarlinDeviceU8N64SplitK(
       }
     }
   }
-#endif
 }
 
 }  // namespace MARLIN_NAMESPACE_NAME

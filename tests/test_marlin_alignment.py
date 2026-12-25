@@ -16,7 +16,7 @@ HOST = r'''
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <barrier>
+#include "cuda_fibers.hpp"
 #include <bit>
 #include <cassert>
 #include <cstdint>
@@ -24,18 +24,19 @@ HOST = r'''
 #include <iostream>
 #include <numeric>
 #include <random>
-#include <thread>
 #include <vector>
 #define __global__
+#define __device__
+#define __forceinline__ inline
 #define __shared__ static
 struct Index { int x; };
 thread_local Index threadIdx;
 Index blockDim{256};
 void __trap() { std::abort(); }
-std::barrier block_barrier(256);
-std::barrier<> warp_barriers[] = {
-    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32),
-    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32)};
+fibers::barrier block_barrier(256);
+fibers::barrier warp_barriers[] = {
+    fibers::barrier(32), fibers::barrier(32), fibers::barrier(32), fibers::barrier(32),
+    fibers::barrier(32), fibers::barrier(32), fibers::barrier(32), fibers::barrier(32)};
 std::array<int, 256> exchange;
 void __syncthreads() { block_barrier.arrive_and_wait(); }
 unsigned atomicAdd(uint32_t* p, unsigned x) {
@@ -86,13 +87,10 @@ int main() {
                 for (int b = 0; b < blocks; ++b) expected_experts.push_back(e);
             }
             int total = poison;
-            std::vector<std::thread> threads;
-            for (int t = 0; t < 256; ++t) threads.emplace_back([&, t] {
-                threadIdx.x = t;
+            fibers::run(256, threadIdx, [&] {
                 marlin_moe_align8_warp(ids.data(), sorted.data(), experts.data(), &total,
                                       tokens, capacity, capacity / 8);
             });
-            for (auto& thread : threads) thread.join();
             assert(total == static_cast<int>(expected_sorted.size()));
             assert(std::equal(expected_sorted.begin(), expected_sorted.end(), sorted.begin()));
             assert(std::equal(expected_experts.begin(), expected_experts.end(), experts.begin()));
@@ -122,13 +120,10 @@ int main() {
                 for (int b = 0; b < blocks; ++b) expected_experts.push_back(e);
             }
             int total = poison;
-            std::vector<std::thread> threads;
-            for (int t = 0; t < 256; ++t) threads.emplace_back([&, t] {
-                threadIdx.x = t;
+            fibers::run(256, threadIdx, [&] {
                 marlin_moe_align8_chunk256(ids.data(), sorted.data(), experts.data(), &total,
                                            tokens, capacity256, capacity256 / 8);
             });
-            for (auto& thread : threads) thread.join();
             assert(total == static_cast<int>(expected_sorted.size()));
             assert(std::equal(expected_sorted.begin(), expected_sorted.end(), sorted.begin()));
             assert(std::equal(expected_experts.begin(), expected_experts.end(), experts.begin()));
@@ -142,28 +137,25 @@ int main() {
 '''
 
 
+def align_kernels() -> str:
+    source = (ROOT / "kernels/marlin_moe/repack.cu").read_text()
+    defaults = source[source.index("#ifndef MARLIN_ALIGN_EXPERTS") : source.index('extern "C"')]
+    kernels = source[source.index('extern "C" __global__ void marlin_moe_align8_warp(') :]
+    return f'#include "{ROOT}/kernels/marlin_common/marlin_moe_align8.h"\n' + defaults + kernels
+
+
 @unittest.skipUnless(shutil.which("g++"), "g++ is needed for the CPU CUDA-body check")
 class MarlinAlignmentTest(unittest.TestCase):
     def test_warp_kernel_body_preserves_every_read_element(self):
-        source = (ROOT / "kernels/marlin_moe/repack.cu").read_text()
-        start = source.index('extern "C" __global__ void marlin_moe_align8_warp(')
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "align_kernel.inc").write_text(source[start:])
+            (root / "align_kernel.inc").write_text(align_kernels())
             (root / "check.cpp").write_text(HOST)
             compiled = subprocess.run(
-                ["g++", "-std=c++20", "-O2", "-pthread", str(root / "check.cpp"), "-o", str(root / "check")],
+                ["g++", "-std=c++20", "-O2", f"-I{ROOT / 'tests'}", str(root / "check.cpp"), "-o", str(root / "check")],
                 capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
             result = subprocess.run([str(root / "check")], capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout.strip(), "PASS 108 stable align layouts")
-
-    def test_router_cuda_align_chunk256_matches_repack_source(self):
-        repack = (ROOT / "kernels/marlin_moe/repack.cu").read_text()
-        router = (ROOT / "kernels/router_cuda/router_top10.cu").read_text()
-        marker = 'extern "C" __global__ void marlin_moe_align8_chunk256('
-        repack_fn = repack[repack.index(marker):]
-        start = router.index(marker)
-        self.assertEqual(repack_fn, router[start : start + len(repack_fn)])

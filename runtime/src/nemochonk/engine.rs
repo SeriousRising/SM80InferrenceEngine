@@ -8,7 +8,7 @@
 //!   3-stream Wide Residual, MTP (`depth=3`) speculative decoding, and Pixtral 30L ViT.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -25,15 +25,14 @@ fn nemochonk_prof_enabled() -> bool {
 }
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, CublasLtTuning, DeviceBuffer, GraphExec, KernelArg, LaunchConfig,
+    Blas, Context, CublasLtTuning, DeviceBuffer, GraphExec, KernelArg, LaunchConfig,
     PinnedBuffer, Stream, SyncEvent,
 };
+use crate::engine_util::{Completion, decode_tok_s, ptr_or_null, upload};
 use crate::executor::TensorBuffer;
 use crate::executor::marlin_dense::{MarlinDenseBackend, MarlinDenseTiles};
 
-use super::config::{
-    BlockSpec, FfnKind, MixerKind, NemoChonkConfig, NemoChonkFootprint, ShardedSafetensors,
-};
+use super::config::{FfnKind, MixerKind, NemoChonkConfig, NemoChonkFootprint, ShardedSafetensors};
 use super::kernels::NemoChonkKernels;
 use super::tekken::{TOK_EOS, TOK_IMG, TOK_THINK, TOK_THINK_END};
 use super::vision::{PixtralVisionEncoder, preprocess_rgb_image};
@@ -223,11 +222,6 @@ enum LinearWeight<'ctx> {
         weight: DeviceBuffer<'ctx, u8>,
         scales: DeviceBuffer<'ctx, u16>,
     },
-    #[allow(dead_code)]
-    MarlinW4a16 {
-        weight: DeviceBuffer<'ctx, u8>,
-        scales: DeviceBuffer<'ctx, u16>,
-    },
 }
 
 struct WideConnWeights<'ctx> {
@@ -301,7 +295,6 @@ enum FfnWeights<'ctx> {
 }
 
 struct BlockWeights<'ctx> {
-    _spec: BlockSpec,
     attn_norm: DeviceBuffer<'ctx, u16>,
     attn_conn: WideConnWeights<'ctx>,
     mixer: MixerWeights<'ctx>,
@@ -320,22 +313,66 @@ struct MtpWeights<'ctx> {
     final_norm: DeviceBuffer<'ctx, u16>,
 }
 
+/// Convolution history and recurrent state of one GDP layer.
 struct GdpStateBufs<'ctx> {
     conv_q: DeviceBuffer<'ctx, u16>,
     conv_k: DeviceBuffer<'ctx, u16>,
     conv_v: DeviceBuffer<'ctx, u16>,
     ssm: DeviceBuffer<'ctx, f32>,
-    // Snapshot for MTP verify rollback (stores pre-verify state)
-    snap_conv_q: Option<DeviceBuffer<'ctx, u16>>,
-    snap_conv_k: Option<DeviceBuffer<'ctx, u16>>,
-    snap_conv_v: Option<DeviceBuffer<'ctx, u16>>,
-    snap_ssm: Option<DeviceBuffer<'ctx, f32>>,
+}
+
+impl<'ctx> GdpStateBufs<'ctx> {
+    fn allocate(ctx: &'ctx Context, conv_q: usize, conv_k: usize, conv_v: usize, ssm: usize) -> Result<Self, String> {
+        Ok(Self {
+            conv_q: ctx.allocate(conv_q).map_err(|e| e.to_string())?,
+            conv_k: ctx.allocate(conv_k).map_err(|e| e.to_string())?,
+            conv_v: ctx.allocate(conv_v).map_err(|e| e.to_string())?,
+            ssm: ctx.allocate(ssm).map_err(|e| e.to_string())?,
+        })
+    }
+
+    fn copy_from(&self, stream: &Stream<'ctx>, src: &Self) -> Result<(), String> {
+        for (from, to) in [(&src.conv_q, &self.conv_q), (&src.conv_k, &self.conv_k), (&src.conv_v, &self.conv_v)] {
+            stream.copy_device_range(from, 0, to, 0, from.len()).map_err(|e| e.to_string())?;
+        }
+        stream.copy_device_range(&src.ssm, 0, &self.ssm, 0, src.ssm.len()).map_err(|e| e.to_string())
+    }
+
+    fn duplicate(&self, ctx: &'ctx Context, stream: &Stream<'ctx>) -> Result<Self, String> {
+        let copy = Self::allocate(ctx, self.conv_q.len(), self.conv_k.len(), self.conv_v.len(), self.ssm.len())?;
+        copy.copy_from(stream, self)?;
+        Ok(copy)
+    }
 }
 
 struct DsaStateBufs<'ctx> {
     kv_cache: DeviceBuffer<'ctx, u8>,     // [max_ctx, 528] FP8 or [max_ctx, 1024] BF16
     idx_k_cache: DeviceBuffer<'ctx, u8>,  // [max_ctx, 132] FP8
     kv_is_fp8: bool,
+}
+
+impl<'ctx> DsaStateBufs<'ctx> {
+    /// Bytes of `kv_cache` and `idx_k_cache` that the first `tokens` positions fill.
+    fn prefix_bytes(&self, tokens: usize) -> (usize, usize) {
+        (tokens * if self.kv_is_fp8 { 528 } else { 1024 }, tokens * 132)
+    }
+
+    fn copy_prefix_to(&self, stream: &Stream<'ctx>, dst: &Self, tokens: usize) -> Result<(), String> {
+        let (kv_b, ik_b) = self.prefix_bytes(tokens);
+        stream.copy_device_range(&self.kv_cache, 0, &dst.kv_cache, 0, kv_b).map_err(|e| e.to_string())?;
+        stream.copy_device_range(&self.idx_k_cache, 0, &dst.idx_k_cache, 0, ik_b).map_err(|e| e.to_string())
+    }
+
+    fn duplicate_prefix(&self, ctx: &'ctx Context, stream: &Stream<'ctx>, tokens: usize) -> Result<Self, String> {
+        let (kv_b, ik_b) = self.prefix_bytes(tokens);
+        let copy = Self {
+            kv_cache: ctx.allocate(kv_b).map_err(|e| e.to_string())?,
+            idx_k_cache: ctx.allocate(ik_b).map_err(|e| e.to_string())?,
+            kv_is_fp8: self.kv_is_fp8,
+        };
+        self.copy_prefix_to(stream, &copy, tokens)?;
+        Ok(copy)
+    }
 }
 
 struct Scratch<'ctx> {
@@ -440,43 +477,36 @@ const PREFIX_ARCHIVE_MAX_TOKENS: usize = 65_536;
 const PREFIX_ARCHIVE_VRAM_CAP_BYTES: usize = 1024 * 1024 * 1024; // 1.0 GiB HBM2e cap
 const PREFIX_ARCHIVE_MIN_FREE_BYTES: usize = 2 * 1024 * 1024 * 1024; // keep >= 2 GiB VRAM headroom
 
-struct PrefixGdpSnapshot<'ctx> {
-    conv_q: Vec<DeviceBuffer<'ctx, u16>>,
-    conv_k: Vec<DeviceBuffer<'ctx, u16>>,
-    conv_v: Vec<DeviceBuffer<'ctx, u16>>,
-    ssm: Vec<DeviceBuffer<'ctx, f32>>,
-}
-
-struct ActivePrefix<'ctx> {
+struct CachedPrefix<'ctx> {
     prompt_ids: Vec<i32>,
     image_hashes: Vec<[u8; 32]>,
     mtp_kv_filled: bool,
-    gdp_snap: PrefixGdpSnapshot<'ctx>,
+    gdp_snap: Vec<GdpStateBufs<'ctx>>,
     last_target_h: DeviceBuffer<'ctx, u16>,
 }
 
 struct ArchivedPrefix<'ctx> {
-    prompt_ids: Vec<i32>,
-    image_hashes: Vec<[u8; 32]>,
-    mtp_kv_filled: bool,
+    prefix: CachedPrefix<'ctx>,
     vram_bytes: usize,
-    dsa_kv: Vec<DeviceBuffer<'ctx, u8>>,
-    dsa_idx_k: Vec<DeviceBuffer<'ctx, u8>>,
-    mtp_kv: Option<DeviceBuffer<'ctx, u8>>,
-    mtp_idx_k: Option<DeviceBuffer<'ctx, u8>>,
-    gdp_snap: PrefixGdpSnapshot<'ctx>,
-    last_target_h: DeviceBuffer<'ctx, u16>,
+    dsa: Vec<DsaStateBufs<'ctx>>,
+    mtp_dsa: Option<DsaStateBufs<'ctx>>,
+}
+
+/// What a decode step leaves on the device.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StepKind {
+    TargetArgmax,
+    TargetLogits,
+    Draft,
 }
 
 pub struct NemoChonkEngine<'ctx> {
     pub cfg: NemoChonkConfig,
     pub footprint: NemoChonkFootprint,
     pub max_context: usize,
-    pub precision: DensePrecision,
     pub mtp_draft_steps: usize,
     pub load_time_s: f64,
     pub measured_vram_bytes: usize,
-    pub shard_sha256: Vec<String>,
     sm_count: u32,
     ctx: &'ctx Context,
     stream: Stream<'ctx>,
@@ -495,32 +525,25 @@ pub struct NemoChonkEngine<'ctx> {
     final_readout_logit: DeviceBuffer<'ctx, u16>,
     final_norm: DeviceBuffer<'ctx, u16>,
     lm_head: LinearWeight<'ctx>,
-    /// Lossless W4A16 Marlin copy of `output.weight` for fast MTP drafting (`0.38 GiB`, `~0.25 ms`).
+    /// W4G32 copy of `output.weight` for fast MTP drafting (`0.42 GiB`, `~0.27 ms`).
     draft_lm_head: Option<LinearWeight<'ctx>>,
     blocks: Vec<BlockWeights<'ctx>>,
     gdp_states: Vec<GdpStateBufs<'ctx>>,
+    /// Per layer, 3 slots of post-token states for zero-replay MTP rollback (k <= 3); empty without MTP.
+    gdp_step_snaps: Vec<GdpStateBufs<'ctx>>,
     gdp_snap_table: Option<DeviceBuffer<'ctx, u64>>,
     dsa_states: Vec<DsaStateBufs<'ctx>>,
     mtp: Option<MtpWeights<'ctx>>,
     mtp_dsa_state: Option<DsaStateBufs<'ctx>>,
     scratch: Scratch<'ctx>,
-    // Lazily captured static CUDA Graphs: standard (<16K) and 64-CTA deep-context (>=16K)
-    graph_decode_m1_greedy: Option<GraphExec<'ctx>>,
-    graph_decode_m1_greedy_deep: Option<GraphExec<'ctx>>,
-    graph_decode_m1_logits: Option<GraphExec<'ctx>>,
-    graph_decode_m1_logits_deep: Option<GraphExec<'ctx>>,
-    graph_verify_m: [Option<GraphExec<'ctx>>; 3],
-    graph_verify_m_deep: [Option<GraphExec<'ctx>>; 3],
-    graph_verify_m_logits: [Option<GraphExec<'ctx>>; 3],
-    graph_verify_m_logits_deep: [Option<GraphExec<'ctx>>; 3],
-    graph_mtp_m: [Option<GraphExec<'ctx>>; 4],
-    graph_mtp_m_deep: [Option<GraphExec<'ctx>>; 4],
+    /// Captured decode steps by kind, token count and top-k variant (deep = 64-CTA selection at >= 16K).
+    graphs: BTreeMap<(StepKind, usize, bool), GraphExec<'ctx>>,
     // Phase 5A: image-hash ViT embedding cache (capped at VIT_CACHE_MAX_BYTES)
     vit_cache: HashMap<[u8; 32], Vec<u16>>,
     vit_cache_bytes: usize,
     // Phase 5C: multi-slot prefix reuse (hot GPU Slot 0 + HBM2e LRU archive slots, ~0.07 ms DtoD!)
     prefix_cache_enabled: bool,
-    active_prefix: Option<ActivePrefix<'ctx>>,
+    active_prefix: Option<CachedPrefix<'ctx>>,
     prefix_archive: Vec<ArchivedPrefix<'ctx>>,
     prefix_archive_bytes: usize,
     seq_len: usize,
@@ -678,11 +701,9 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 None,
                 false,
                 true,  // sk4_decode
-                false, // aux workspace
                 true,  // batch_decode
                 false, // native wide Marlin tiles
                 0,
-                None,
                 ecfg.load_mtp, // load W4A16 kernels for lossless MTP draft head
             )
             .map_err(|e| format!("load MarlinDenseBackend: {e}"))?;
@@ -692,41 +713,15 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         };
 
         let sf = ShardedSafetensors::open(&ecfg.model_dir, ecfg.verify_sha256)?;
-        let shard_sha256 = sf.shard_sha256.clone();
 
-        let upload_bf16 = |name: &str| -> Result<DeviceBuffer<'ctx, u16>, String> {
-            let (_meta, data) = sf.read_bf16_u16(name)?;
-            let buf = ctx
-                .allocate::<u16>(data.len())
-                .map_err(|e| format!("alloc {name}: {e}"))?;
-            stream
-                .copy_from_host_slice_at_async(&data, &buf, 0)
-                .map_err(|e| format!("upload {name}: {e}"))?;
-            Ok(buf)
-        };
+        let upload_bf16 = |name: &str| upload(ctx, &stream, &sf.read_bf16_u16(name)?.1, name);
         let upload_concat_bf16 = |names: &[String]| -> Result<DeviceBuffer<'ctx, u16>, String> {
             let mut combined: Vec<u16> = Vec::new();
             for name in names {
                 let (_meta, data) = sf.read_bf16_u16(name)?;
                 combined.extend_from_slice(&data);
             }
-            let buf = ctx
-                .allocate::<u16>(combined.len())
-                .map_err(|e| format!("alloc concat {:?}: {e}", names.first()))?;
-            stream
-                .copy_from_host_slice_at_async(&combined, &buf, 0)
-                .map_err(|e| format!("upload concat {:?}: {e}", names.first()))?;
-            Ok(buf)
-        };
-        let upload_f32 = |name: &str| -> Result<DeviceBuffer<'ctx, f32>, String> {
-            let (_meta, data) = sf.read_f32(name)?;
-            let buf = ctx
-                .allocate::<f32>(data.len())
-                .map_err(|e| format!("alloc {name}: {e}"))?;
-            stream
-                .copy_from_host_slice_at_async(&data, &buf, 0)
-                .map_err(|e| format!("upload {name}: {e}"))?;
-            Ok(buf)
+            upload(ctx, &stream, &combined, &format!("concat {:?}", names.first()))
         };
         let upload_linear = |name: &str, n: usize, k: usize| -> Result<LinearWeight<'ctx>, String> {
             let bf16 = upload_bf16(name)?;
@@ -769,26 +764,22 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 idx_k_norm_b: upload_bf16(&format!("{prefix}.attention.indexer.k_norm.bias"))?,
             })
         };
-        let mut moe_stage_w1: Vec<u8> = Vec::new();
-        let mut moe_stage_s1: Vec<u8> = Vec::new();
-        let mut moe_stage_w2: Vec<u8> = Vec::new();
-        let mut moe_stage_s2: Vec<u8> = Vec::new();
+        let mut moe_stage: [Vec<u8>; 4] = Default::default();
         let mut upload_moe = |prefix: &str, with_wide_conn: bool| -> Result<MoeWeights<'ctx>, String> {
             let d = cfg.dim;
             let inter = cfg.moe.expert_hidden_dim;
             let lat = cfg.moe.expert_latent_dim;
             let n_exp = cfg.moe.num_experts;
 
-            let w1_e_bytes = inter * (lat / 2);
-            let s1_e_bytes = inter * (lat / 32);
-            let w2_e_bytes = lat * (inter / 2);
-            let s2_e_bytes = lat * (inter / 32);
-
-            if moe_stage_w1.len() != n_exp * w1_e_bytes {
-                moe_stage_w1.resize(n_exp * w1_e_bytes, 0);
-                moe_stage_s1.resize(n_exp * s1_e_bytes, 0);
-                moe_stage_w2.resize(n_exp * w2_e_bytes, 0);
-                moe_stage_s2.resize(n_exp * s2_e_bytes, 0);
+            // Tensor name and bytes per expert, in `moe_stage` order.
+            let parts = [
+                ("w1.weight", inter * (lat / 2)),
+                ("w1.weight_scale", inter * (lat / 32)),
+                ("w2.weight", lat * (inter / 2)),
+                ("w2.weight_scale", lat * (inter / 32)),
+            ];
+            for (stage, (_, bytes)) in moe_stage.iter_mut().zip(parts) {
+                stage.resize(n_exp * bytes, 0);
             }
 
             let n_threads = 8usize.min(n_exp).max(1);
@@ -796,47 +787,19 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             let sf_ref = &sf;
             std::thread::scope(|scope| -> Result<(), String> {
                 let mut handles = Vec::with_capacity(n_threads);
-                let mut w1_rest = moe_stage_w1.as_mut_slice();
-                let mut s1_rest = moe_stage_s1.as_mut_slice();
-                let mut w2_rest = moe_stage_w2.as_mut_slice();
-                let mut s2_rest = moe_stage_s2.as_mut_slice();
-                for t_idx in 0..n_threads {
-                    let e_start = t_idx * per_t;
-                    if e_start >= n_exp {
-                        break;
-                    }
-                    let e_cnt = (n_exp - e_start).min(per_t);
-                    let (w1_chunk, w1_tail) = w1_rest.split_at_mut(e_cnt * w1_e_bytes);
-                    let (s1_chunk, s1_tail) = s1_rest.split_at_mut(e_cnt * s1_e_bytes);
-                    let (w2_chunk, w2_tail) = w2_rest.split_at_mut(e_cnt * w2_e_bytes);
-                    let (s2_chunk, s2_tail) = s2_rest.split_at_mut(e_cnt * s2_e_bytes);
-                    w1_rest = w1_tail;
-                    s1_rest = s1_tail;
-                    w2_rest = w2_tail;
-                    s2_rest = s2_tail;
+                let mut stages: Vec<_> =
+                    moe_stage.iter_mut().zip(parts).map(|(s, (_, bytes))| s.chunks_mut(per_t * bytes)).collect();
+                for e_start in (0..n_exp).step_by(per_t) {
+                    let mut chunks: Vec<&mut [u8]> = stages.iter_mut().map(|s| s.next().unwrap()).collect();
                     handles.push(scope.spawn(move || -> Result<(), String> {
-                        for local in 0..e_cnt {
+                        for local in 0..per_t.min(n_exp - e_start) {
                             let e = e_start + local;
-                            sf_ref.read_raw_into(
-                                &format!("{prefix}.experts.{e}.w1.weight"),
-                                Some("U8"),
-                                &mut w1_chunk[local * w1_e_bytes..(local + 1) * w1_e_bytes],
-                            )?;
-                            sf_ref.read_raw_into(
-                                &format!("{prefix}.experts.{e}.w1.weight_scale"),
-                                Some("U8"),
-                                &mut s1_chunk[local * s1_e_bytes..(local + 1) * s1_e_bytes],
-                            )?;
-                            sf_ref.read_raw_into(
-                                &format!("{prefix}.experts.{e}.w2.weight"),
-                                Some("U8"),
-                                &mut w2_chunk[local * w2_e_bytes..(local + 1) * w2_e_bytes],
-                            )?;
-                            sf_ref.read_raw_into(
-                                &format!("{prefix}.experts.{e}.w2.weight_scale"),
-                                Some("U8"),
-                                &mut s2_chunk[local * s2_e_bytes..(local + 1) * s2_e_bytes],
-                            )?;
+                            for (chunk, (name, bytes)) in chunks.iter_mut().zip(parts) {
+                                sf_ref.read_u8_into(
+                                    &format!("{prefix}.experts.{e}.{name}"),
+                                    &mut chunk[local * bytes..(local + 1) * bytes],
+                                )?;
+                            }
                         }
                         Ok(())
                     }));
@@ -848,33 +811,20 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 Ok(())
             })?;
 
-            let exp_w1 = ctx
-                .allocate::<u8>(n_exp * w1_e_bytes)
-                .map_err(|e| format!("alloc {prefix} exp_w1: {e}"))?;
-            let exp_s1 = ctx
-                .allocate::<u8>(n_exp * s1_e_bytes)
-                .map_err(|e| format!("alloc {prefix} exp_s1: {e}"))?;
-            let exp_w2 = ctx
-                .allocate::<u8>(n_exp * w2_e_bytes)
-                .map_err(|e| format!("alloc {prefix} exp_w2: {e}"))?;
-            let exp_s2 = ctx
-                .allocate::<u8>(n_exp * s2_e_bytes)
-                .map_err(|e| format!("alloc {prefix} exp_s2: {e}"))?;
-
-            stream
-                .copy_from_host_slice_at_async(&moe_stage_w1, &exp_w1, 0)
-                .map_err(|err| err.to_string())?;
-            stream
-                .copy_from_host_slice_at_async(&moe_stage_s1, &exp_s1, 0)
-                .map_err(|err| err.to_string())?;
-            stream
-                .copy_from_host_slice_at_async(&moe_stage_w2, &exp_w2, 0)
-                .map_err(|err| err.to_string())?;
-            stream
-                .copy_from_host_slice_at_async(&moe_stage_s2, &exp_s2, 0)
-                .map_err(|err| err.to_string())?;
+            let [w1, s1, w2, s2] = &moe_stage;
+            let alloc = |stage: &Vec<u8>, what: &str| {
+                ctx.allocate::<u8>(stage.len()).map_err(|e| format!("alloc {prefix} {what}: {e}"))
+            };
+            let exp_w1 = alloc(w1, "exp_w1")?;
+            let exp_s1 = alloc(s1, "exp_s1")?;
+            let exp_w2 = alloc(w2, "exp_w2")?;
+            let exp_s2 = alloc(s2, "exp_s2")?;
+            for (stage, buf) in [(w1, &exp_w1), (s1, &exp_s1), (w2, &exp_w2), (s2, &exp_s2)] {
+                stream.copy_from_host_slice_at_async(stage, buf, 0).map_err(|err| err.to_string())?;
+            }
             stream.synchronize().map_err(|e| e.to_string())?;
 
+            let biases = format!("{prefix}.router_biases");
             let gate_down_names = [
                 format!("{prefix}.gate.weight"),
                 format!("{prefix}.routed_expert_down_proj.weight"),
@@ -893,7 +843,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     None
                 },
                 w_gate_down: upload_concat_bf16(&gate_down_names)?,
-                router_biases: upload_f32(&format!("{prefix}.router_biases"))?,
+                router_biases: upload(ctx, &stream, &sf.read_f32(&biases)?.1, &biases)?,
                 latent_norm: upload_bf16(&format!("{prefix}.routed_expert_norm.weight"))?,
                 up_proj: upload_linear(&format!("{prefix}.routed_expert_up_proj.weight"), d, lat)?,
                 shared_w1: upload_linear(&format!("{prefix}.shared_experts.w1.weight"), inter, d)?,
@@ -957,10 +907,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         // Load all 40 decoder blocks
         let specs = cfg.blocks()?;
         let d = cfg.dim;
-        let gdp_q = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
-        let gdp_k = gdp_q * cfg.gdp.num_householder;
-        let gdp_v = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.num_householder;
-        let gdp_o = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim;
+        let [gdp_q, gdp_k, gdp_v, gdp_o] = cfg.gdp.widths();
 
         let mut blocks = Vec::with_capacity(specs.len());
         let mut gdp_count = 0usize;
@@ -1029,7 +976,6 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 FfnKind::Moe => FfnWeights::Moe(upload_moe(&format!("layers.{li}"), true)?),
             };
             blocks.push(BlockWeights {
-                _spec: spec,
                 attn_norm,
                 attn_conn,
                 mixer,
@@ -1078,55 +1024,31 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             None
         };
 
-        // Allocate GDP & DSA state pools (3 per-step snapshot slots per layer for zero-replay MTP k<=3)
+        // Allocate GDP & DSA state pools
         let mut gdp_states = Vec::with_capacity(gdp_count);
+        let mut gdp_step_snaps = Vec::new();
         let ssm_elems = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim;
-        let snap_slots = 3usize;
         for _ in 0..gdp_count {
-            let alloc_snaps = mtp.is_some();
-            gdp_states.push(GdpStateBufs {
-                conv_q: ctx.allocate::<u16>(gdp_q * 3).map_err(|e| e.to_string())?,
-                conv_k: ctx.allocate::<u16>(gdp_k * 3).map_err(|e| e.to_string())?,
-                conv_v: ctx.allocate::<u16>(gdp_v * 3).map_err(|e| e.to_string())?,
-                ssm: ctx.allocate::<f32>(ssm_elems).map_err(|e| e.to_string())?,
-                snap_conv_q: if alloc_snaps {
-                    Some(ctx.allocate::<u16>(snap_slots * gdp_q * 3).map_err(|e| e.to_string())?)
-                } else {
-                    None
-                },
-                snap_conv_k: if alloc_snaps {
-                    Some(ctx.allocate::<u16>(snap_slots * gdp_k * 3).map_err(|e| e.to_string())?)
-                } else {
-                    None
-                },
-                snap_conv_v: if alloc_snaps {
-                    Some(ctx.allocate::<u16>(snap_slots * gdp_v * 3).map_err(|e| e.to_string())?)
-                } else {
-                    None
-                },
-                snap_ssm: if alloc_snaps {
-                    Some(ctx.allocate::<f32>(snap_slots * ssm_elems).map_err(|e| e.to_string())?)
-                } else {
-                    None
-                },
-            });
+            let allocate = |slots: usize| {
+                GdpStateBufs::allocate(ctx, slots * gdp_q * 3, slots * gdp_k * 3, slots * gdp_v * 3, slots * ssm_elems)
+            };
+            gdp_states.push(allocate(1)?);
+            if mtp.is_some() {
+                gdp_step_snaps.push(allocate(3)?);
+            }
         }
-        let gdp_snap_table = if mtp.is_some() && !gdp_states.is_empty() {
+        let gdp_snap_table = if !gdp_step_snaps.is_empty() {
             let mut tbl = Vec::with_capacity(gdp_states.len() * 8);
-            for st in &gdp_states {
-                let sq = st.snap_conv_q.as_ref().unwrap();
-                let sk = st.snap_conv_k.as_ref().unwrap();
-                let sv = st.snap_conv_v.as_ref().unwrap();
-                let ss = st.snap_ssm.as_ref().unwrap();
+            for (st, snap) in gdp_states.iter().zip(&gdp_step_snaps) {
                 tbl.extend_from_slice(&[
                     st.conv_q.raw_address(),
-                    sq.raw_address(),
+                    snap.conv_q.raw_address(),
                     st.conv_k.raw_address(),
-                    sk.raw_address(),
+                    snap.conv_k.raw_address(),
                     st.conv_v.raw_address(),
-                    sv.raw_address(),
+                    snap.conv_v.raw_address(),
                     st.ssm.raw_address(),
-                    ss.raw_address(),
+                    snap.ssm.raw_address(),
                 ]);
             }
             let buf = ctx.allocate::<u64>(tbl.len()).map_err(|e| e.to_string())?;
@@ -1383,28 +1305,18 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             );
         }
         if ecfg.autotune_cublaslt || ecfg.save_cublaslt_tuning.is_some() {
-            let d = cfg.dim as u32;
-            let gdp_q = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
-            let gdp_k = gdp_q * cfg.gdp.num_householder;
-            let gdp_v = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.num_householder;
-            let gdp_o = (cfg.gdp.n_v_heads * cfg.gdp.v_head_dim) as u32;
-            let gdp_qkvg_n = (gdp_q + gdp_k + gdp_v + gdp_o as usize) as u32;
-            let gdp_db_n = (cfg.gdp.n_v_heads * (1 + cfg.gdp.num_householder)) as u32;
-            let dsa_q = (cfg.n_heads * cfg.head_dim) as u32;
-            let dsa_qkv_n = dsa_q + 2 * (cfg.head_dim as u32);
-            let dsa_idx_q = (cfg.dsa.n_heads * cfg.dsa.head_dim) as u32;
-            let dsa_idx_kw = (cfg.dsa.head_dim + cfg.dsa.n_heads) as u32;
-            let dense_h = cfg.hidden_dim as u32;
-            let moe_inter = cfg.moe.expert_hidden_dim as u32;
-            let moe_lat = cfg.moe.expert_latent_dim as u32;
-            let shapes: Vec<(u32, u32)> = vec![
+            let dsa_idx_q = cfg.dsa.n_heads * cfg.dsa.head_dim;
+            let dense_h = cfg.hidden_dim;
+            let moe_inter = cfg.moe.expert_hidden_dim;
+            let moe_lat = cfg.moe.expert_latent_dim;
+            let shapes = [
                 (gdp_qkvg_n, d),
                 (gdp_db_n, d),
                 (d, gdp_o),
                 (dsa_qkv_n, d),
-                (d, dsa_q),
+                (d, qn),
                 (dsa_idx_q, d),
-                (dsa_idx_kw, d),
+                (dsa_idx_kw_n, d),
                 (dense_h, d),
                 (d, dense_h),
                 (moe_inter, d),
@@ -1412,7 +1324,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 (moe_lat, d),
                 (d, moe_lat),
                 (d, d * 2),
-            ];
+            ]
+            .map(|(n, k)| (n as u32, k as u32));
             let mut m_buckets: Vec<u32> = vec![max_chunk as u32, 3072, 2048, 1024, 512, 256]
                 .into_iter()
                 .filter(|&m| m <= max_chunk as u32 && m >= 16)
@@ -1423,7 +1336,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
 
             // Reuse existing scratch buffers (gdp_qkvg holds up to max_chunk * 18432;
             // w8_deq holds up to 18432 * 3072; dense_inter holds up to max_chunk * 10752).
-            let max_k = shapes.iter().map(|&(_, k)| k).max().unwrap_or(d) as usize;
+            let max_k = shapes.iter().map(|&(_, k)| k).max().unwrap() as usize;
             let tune_x = ctx
                 .allocate::<u16>(max_chunk * max_k)
                 .map_err(|e| format!("autotune alloc x: {e}"))?;
@@ -1538,31 +1451,11 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     let buf = ctx
                         .allocate::<u16>(n * k)
                         .map_err(|e| format!("alloc prefill_bf16 [{n}x{k}]: {e}"))?;
-                    stream
-                        .launch(
-                            &kernels.w8_dequant_bf16,
-                            LaunchConfig::new([((k as u32) >> 3).div_ceil(256), n as u32, 1], [256, 1, 1], 0),
-                            &[
-                                weight.as_arg(),
-                                scales.as_arg(),
-                                buf.as_arg(),
-                                KernelArg::from(n as i32),
-                                KernelArg::from(k as i32),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
+                    launch_w8_dequant(&stream, &kernels, weight, scales, &buf, n as u32, k as u32)?;
                     *prefill_bf16 = Some(buf);
                 }
                 Ok(())
             };
-            let d = cfg.dim;
-            let gdp_q = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
-            let gdp_k = gdp_q * cfg.gdp.num_householder;
-            let gdp_v = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.num_householder;
-            let gdp_o = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim;
-            let gdp_qkvg_n = gdp_q + gdp_k + gdp_v + gdp_o;
-            let dsa_qn = cfg.n_heads * cfg.head_dim;
-            let dsa_qkv_n = dsa_qn + 2 * cfg.head_dim;
             let dsa_iqn = cfg.dsa.n_heads * cfg.dsa.head_dim;
             let h_dense = cfg.hidden_dim;
             let inter = cfg.moe.expert_hidden_dim;
@@ -1574,7 +1467,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     }
                     MixerWeights::Dsa(dw) => {
                         populate_bf16(&mut dw.w_qkv, dsa_qkv_n, d)?;
-                        populate_bf16(&mut dw.wo, d, dsa_qn)?;
+                        populate_bf16(&mut dw.wo, d, qn)?;
                         populate_bf16(&mut dw.idx_wq_b, dsa_iqn, d)?;
                     }
                 }
@@ -1606,11 +1499,9 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             cfg,
             footprint,
             max_context: ecfg.max_context,
-            precision: ecfg.precision,
             mtp_draft_steps: ecfg.mtp_draft_steps.min(3),
             load_time_s: t0.elapsed().as_secs_f64(),
             measured_vram_bytes,
-            shard_sha256,
             sm_count,
             ctx,
             stream,
@@ -1630,21 +1521,13 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             draft_lm_head,
             blocks,
             gdp_states,
+            gdp_step_snaps,
             gdp_snap_table,
             dsa_states,
             mtp,
             mtp_dsa_state,
             scratch,
-            graph_decode_m1_greedy: None,
-            graph_decode_m1_greedy_deep: None,
-            graph_decode_m1_logits: None,
-            graph_decode_m1_logits_deep: None,
-            graph_verify_m: [None, None, None],
-            graph_verify_m_deep: [None, None, None],
-            graph_verify_m_logits: [None, None, None],
-            graph_verify_m_logits_deep: [None, None, None],
-            graph_mtp_m: [None, None, None, None],
-            graph_mtp_m_deep: [None, None, None, None],
+            graphs: BTreeMap::new(),
             vit_cache: HashMap::new(),
             vit_cache_bytes: 0,
             prefix_cache_enabled,
@@ -1670,49 +1553,26 @@ impl<'ctx> NemoChonkEngine<'ctx> {
     /// Zero-replay MTP rollback: restores every GDP layer's conv & SSM state to post-token `slot`
     /// (`slot = accepted` in `0..k`), written directly by the verify pass.
     fn restore_gdp_snapshot_slot(&self, slot: usize) -> Result<(), String> {
-        if let (Some(tbl), Some(st0)) = (&self.gdp_snap_table, self.gdp_states.first()) {
-            let sub_tiles =
-                nemochonk_gdp_restore_sub_tiles(self.sm_count, self.gdp_states.len() as u32);
-            return self
-                .stream
-                .launch(
-                    &self.kernels.restore_gdp_snapshots_all,
-                    LaunchConfig::new([self.gdp_states.len() as u32, sub_tiles, 1], [256, 1, 1], 0),
-                    &[
-                        tbl.as_arg(),
-                        KernelArg::from(self.gdp_states.len() as i32),
-                        KernelArg::from(slot as i32),
-                        KernelArg::from(st0.conv_q.len() as i32),
-                        KernelArg::from(st0.conv_k.len() as i32),
-                        KernelArg::from(st0.conv_v.len() as i32),
-                        KernelArg::from(st0.ssm.len() as i32),
-                    ],
-                )
-                .map_err(|e| e.to_string());
-        }
-        for st in &self.gdp_states {
-            if let (Some(sq), Some(sk), Some(sv), Some(ss)) =
-                (&st.snap_conv_q, &st.snap_conv_k, &st.snap_conv_v, &st.snap_ssm)
-            {
-                let q_len = st.conv_q.len();
-                let k_len = st.conv_k.len();
-                let v_len = st.conv_v.len();
-                let s_len = st.ssm.len();
-                self.stream
-                    .copy_device_range(sq, slot * q_len, &st.conv_q, 0, q_len)
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(sk, slot * k_len, &st.conv_k, 0, k_len)
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(sv, slot * v_len, &st.conv_v, 0, v_len)
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(ss, slot * s_len, &st.ssm, 0, s_len)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
+        let (Some(tbl), Some(st0)) = (&self.gdp_snap_table, self.gdp_states.first()) else {
+            return Ok(());
+        };
+        let sub_tiles =
+            nemochonk_gdp_restore_sub_tiles(self.sm_count, self.gdp_states.len() as u32);
+        self.stream
+            .launch(
+                &self.kernels.restore_gdp_snapshots_all,
+                LaunchConfig::new([self.gdp_states.len() as u32, sub_tiles, 1], [256, 1, 1], 0),
+                &[
+                    tbl.as_arg(),
+                    KernelArg::from(self.gdp_states.len() as i32),
+                    KernelArg::from(slot as i32),
+                    KernelArg::from(st0.conv_q.len() as i32),
+                    KernelArg::from(st0.conv_k.len() as i32),
+                    KernelArg::from(st0.conv_v.len() as i32),
+                    KernelArg::from(st0.ssm.len() as i32),
+                ],
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn launch_linear(
@@ -1767,41 +1627,20 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 scales,
                 prefill_bf16,
             } => {
-                if m == 1 {
-                    // Empirically verified on 126-SM A100: m1_2row wins on N>=8192 (1.045x at 10752x3072)
-                    // while 4-row/warp ties on N<=6144.
-                    let use_2row = self.sm_count > 80 && n >= 8192;
-                    let (kfn, grid_x) = if use_2row {
-                        (&self.kernels.w8a16_gemv_bf16_m1_2row, n.div_ceil(8))
-                    } else {
-                        (&self.kernels.w8a16_gemv_bf16_m1, n.div_ceil(16))
+                if m <= 4 {
+                    let (kfn, rows_per_block) = match m {
+                        // Empirically verified on 126-SM A100: m1_2row wins on N>=8192 (1.045x at 10752x3072)
+                        // while 4-row/warp ties on N<=6144.
+                        1 if self.sm_count > 80 && n >= 8192 => (&self.kernels.w8a16_gemv_bf16_m1_2row, 8),
+                        1 => (&self.kernels.w8a16_gemv_bf16_m1, 16),
+                        2 => (&self.kernels.w8a16_gemv_bf16_m2, 8),
+                        3 => (&self.kernels.w8a16_gemv_bf16_m3, 8),
+                        _ => (&self.kernels.w8a16_gemv_bf16_m4, 8),
                     };
                     stream
                         .launch(
                             kfn,
-                            LaunchConfig::new([grid_x, 1, 1], [128, 1, 1], 0),
-                            &[
-                                x.as_arg(),
-                                weight.as_arg(),
-                                scales.as_arg(),
-                                y.as_arg(),
-                                KernelArg::from(n as i32),
-                                KernelArg::from(k as i32),
-                                KernelArg::from(clamp_scale),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    need_post_relu2 = false;
-                } else if m <= 4 {
-                    let kfn = match m {
-                        2 => &self.kernels.w8a16_gemv_bf16_m2,
-                        3 => &self.kernels.w8a16_gemv_bf16_m3,
-                        _ => &self.kernels.w8a16_gemv_bf16_m4,
-                    };
-                    stream
-                        .launch(
-                            kfn,
-                            LaunchConfig::new([n.div_ceil(8), 1, 1], [128, 1, 1], 0),
+                            LaunchConfig::new([n.div_ceil(rows_per_block), 1, 1], [128, 1, 1], 0),
                             &[
                                 x.as_arg(),
                                 weight.as_arg(),
@@ -1819,19 +1658,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         .gemm_bf16(stream, &self.scratch.blas_ws, x, cached_bf16, y, m, n, k)
                         .map_err(|e| e.to_string())?;
                 } else if (n as usize) * (k as usize) <= self.scratch.w8_deq.len() {
-                    stream
-                        .launch(
-                            &self.kernels.w8_dequant_bf16,
-                            LaunchConfig::new([(k >> 3).div_ceil(256), n, 1], [256, 1, 1], 0),
-                            &[
-                                weight.as_arg(),
-                                scales.as_arg(),
-                                self.scratch.w8_deq.as_arg(),
-                                KernelArg::from(n as i32),
-                                KernelArg::from(k as i32),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
+                    launch_w8_dequant(stream, &self.kernels, weight, scales, &self.scratch.w8_deq, n, k)?;
                     let w_view = self
                         .scratch
                         .w8_deq
@@ -1862,80 +1689,25 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             }
             LinearWeight::MarlinW8a16 { weight, scales } => {
                 let dense = self.marlin.as_ref().unwrap();
-                let c_tmp = dense.c_tmp_buffer();
-                let locks = dense.locks_buffer();
-                for (row_offset, rows) in dense.split(m, n) {
-                    let row_offset = row_offset as usize;
+                for (first_row, rows) in dense.split(m, n) {
                     let selected = dense
-                        .select_for_workspace(rows, n, k, false)
+                        .select(rows, n, k)
                         .map_err(|e| format!("marlin u8 select(m={rows},n={n},k={k}): {e}"))?;
-                    let args = [
-                        x.as_arg_at(row_offset * k as usize).map_err(|e| e.to_string())?,
-                        weight.as_arg(),
-                        y.as_arg_at(row_offset * n as usize).map_err(|e| e.to_string())?,
-                        c_tmp.as_arg(),
-                        weight.as_arg(),
-                        c_tmp.as_arg(),
-                        scales.as_arg(),
-                        c_tmp.as_arg(),
-                        weight.as_arg(),
-                        KernelArg::from(rows as i32),
-                        KernelArg::from(n as i32),
-                        KernelArg::from(k as i32),
-                        KernelArg::from(k as i32),
-                        locks.as_arg(),
-                        KernelArg::from(0i32),
-                        KernelArg::from(0i32),
-                        KernelArg::from(1i32),
-                        KernelArg::from(selected.shared_memory as i32),
-                    ];
-                    let cfg = LaunchConfig::new(
-                        [selected.grid, 1, 1],
-                        [selected.spec.num_warps * 32, 1, 1],
-                        selected.shared_memory,
-                    );
-                    stream
-                        .launch(selected.function, cfg, &args)
+                    dense
+                        .launch_block(
+                            stream,
+                            &selected,
+                            x,
+                            0,
+                            weight.as_arg(),
+                            scales.as_arg(),
+                            y,
+                            first_row,
+                            rows,
+                            n,
+                            k,
+                        )
                         .map_err(|e| format!("marlin u8 launch: {e}"))?;
-                }
-            }
-            LinearWeight::MarlinW4a16 { weight, scales } => {
-                let dense = self.marlin.as_ref().unwrap();
-                let c_tmp = dense.c_tmp_buffer();
-                let locks = dense.locks_buffer();
-                for (row_offset, rows) in dense.split_u4(m, n) {
-                    let row_offset = row_offset as usize;
-                    let selected = dense
-                        .select_u4(rows, n, k)
-                        .map_err(|e| format!("marlin u4 select(m={rows},n={n},k={k}): {e}"))?;
-                    let args = [
-                        x.as_arg_at(row_offset * k as usize).map_err(|e| e.to_string())?,
-                        weight.as_arg(),
-                        y.as_arg_at(row_offset * n as usize).map_err(|e| e.to_string())?,
-                        c_tmp.as_arg(),
-                        weight.as_arg(),
-                        c_tmp.as_arg(),
-                        scales.as_arg(),
-                        c_tmp.as_arg(),
-                        weight.as_arg(),
-                        KernelArg::from(rows as i32),
-                        KernelArg::from(n as i32),
-                        KernelArg::from(k as i32),
-                        KernelArg::from(k as i32),
-                        locks.as_arg(),
-                        KernelArg::from(0i32),
-                        KernelArg::from(0i32),
-                        KernelArg::from(1i32),
-                        KernelArg::from(selected.shared_memory as i32),
-                    ];
-                    let cfg = LaunchConfig::new(
-                        [selected.grid, 1, 1],
-                        [selected.spec.num_warps * 32, 1, 1],
-                        selected.shared_memory,
-                    );
-                    stream
-                        .launch(selected.function, cfg, &args)
-                        .map_err(|e| format!("marlin u4 launch: {e}"))?;
                 }
             }
         }
@@ -2001,35 +1773,237 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         self.launch_bf16_gemm_on(&self.stream, x, w, y, m, n, k)
     }
 
-    fn launch_bf16_gemm_f32(
+    /// LayerNorm over the first `n` values of `m` rows that start `stride` values apart.
+    fn launch_layernorm(
         &self,
+        stream: &Stream<'ctx>,
         x: &DeviceBuffer<'ctx, u16>,
         w: &DeviceBuffer<'ctx, u16>,
-        y: &DeviceBuffer<'ctx, f32>,
-        m: u32,
+        b: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        m: usize,
         n: u32,
-        k: u32,
+        stride: u32,
     ) -> Result<(), String> {
-        if m <= 4 {
-            self.stream
+        stream
+            .launch(
+                &self.kernels.layernorm_bf16,
+                LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
+                &[
+                    x.as_arg(),
+                    w.as_arg(),
+                    b.as_arg(),
+                    out.as_arg(),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(n as i32),
+                    KernelArg::from(self.cfg.dsa.norm_eps),
+                    KernelArg::from(stride as i32),
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Normalizes the indexer keys for a BF16 KV cache (the FP8 cache write does this itself).
+    fn launch_idx_k_norm(&self, stream: &Stream<'ctx>, w: &DsaWeights<'ctx>, m: usize) -> Result<(), String> {
+        let idx_kn = self.cfg.dsa.head_dim as u32;
+        let stride = idx_kn + self.cfg.dsa.n_heads as u32;
+        self.launch_layernorm(stream, &self.scratch.dsa_idx_kw, &w.idx_k_norm_w, &w.idx_k_norm_b, &self.scratch.dsa_idx_k, m, idx_kn, stride)
+    }
+
+    /// Writes `m` projected rows into the KV and indexer key caches and stages the indexer queries.
+    fn write_dsa_caches(
+        &self,
+        w: &DsaWeights<'ctx>,
+        st: &DsaStateBufs<'ctx>,
+        start_pos: usize,
+        m: usize,
+        pos_ptr: Option<&DeviceBuffer<'ctx, i32>>,
+    ) -> Result<(), String> {
+        let grid = LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0);
+        let qn = self.cfg.n_heads * self.cfg.head_dim;
+        let kvn = self.cfg.head_dim;
+        let idx_qn = self.cfg.dsa.n_heads * self.cfg.dsa.head_dim;
+        let idx_kn = self.cfg.dsa.head_dim;
+        let k_rows = self.scratch.dsa_qkv.as_arg_at(qn).map_err(|e| e.to_string())?;
+        let v_rows = self.scratch.dsa_qkv.as_arg_at(qn + kvn).map_err(|e| e.to_string())?;
+        let idx_w_rows = self.scratch.dsa_idx_kw.as_arg_at(idx_kn).map_err(|e| e.to_string())?;
+        let qkv_n = KernelArg::from((qn + 2 * kvn) as i32);
+        let idx_kw_n = KernelArg::from((idx_kn + self.cfg.dsa.n_heads) as i32);
+        if st.kv_is_fp8 {
+            return self
+                .stream
                 .launch(
-                    &self.kernels.bf16_gemv_f32,
-                    LaunchConfig::new([n.div_ceil(4), 1, 1], [128, 1, 1], 0),
+                    &self.kernels.dsa_write_fp8_kv_and_idx_ln,
+                    grid,
                     &[
-                        x.as_arg(),
-                        w.as_arg(),
-                        y.as_arg(),
+                        k_rows,
+                        v_rows,
+                        self.scratch.dsa_idx_kw.as_arg(),
+                        w.idx_k_norm_w.as_arg(),
+                        w.idx_k_norm_b.as_arg(),
+                        self.scratch.dsa_idx_q.as_arg(),
+                        idx_w_rows,
+                        st.kv_cache.as_arg(),
+                        st.idx_k_cache.as_arg(),
+                        self.scratch.dsa_idx_q_fp8.as_arg(),
+                        self.scratch.dsa_idx_w_eff.as_arg(),
+                        KernelArg::from(start_pos as i32),
                         KernelArg::from(m as i32),
-                        KernelArg::from(n as i32),
-                        KernelArg::from(k as i32),
+                        ptr_or_null(pos_ptr),
+                        qkv_n,
+                        KernelArg::from(idx_qn as i32),
+                        idx_kw_n,
+                        KernelArg::from(self.cfg.dsa.norm_eps),
                     ],
                 )
-                .map_err(|e| e.to_string())
-        } else {
-            self.blas
-                .gemm_bf16_to_f32(&self.stream, &self.scratch.blas_ws, x, w, y, m, n, k)
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string());
         }
+        self.stream
+            .launch(
+                &self.kernels.dsa_write_bf16_kv_and_idx,
+                grid,
+                &[
+                    k_rows,
+                    v_rows,
+                    self.scratch.dsa_idx_k.as_arg(),
+                    self.scratch.dsa_idx_q.as_arg(),
+                    idx_w_rows,
+                    st.kv_cache.as_arg(),
+                    st.idx_k_cache.as_arg(),
+                    self.scratch.dsa_idx_q_fp8.as_arg(),
+                    self.scratch.dsa_idx_w_eff.as_arg(),
+                    KernelArg::from(start_pos as i32),
+                    KernelArg::from(m as i32),
+                    ptr_or_null(pos_ptr),
+                    qkv_n,
+                    KernelArg::from(idx_qn as i32),
+                    idx_kw_n,
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Scores all cached positions for `m` queries, which start at row `off` of the staged queries.
+    fn launch_dsa_scores(
+        &self,
+        st: &DsaStateBufs<'ctx>,
+        grid_x: u32,
+        start_pos: usize,
+        m: usize,
+        stride: usize,
+        off: usize,
+        pos_ptr: Option<&DeviceBuffer<'ctx, i32>>,
+    ) -> Result<(), String> {
+        let idx_h = self.cfg.dsa.n_heads;
+        self.stream
+            .launch(
+                &self.kernels.dsa_indexer_score,
+                LaunchConfig::new([grid_x, m as u32, 1], [128, 1, 1], 0),
+                &[
+                    self.scratch.dsa_idx_q_fp8.as_arg_at(off * idx_h * self.cfg.dsa.head_dim).map_err(|e| e.to_string())?,
+                    self.scratch.dsa_idx_w_eff.as_arg_at(off * idx_h).map_err(|e| e.to_string())?,
+                    st.idx_k_cache.as_arg(),
+                    self.scratch.dsa_scores.as_arg(),
+                    KernelArg::from(start_pos as i32),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(stride as i32),
+                    KernelArg::from(self.cfg.dsa.topk as i32),
+                    ptr_or_null(pos_ptr),
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Selects the top-k positions from the scores of `m` queries into row `off` of `dsa_sel` and `dsa_valid`.
+    /// `deep` picks the 3-pass 64-CTA selection where it fits.
+    fn launch_dsa_topk(
+        &self,
+        start_pos: usize,
+        m: usize,
+        stride: usize,
+        off: usize,
+        deep: bool,
+        pos_ptr: Option<&DeviceBuffer<'ctx, i32>>,
+    ) -> Result<(), String> {
+        let topk = self.cfg.dsa.topk;
+        let m32 = m as u32;
+        let sel = self.scratch.dsa_sel.as_arg_at(off * topk).map_err(|e| e.to_string())?;
+        let valid = self.scratch.dsa_valid.as_arg_at(off).map_err(|e| e.to_string())?;
+        if !deep || m > 4 || topk > 2048 {
+            return self
+                .stream
+                .launch(
+                    &self.kernels.dsa_indexer_topk,
+                    LaunchConfig::new([m32, 1, 1], [512, 1, 1], 0),
+                    &[
+                        self.scratch.dsa_scores.as_arg(),
+                        sel,
+                        valid,
+                        KernelArg::from(start_pos as i32),
+                        KernelArg::from(m as i32),
+                        KernelArg::from(stride as i32),
+                        KernelArg::from(topk as i32),
+                        ptr_or_null(pos_ptr),
+                    ],
+                )
+                .map_err(|e| e.to_string());
+        }
+        self.stream
+            .launch(
+                &self.kernels.dsa_topk_dec_p1_hist11,
+                LaunchConfig::new([64, m32, 1], [256, 1, 1], 0),
+                &[
+                    self.scratch.dsa_scores.as_arg(),
+                    self.scratch.topk_hist11.as_arg(),
+                    KernelArg::from(start_pos as i32),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(stride as i32),
+                    KernelArg::from(topk as i32),
+                    ptr_or_null(pos_ptr),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        self.stream
+            .launch(
+                &self.kernels.dsa_topk_dec_p2_collect,
+                LaunchConfig::new([64, m32, 1], [256, 1, 1], 0),
+                &[
+                    self.scratch.dsa_scores.as_arg(),
+                    self.scratch.topk_hist11.as_arg(),
+                    sel.clone(),
+                    self.scratch.topk_eq_o.as_arg(),
+                    self.scratch.topk_eq_j.as_arg(),
+                    self.scratch.topk_cnts.as_arg(),
+                    KernelArg::from(start_pos as i32),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(stride as i32),
+                    KernelArg::from(topk as i32),
+                    KernelArg::from(DEEP_TOPK_MAX_EQ as i32),
+                    ptr_or_null(pos_ptr),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        self.stream
+            .launch(
+                &self.kernels.dsa_topk_dec_p3_finish,
+                LaunchConfig::new([m32, 1, 1], [512, 1, 1], 0),
+                &[
+                    self.scratch.dsa_scores.as_arg(),
+                    self.scratch.topk_hist11.as_arg(),
+                    sel,
+                    valid,
+                    self.scratch.topk_eq_o.as_arg(),
+                    self.scratch.topk_eq_j.as_arg(),
+                    self.scratch.topk_cnts.as_arg(),
+                    KernelArg::from(start_pos as i32),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(stride as i32),
+                    KernelArg::from(topk as i32),
+                    KernelArg::from(DEEP_TOPK_MAX_EQ as i32),
+                    ptr_or_null(pos_ptr),
+                ],
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn run_dsa_attn_only(
@@ -2044,89 +2018,51 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         use_deep_topk: bool,
     ) -> Result<(), String> {
         let d = self.cfg.dim as u32;
-        let qn = (self.cfg.n_heads * self.cfg.head_dim) as u32;
-        let kvn = self.cfg.head_dim as u32;
-        let qkv_n = qn + 2 * kvn;
+        let qkv_n = ((self.cfg.n_heads + 2) * self.cfg.head_dim) as u32;
         let idx_qn = (self.cfg.dsa.n_heads * self.cfg.dsa.head_dim) as u32;
-        let idx_kn = self.cfg.dsa.head_dim as u32;
         let idx_h = self.cfg.dsa.n_heads as u32;
-        let idx_kw_n = idx_kn + idx_h;
+        let idx_kw_n = self.cfg.dsa.head_dim as u32 + idx_h;
         let m32 = m as u32;
-        let pos_arg = || match pos_ptr {
-            Some(b) => b.as_arg(),
-            None => KernelArg::from(0u64),
-        };
 
         // Wave 9/11 M=1..3 3-way fused DSA projections + fused idx_k LN KV write: 6 launches -> 2 launches!
-        let use_fused_m123 = (1..=3).contains(&m)
+        if let (
+            LinearWeight::RowMajorW8a16 { weight: qkv_w, scales: qkv_s, .. },
+            LinearWeight::RowMajorW8a16 { weight: iq_w, scales: iq_s, .. },
+        ) = (&w.w_qkv, &w.idx_wq_b)
+            && (1..=3).contains(&m)
             && st.kv_is_fp8
             && self.cfg.dim <= 3072
-            && matches!(&w.w_qkv, LinearWeight::RowMajorW8a16 { .. })
-            && matches!(&w.idx_wq_b, LinearWeight::RowMajorW8a16 { .. });
-
-        if use_fused_m123 {
-            if let (
-                LinearWeight::RowMajorW8a16 { weight: qkv_w, scales: qkv_s, .. },
-                LinearWeight::RowMajorW8a16 { weight: iq_w, scales: iq_s, .. },
-            ) = (&w.w_qkv, &w.idx_wq_b)
-            {
-                let (kfn, qkv_ctas, iq_ctas) = match m {
-                    1 => (&self.kernels.dsa_qkv_idx_fused_m1, qkv_n.div_ceil(16), idx_qn.div_ceil(16)),
-                    2 => (&self.kernels.dsa_qkv_idx_fused_m2, qkv_n.div_ceil(8), idx_qn.div_ceil(8)),
-                    _ => (&self.kernels.dsa_qkv_idx_fused_m3, qkv_n.div_ceil(8), idx_qn.div_ceil(8)),
-                };
-                let ikw_ctas = idx_kw_n.div_ceil(4);
-                self.stream
-                    .launch(
-                        kfn,
-                        LaunchConfig::new([qkv_ctas + ikw_ctas + iq_ctas, 1, 1], [128, 1, 1], 0),
-                        &[
-                            h_in.as_arg(),
-                            qkv_w.as_arg(),
-                            qkv_s.as_arg(),
-                            w.w_idx_kw.as_arg(),
-                            w.idx_q_norm_w.as_arg(),
-                            w.idx_q_norm_b.as_arg(),
-                            iq_w.as_arg(),
-                            iq_s.as_arg(),
-                            self.scratch.dsa_qkv.as_arg(),
-                            self.scratch.dsa_idx_kw.as_arg(),
-                            self.scratch.dsa_idx_q.as_arg(),
-                            KernelArg::from(qkv_n as i32),
-                            KernelArg::from(idx_kw_n as i32),
-                            KernelArg::from(idx_qn as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(self.cfg.dsa.norm_eps),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .launch(
-                        &self.kernels.dsa_write_fp8_kv_and_idx_ln,
-                        LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                        &[
-                            self.scratch.dsa_qkv.as_arg_at(qn as usize).map_err(|e| e.to_string())?,
-                            self.scratch.dsa_qkv.as_arg_at((qn + kvn) as usize).map_err(|e| e.to_string())?,
-                            self.scratch.dsa_idx_kw.as_arg(),
-                            w.idx_k_norm_w.as_arg(),
-                            w.idx_k_norm_b.as_arg(),
-                            self.scratch.dsa_idx_q.as_arg(),
-                            self.scratch.dsa_idx_kw.as_arg_at(idx_kn as usize).map_err(|e| e.to_string())?,
-                            st.kv_cache.as_arg(),
-                            st.idx_k_cache.as_arg(),
-                            self.scratch.dsa_idx_q_fp8.as_arg(),
-                            self.scratch.dsa_idx_w_eff.as_arg(),
-                            KernelArg::from(start_pos as i32),
-                            KernelArg::from(m as i32),
-                            pos_arg(),
-                            KernelArg::from(qkv_n as i32),
-                            KernelArg::from(idx_qn as i32),
-                            KernelArg::from(idx_kw_n as i32),
-                            KernelArg::from(self.cfg.dsa.norm_eps),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
+        {
+            let (kfn, qkv_ctas, iq_ctas) = match m {
+                1 => (&self.kernels.dsa_qkv_idx_fused_m1, qkv_n.div_ceil(16), idx_qn.div_ceil(16)),
+                2 => (&self.kernels.dsa_qkv_idx_fused_m2, qkv_n.div_ceil(8), idx_qn.div_ceil(8)),
+                _ => (&self.kernels.dsa_qkv_idx_fused_m3, qkv_n.div_ceil(8), idx_qn.div_ceil(8)),
+            };
+            let ikw_ctas = idx_kw_n.div_ceil(4);
+            self.stream
+                .launch(
+                    kfn,
+                    LaunchConfig::new([qkv_ctas + ikw_ctas + iq_ctas, 1, 1], [128, 1, 1], 0),
+                    &[
+                        h_in.as_arg(),
+                        qkv_w.as_arg(),
+                        qkv_s.as_arg(),
+                        w.w_idx_kw.as_arg(),
+                        w.idx_q_norm_w.as_arg(),
+                        w.idx_q_norm_b.as_arg(),
+                        iq_w.as_arg(),
+                        iq_s.as_arg(),
+                        self.scratch.dsa_qkv.as_arg(),
+                        self.scratch.dsa_idx_kw.as_arg(),
+                        self.scratch.dsa_idx_q.as_arg(),
+                        KernelArg::from(qkv_n as i32),
+                        KernelArg::from(idx_kw_n as i32),
+                        KernelArg::from(idx_qn as i32),
+                        KernelArg::from(d as i32),
+                        KernelArg::from(self.cfg.dsa.norm_eps),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
         } else {
             // 1. Indexer projections + norms (concurrent with w_qkv on aux_stream when available!)
             let idx_stream = if allow_aux_overlap && m <= 4 {
@@ -2136,41 +2072,11 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             } else {
                 &self.stream
             };
-            idx_stream
-                .launch(
-                    &self.kernels.layernorm_bf16,
-                    LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                    &[
-                        h_in.as_arg(),
-                        w.idx_q_norm_w.as_arg(),
-                        w.idx_q_norm_b.as_arg(),
-                        self.scratch.dsa_idx_qn.as_arg(),
-                        KernelArg::from(m as i32),
-                        KernelArg::from(d as i32),
-                        KernelArg::from(self.cfg.dsa.norm_eps),
-                        KernelArg::from(d as i32),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+            self.launch_layernorm(idx_stream, h_in, &w.idx_q_norm_w, &w.idx_q_norm_b, &self.scratch.dsa_idx_qn, m, d, d)?;
             self.launch_linear_ex(idx_stream, &self.scratch.dsa_idx_qn, &w.idx_wq_b, &self.scratch.dsa_idx_q, m32, idx_qn, d, 0.0)?;
             self.launch_bf16_gemm_on(idx_stream, h_in, &w.w_idx_kw, &self.scratch.dsa_idx_kw, m32, idx_kw_n, d)?;
             if !st.kv_is_fp8 {
-                idx_stream
-                    .launch(
-                        &self.kernels.layernorm_bf16,
-                        LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                        &[
-                            self.scratch.dsa_idx_kw.as_arg(),
-                            w.idx_k_norm_w.as_arg(),
-                            w.idx_k_norm_b.as_arg(),
-                            self.scratch.dsa_idx_k.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(idx_kn as i32),
-                            KernelArg::from(self.cfg.dsa.norm_eps),
-                            KernelArg::from(idx_kw_n as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.launch_idx_k_norm(idx_stream, w, m)?;
             }
 
             // 2. Main MQA fused Q+K+V [4608, 3072]
@@ -2178,61 +2084,10 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             if allow_aux_overlap && m <= 4 {
                 self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
             }
-
-            // 3. Write KV + Indexer K caches (with fused 128-dim idx_k LN for FP8 KV!)
-            if st.kv_is_fp8 {
-                self.stream
-                    .launch(
-                        &self.kernels.dsa_write_fp8_kv_and_idx_ln,
-                        LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                        &[
-                            self.scratch.dsa_qkv.as_arg_at(qn as usize).map_err(|e| e.to_string())?,
-                            self.scratch.dsa_qkv.as_arg_at((qn + kvn) as usize).map_err(|e| e.to_string())?,
-                            self.scratch.dsa_idx_kw.as_arg(),
-                            w.idx_k_norm_w.as_arg(),
-                            w.idx_k_norm_b.as_arg(),
-                            self.scratch.dsa_idx_q.as_arg(),
-                            self.scratch.dsa_idx_kw.as_arg_at(idx_kn as usize).map_err(|e| e.to_string())?,
-                            st.kv_cache.as_arg(),
-                            st.idx_k_cache.as_arg(),
-                            self.scratch.dsa_idx_q_fp8.as_arg(),
-                            self.scratch.dsa_idx_w_eff.as_arg(),
-                            KernelArg::from(start_pos as i32),
-                            KernelArg::from(m as i32),
-                            pos_arg(),
-                            KernelArg::from(qkv_n as i32),
-                            KernelArg::from(idx_qn as i32),
-                            KernelArg::from(idx_kw_n as i32),
-                            KernelArg::from(self.cfg.dsa.norm_eps),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            } else {
-                self.stream
-                    .launch(
-                        &self.kernels.dsa_write_bf16_kv_and_idx,
-                        LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                        &[
-                            self.scratch.dsa_qkv.as_arg_at(qn as usize).map_err(|e| e.to_string())?,
-                            self.scratch.dsa_qkv.as_arg_at((qn + kvn) as usize).map_err(|e| e.to_string())?,
-                            self.scratch.dsa_idx_k.as_arg(),
-                            self.scratch.dsa_idx_q.as_arg(),
-                            self.scratch.dsa_idx_kw.as_arg_at(idx_kn as usize).map_err(|e| e.to_string())?,
-                            st.kv_cache.as_arg(),
-                            st.idx_k_cache.as_arg(),
-                            self.scratch.dsa_idx_q_fp8.as_arg(),
-                            self.scratch.dsa_idx_w_eff.as_arg(),
-                            KernelArg::from(start_pos as i32),
-                            KernelArg::from(m as i32),
-                            pos_arg(),
-                            KernelArg::from(qkv_n as i32),
-                            KernelArg::from(idx_qn as i32),
-                            KernelArg::from(idx_kw_n as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
         }
+
+        // 3. Write KV + Indexer K caches
+        self.write_dsa_caches(w, st, start_pos, m, pos_ptr)?;
 
         // 4. Indexer score + topk selection (fixed-grid graph-capturable when pos_ptr is Some;
         //    sub-batched inside dsa_scores cap when pos_ptr is None so full max_chunk works up to 1M ctx!)
@@ -2242,98 +2097,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             // Align score_stride to multiple of 4 so float4 LDG.128 is always aligned for every query row!
             let score_stride = if raw_stride >= 4 { raw_stride & !3 } else { raw_stride };
             let idx_gx = nemochonk_dsa_indexer_grid(m, self.sm_count);
-            self.stream
-                .launch(
-                    &self.kernels.dsa_indexer_score,
-                    LaunchConfig::new([idx_gx, m32, 1], [128, 1, 1], 0),
-                    &[
-                        self.scratch.dsa_idx_q_fp8.as_arg(),
-                        self.scratch.dsa_idx_w_eff.as_arg(),
-                        st.idx_k_cache.as_arg(),
-                        self.scratch.dsa_scores.as_arg(),
-                        KernelArg::from(start_pos as i32),
-                        KernelArg::from(m as i32),
-                        KernelArg::from(score_stride as i32),
-                        KernelArg::from(topk as i32),
-                        pos_arg(),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-            if use_deep_topk && m <= 4 && topk <= 2048 {
-                self.stream
-                    .launch(
-                        &self.kernels.dsa_topk_dec_p1_hist11,
-                        LaunchConfig::new([64, m32, 1], [256, 1, 1], 0),
-                        &[
-                            self.scratch.dsa_scores.as_arg(),
-                            self.scratch.topk_hist11.as_arg(),
-                            KernelArg::from(start_pos as i32),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(score_stride as i32),
-                            KernelArg::from(topk as i32),
-                            pos_arg(),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .launch(
-                        &self.kernels.dsa_topk_dec_p2_collect,
-                        LaunchConfig::new([64, m32, 1], [256, 1, 1], 0),
-                        &[
-                            self.scratch.dsa_scores.as_arg(),
-                            self.scratch.topk_hist11.as_arg(),
-                            self.scratch.dsa_sel.as_arg(),
-                            self.scratch.topk_eq_o.as_arg(),
-                            self.scratch.topk_eq_j.as_arg(),
-                            self.scratch.topk_cnts.as_arg(),
-                            KernelArg::from(start_pos as i32),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(score_stride as i32),
-                            KernelArg::from(topk as i32),
-                            KernelArg::from(DEEP_TOPK_MAX_EQ as i32),
-                            pos_arg(),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .launch(
-                        &self.kernels.dsa_topk_dec_p3_finish,
-                        LaunchConfig::new([m32, 1, 1], [512, 1, 1], 0),
-                        &[
-                            self.scratch.dsa_scores.as_arg(),
-                            self.scratch.topk_hist11.as_arg(),
-                            self.scratch.dsa_sel.as_arg(),
-                            self.scratch.dsa_valid.as_arg(),
-                            self.scratch.topk_eq_o.as_arg(),
-                            self.scratch.topk_eq_j.as_arg(),
-                            self.scratch.topk_cnts.as_arg(),
-                            KernelArg::from(start_pos as i32),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(score_stride as i32),
-                            KernelArg::from(topk as i32),
-                            KernelArg::from(DEEP_TOPK_MAX_EQ as i32),
-                            pos_arg(),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            } else {
-                self.stream
-                    .launch(
-                        &self.kernels.dsa_indexer_topk,
-                        LaunchConfig::new([m32, 1, 1], [512, 1, 1], 0),
-                        &[
-                            self.scratch.dsa_scores.as_arg(),
-                            self.scratch.dsa_sel.as_arg(),
-                            self.scratch.dsa_valid.as_arg(),
-                            KernelArg::from(start_pos as i32),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(score_stride as i32),
-                            KernelArg::from(topk as i32),
-                            pos_arg(),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
+            self.launch_dsa_scores(st, idx_gx, start_pos, m, score_stride, 0, pos_ptr)?;
+            self.launch_dsa_topk(start_pos, m, score_stride, 0, use_deep_topk, pos_ptr)?;
         } else {
             let max_causal_all = start_pos + m;
             let aligned_all = (max_causal_all + 3) & !3;
@@ -2380,100 +2145,10 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                             self.sm_count.saturating_mul(4)
                         };
                         let gx = (sub_max_causal as u32).div_ceil(4).min(max_gx).max(1);
-                        self.stream
-                            .launch(
-                                &self.kernels.dsa_indexer_score,
-                                LaunchConfig::new([gx, sub_m32, 1], [128, 1, 1], 0),
-                                &[
-                                    self.scratch.dsa_idx_q_fp8.as_arg_at(off * idx_qn as usize).map_err(|e| e.to_string())?,
-                                    self.scratch.dsa_idx_w_eff.as_arg_at(off * idx_h as usize).map_err(|e| e.to_string())?,
-                                    st.idx_k_cache.as_arg(),
-                                    self.scratch.dsa_scores.as_arg(),
-                                    KernelArg::from(sub_start as i32),
-                                    KernelArg::from(sub_m as i32),
-                                    KernelArg::from(sub_stride as i32),
-                                    KernelArg::from(topk as i32),
-                                    KernelArg::from(0u64),
-                                ],
-                            )
-                            .map_err(|e| e.to_string())?;
+                        self.launch_dsa_scores(st, gx, sub_start, sub_m, sub_stride, off, None)?;
                     }
                 }
-                if use_deep_topk && sub_m <= 4 && topk <= 2048 && sub_max_causal > topk {
-                    self.stream
-                        .launch(
-                            &self.kernels.dsa_topk_dec_p1_hist11,
-                            LaunchConfig::new([64, sub_m32, 1], [256, 1, 1], 0),
-                            &[
-                                self.scratch.dsa_scores.as_arg(),
-                                self.scratch.topk_hist11.as_arg(),
-                                KernelArg::from(sub_start as i32),
-                                KernelArg::from(sub_m as i32),
-                                KernelArg::from(sub_stride as i32),
-                                KernelArg::from(topk as i32),
-                                KernelArg::from(0u64),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    self.stream
-                        .launch(
-                            &self.kernels.dsa_topk_dec_p2_collect,
-                            LaunchConfig::new([64, sub_m32, 1], [256, 1, 1], 0),
-                            &[
-                                self.scratch.dsa_scores.as_arg(),
-                                self.scratch.topk_hist11.as_arg(),
-                                self.scratch.dsa_sel.as_arg_at(off * topk).map_err(|e| e.to_string())?,
-                                self.scratch.topk_eq_o.as_arg(),
-                                self.scratch.topk_eq_j.as_arg(),
-                                self.scratch.topk_cnts.as_arg(),
-                                KernelArg::from(sub_start as i32),
-                                KernelArg::from(sub_m as i32),
-                                KernelArg::from(sub_stride as i32),
-                                KernelArg::from(topk as i32),
-                                KernelArg::from(DEEP_TOPK_MAX_EQ as i32),
-                                KernelArg::from(0u64),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    self.stream
-                        .launch(
-                            &self.kernels.dsa_topk_dec_p3_finish,
-                            LaunchConfig::new([sub_m32, 1, 1], [512, 1, 1], 0),
-                            &[
-                                self.scratch.dsa_scores.as_arg(),
-                                self.scratch.topk_hist11.as_arg(),
-                                self.scratch.dsa_sel.as_arg_at(off * topk).map_err(|e| e.to_string())?,
-                                self.scratch.dsa_valid.as_arg_at(off).map_err(|e| e.to_string())?,
-                                self.scratch.topk_eq_o.as_arg(),
-                                self.scratch.topk_eq_j.as_arg(),
-                                self.scratch.topk_cnts.as_arg(),
-                                KernelArg::from(sub_start as i32),
-                                KernelArg::from(sub_m as i32),
-                                KernelArg::from(sub_stride as i32),
-                                KernelArg::from(topk as i32),
-                                KernelArg::from(DEEP_TOPK_MAX_EQ as i32),
-                                KernelArg::from(0u64),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    self.stream
-                        .launch(
-                            &self.kernels.dsa_indexer_topk,
-                            LaunchConfig::new([sub_m32, 1, 1], [512, 1, 1], 0),
-                            &[
-                                self.scratch.dsa_scores.as_arg(),
-                                self.scratch.dsa_sel.as_arg_at(off * topk).map_err(|e| e.to_string())?,
-                                self.scratch.dsa_valid.as_arg_at(off).map_err(|e| e.to_string())?,
-                                KernelArg::from(sub_start as i32),
-                                KernelArg::from(sub_m as i32),
-                                KernelArg::from(sub_stride as i32),
-                                KernelArg::from(topk as i32),
-                                KernelArg::from(0u64),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
+                self.launch_dsa_topk(sub_start, sub_m, sub_stride, off, use_deep_topk && sub_max_causal > topk, None)?;
                 off += sub_m;
             }
         }
@@ -2540,24 +2215,6 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
-    }
-
-    fn run_dsa(
-        &self,
-        h_in: &DeviceBuffer<'ctx, u16>,
-        w: &DsaWeights<'ctx>,
-        st: &DsaStateBufs<'ctx>,
-        y_out: &DeviceBuffer<'ctx, u16>,
-        start_pos: usize,
-        m: usize,
-        pos_ptr: Option<&DeviceBuffer<'ctx, i32>>,
-        allow_aux_overlap: bool,
-        use_deep_topk: bool,
-    ) -> Result<(), String> {
-        let d = self.cfg.dim as u32;
-        let qn = (self.cfg.n_heads * self.cfg.head_dim) as u32;
-        self.run_dsa_attn_only(h_in, w, st, start_pos, m, pos_ptr, allow_aux_overlap, use_deep_topk)?;
-        self.launch_linear(&self.scratch.dsa_attn_out, &w.wo, y_out, m as u32, d, qn)
     }
 
     fn run_moe_gate_down_on(
@@ -2639,15 +2296,17 @@ impl<'ctx> NemoChonkEngine<'ctx> {
 
         // 3. MXFP4 w1+clamped_relu2 -> MXFP4 w2+reduce_rmsnorm -> up_proj
         let prof_moe = nemochonk_prof_enabled() && m >= 32;
+        let mark = || -> Result<Option<Instant>, String> {
+            if !prof_moe {
+                return Ok(None);
+            }
+            stream.synchronize().map_err(|e| e.to_string())?;
+            Ok(Some(Instant::now()))
+        };
         if m >= 16 && (lat % 128 == 0) && (inter % 128 == 0) {
             let num_pairs = (m32 * topk) as usize;
             let max_tiles = num_pairs.min(n_exp as usize + num_pairs / 64 + 1) as u32;
-            let t_grp = if prof_moe {
-                stream.synchronize().map_err(|e| e.to_string())?;
-                Some(Instant::now())
-            } else {
-                None
-            };
+            let t_grp = mark()?;
             stream
                 .launch(
                     &self.kernels.moe_group_tokens,
@@ -2681,12 +2340,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     ],
                 )
                 .map_err(|e| e.to_string())?;
-            let t_w1 = if prof_moe {
-                stream.synchronize().map_err(|e| e.to_string())?;
-                Some(Instant::now())
-            } else {
-                None
-            };
+            let t_w1 = mark()?;
             stream
                 .launch(
                     &self.kernels.mxfp4_grouped_w1_relu2,
@@ -2707,12 +2361,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     ],
                 )
                 .map_err(|e| e.to_string())?;
-            let t_w2 = if prof_moe {
-                stream.synchronize().map_err(|e| e.to_string())?;
-                Some(Instant::now())
-            } else {
-                None
-            };
+            let t_w2 = mark()?;
             stream
                 .launch(
                     &self.kernels.mxfp4_grouped_w2_exp,
@@ -2733,9 +2382,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     ],
                 )
                 .map_err(|e| e.to_string())?;
-            if let (Some(tg), Some(tw1), Some(tw2)) = (t_grp, t_w1, t_w2) {
-                stream.synchronize().map_err(|e| e.to_string())?;
-                let t_end = Instant::now();
+            if let (Some(tg), Some(tw1), Some(tw2), Some(t_end)) = (t_grp, t_w1, t_w2, mark()?) {
                 eprintln!(
                     "MOE_LAYER_PROF m={} grp={:.3}ms w1={:.3}ms w2={:.3}ms",
                     m,
@@ -2848,97 +2495,92 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         )
     }
 
+    /// Adds `upd` (one or two updates) to rows `row0..row0 + m` of the wide residual through `conn`, then reads those
+    /// rows back through `read_logit` and leaves them normalized in `out`.
+    fn launch_wide_write_read(
+        &self,
+        upd: (&DeviceBuffer<'ctx, u16>, Option<&DeviceBuffer<'ctx, u16>>),
+        conn: &WideConnWeights<'ctx>,
+        read_logit: &DeviceBuffer<'ctx, u16>,
+        norm: &DeviceBuffer<'ctx, u16>,
+        out: KernelArg<'ctx, '_>,
+        row0: usize,
+        m: usize,
+    ) -> Result<(), String> {
+        let d = self.cfg.dim;
+        self.stream
+            .launch(
+                &self.kernels.wide_write_read_norm_bf16,
+                LaunchConfig::new([m as u32, 1, 1], [wide_threads(d), 1, 1], 0),
+                &[
+                    self.scratch.streams.as_arg_at(row0 * 3 * d).map_err(|e| e.to_string())?,
+                    upd.0.as_arg(),
+                    ptr_or_null(upd.1),
+                    conn.write_logit.as_arg(),
+                    conn.ret_logit.as_arg(),
+                    read_logit.as_arg(),
+                    norm.as_arg(),
+                    out,
+                    KernelArg::from(m as i32),
+                    KernelArg::from(d as i32),
+                    KernelArg::from(self.cfg.residual.wide_residual.retention.max_forget),
+                    KernelArg::from(self.cfg.norm_eps),
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Adds a block's last update to the wide residual, fused with the read for the next block's mixer
+    /// (and MoE shortcut) or, after the last block, with the final readout.
     fn fuse_wide_write_and_read_next(
         &self,
-        upd1: &DeviceBuffer<'ctx, u16>,
-        upd2: Option<&DeviceBuffer<'ctx, u16>>,
+        upd: (&DeviceBuffer<'ctx, u16>, Option<&DeviceBuffer<'ctx, u16>>),
         conn: &WideConnWeights<'ctx>,
         next_blk: Option<&BlockWeights<'ctx>>,
+        row0: usize,
         m: usize,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let d = self.cfg.dim;
-        let m32 = m as u32;
-        let wr_threads = if d == 3072 { 384u32 } else { 256u32 };
-        let max_forget = self.cfg.residual.wide_residual.retention.max_forget;
-        let upd2_arg = upd2.map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64));
-        if let Some(nb) = next_blk {
-            if let FfnWeights::Moe(next_moe) = &nb.ffn {
-                let sc_reader = next_moe.shortcut_reader.as_ref().unwrap();
-                self.stream
-                    .launch(
-                        &self.kernels.wide_write_read_dual_norm_bf16,
-                        LaunchConfig::new([m32, 1, 1], [wr_threads, 1, 1], 0),
-                        &[
-                            self.scratch.streams.as_arg(),
-                            upd1.as_arg(),
-                            upd2_arg,
-                            conn.write_logit.as_arg(),
-                            conn.ret_logit.as_arg(),
-                            nb.attn_conn.read_logit.as_arg(),
-                            nb.attn_norm.as_arg(),
-                            self.scratch.x_mixer.as_arg(),
-                            sc_reader.as_arg(),
-                            next_moe.shortcut_norm.as_arg(),
-                            self.scratch.x_shortcut.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(max_forget),
-                            KernelArg::from(self.cfg.norm_eps),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                return Ok(false);
-            }
-            self.stream
+        if let Some(nb) = next_blk
+            && let FfnWeights::Moe(next_moe) = &nb.ffn
+        {
+            let sc_reader = next_moe.shortcut_reader.as_ref().unwrap();
+            return self
+                .stream
                 .launch(
-                    &self.kernels.wide_write_read_norm_bf16,
-                    LaunchConfig::new([m32, 1, 1], [wr_threads, 1, 1], 0),
+                    &self.kernels.wide_write_read_dual_norm_bf16,
+                    LaunchConfig::new([m as u32, 1, 1], [wide_threads(d), 1, 1], 0),
                     &[
                         self.scratch.streams.as_arg(),
-                        upd1.as_arg(),
-                        upd2_arg,
+                        upd.0.as_arg(),
+                        ptr_or_null(upd.1),
                         conn.write_logit.as_arg(),
                         conn.ret_logit.as_arg(),
                         nb.attn_conn.read_logit.as_arg(),
                         nb.attn_norm.as_arg(),
                         self.scratch.x_mixer.as_arg(),
+                        sc_reader.as_arg(),
+                        next_moe.shortcut_norm.as_arg(),
+                        self.scratch.x_shortcut.as_arg(),
                         KernelArg::from(m as i32),
                         KernelArg::from(d as i32),
-                        KernelArg::from(max_forget),
+                        KernelArg::from(self.cfg.residual.wide_residual.retention.max_forget),
                         KernelArg::from(self.cfg.norm_eps),
                     ],
                 )
-                .map_err(|e| e.to_string())?;
-            return Ok(false);
+                .map_err(|e| e.to_string());
         }
-        // Final block -> fuse wide_write with final readout + norm!
-        self.stream
-            .launch(
-                &self.kernels.wide_write_read_norm_bf16,
-                LaunchConfig::new([m32, 1, 1], [wr_threads, 1, 1], 0),
-                &[
-                    self.scratch.streams.as_arg(),
-                    upd1.as_arg(),
-                    upd2_arg,
-                    conn.write_logit.as_arg(),
-                    conn.ret_logit.as_arg(),
-                    self.final_readout_logit.as_arg(),
-                    self.final_norm.as_arg(),
-                    self.scratch.x_mixer.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(max_forget),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(false)
+        let (read_logit, norm) = next_blk.map_or((&self.final_readout_logit, &self.final_norm), |nb| {
+            (&nb.attn_conn.read_logit, &nb.attn_norm)
+        });
+        let out = self.scratch.x_mixer.as_arg_at(row0 * d).map_err(|e| e.to_string())?;
+        self.launch_wide_write_read(upd, conn, read_logit, norm, out, row0, m)
     }
 
     /// Execute one forward chunk of `m` tokens (embeddings already staged in `scratch.embeds`).
     /// Leaves post-readout normalized final hidden states `[m, D]` in `scratch.x_mixer`.
     /// When `use_pos_ptr` is true, DSA kernels read `start_pos` from `scratch.d_pos` (graph-capturable).
-    /// When `save_gdp_snaps` is true and `m > 1`, GDP kernels save post-step states `0..m-2` for zero-replay MTP.
+    /// When `save_gdp_snaps` is true (`m` in `2..=4`), GDP kernels save post-step states `0..m-2` for zero-replay MTP.
     fn forward_chunk(
         &self,
         start_pos: usize,
@@ -2951,11 +2593,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         let d = self.cfg.dim;
         let d32 = d as u32;
         let m32 = m as u32;
-        let max_forget = self.cfg.residual.wide_residual.retention.max_forget;
-        let gdp_q = self.cfg.gdp.n_qk_heads * self.cfg.gdp.qk_head_dim;
-        let gdp_k = gdp_q * self.cfg.gdp.num_householder;
-        let gdp_v = self.cfg.gdp.n_v_heads * self.cfg.gdp.v_head_dim * self.cfg.gdp.num_householder;
-        let gdp_o = self.cfg.gdp.n_v_heads * self.cfg.gdp.v_head_dim;
+        let [gdp_q, gdp_k, gdp_v, gdp_o] = self.cfg.gdp.widths();
         let gdp_qkvg_n = gdp_q + gdp_k + gdp_v + gdp_o;
         let gdp_db_n = self.cfg.gdp.n_v_heads * (1 + self.cfg.gdp.num_householder);
 
@@ -3069,79 +2707,37 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             // 1. Mixer (GDP or DSA) — defer wo so M=1 fuses wo + wide_write_read(_dual)_norm!
             let (wo_in, wo_w, wo_k): (&DeviceBuffer<'ctx, u16>, &LinearWeight<'ctx>, u32) = match &blk.mixer {
                 MixerWeights::Gdp(gw) => {
-                    let st = &self.gdp_states[blk.gdp_state_idx.unwrap()];
-                    let can_fuse_m1 = m == 1
-                        && !save_gdp_snaps
-                        && self.cfg.gdp.n_v_heads == 24
+                    let gdp_idx = blk.gdp_state_idx.unwrap();
+                    let st = &self.gdp_states[gdp_idx];
+                    let step_snap = if save_gdp_snaps { self.gdp_step_snaps.get(gdp_idx) } else { None };
+                    let fused_dims = self.cfg.gdp.n_v_heads == 24
                         && self.cfg.gdp.qk_head_dim == 128
                         && self.cfg.gdp.v_head_dim == 64
                         && self.cfg.gdp.num_householder == 3;
-                    let can_fuse_multi = (2..=4).contains(&m)
-                        && self.cfg.gdp.n_v_heads == 24
-                        && self.cfg.gdp.qk_head_dim == 128
-                        && self.cfg.gdp.v_head_dim == 64
-                        && self.cfg.gdp.num_householder == 3;
-                    if can_fuse_m1 {
-                        // Fused w_qkvg (W8A16) + w_db (BF16) in 1 bit-exact launch (eliminates 32 w_db launches!)
-                        if let LinearWeight::RowMajorW8a16 { weight, scales, .. } = &gw.w_qkvg {
-                            let qkvg_ctas = (gdp_qkvg_n as u32).div_ceil(16);
+                    let fork_db = || -> Result<(), String> {
+                        self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+                        self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+                        self.launch_bf16_gemm_on(
+                            &self.aux_stream,
+                            &self.scratch.x_mixer,
+                            &gw.w_db,
+                            &self.scratch.gdp_db,
+                            m32,
+                            gdp_db_n as u32,
+                            d32,
+                        )
+                    };
+                    if fused_dims && m <= 4 {
+                        // Fused w_qkvg (W8A16) + w_db (BF16) in 1 bit-exact launch for M=1..3 (eliminates 32 w_db launches!)
+                        let fused = match m {
+                            1 => Some((&self.kernels.w8a16_qkvg_bf16_db_h2_m1, 16)),
+                            2 => Some((&self.kernels.w8a16_qkvg_bf16_db_m2, 8)),
+                            3 => Some((&self.kernels.w8a16_qkvg_bf16_db_m3, 8)),
+                            _ => None,
+                        };
+                        if let (Some((kfn, rows_per_cta)), LinearWeight::RowMajorW8a16 { weight, scales, .. }) = (fused, &gw.w_qkvg) {
+                            let qkvg_ctas = (gdp_qkvg_n as u32).div_ceil(rows_per_cta);
                             let db_ctas = (gdp_db_n as u32).div_ceil(4);
-                            self.stream
-                                .launch(
-                                    &self.kernels.w8a16_qkvg_bf16_db_h2_m1,
-                                    LaunchConfig::new([qkvg_ctas + db_ctas, 1, 1], [128, 1, 1], 0),
-                                    &[
-                                        self.scratch.x_mixer.as_arg(),
-                                        weight.as_arg(),
-                                        scales.as_arg(),
-                                        gw.w_db.as_arg(),
-                                        self.scratch.gdp_qkvg.as_arg(),
-                                        self.scratch.gdp_db.as_arg(),
-                                        KernelArg::from(gdp_qkvg_n as i32),
-                                        KernelArg::from(gdp_db_n as i32),
-                                        KernelArg::from(d as i32),
-                                    ],
-                                )
-                                .map_err(|e| e.to_string())?;
-                        } else {
-                            self.launch_linear(&self.scratch.x_mixer, &gw.w_qkvg, &self.scratch.gdp_qkvg, 1, gdp_qkvg_n as u32, d32)?;
-                            self.launch_bf16_gemm(&self.scratch.x_mixer, &gw.w_db, &self.scratch.gdp_db, 1, gdp_db_n as u32, d32)?;
-                        }
-                        // 3-in-1 fused GDP step (conv1d + SSM + o_norm_gate) -> bit-exact BF16 into gdp_o!
-                        self.stream
-                            .launch(
-                                &self.kernels.gdp_step_fused_m1,
-                                LaunchConfig::new([self.cfg.gdp.n_v_heads as u32, 1, 1], [512, 1, 1], 0),
-                                &[
-                                    self.scratch.gdp_qkvg.as_arg(),
-                                    self.scratch.gdp_db.as_arg(),
-                                    gw.q_conv1d.as_arg(),
-                                    gw.k_conv1d.as_arg(),
-                                    gw.v_conv1d.as_arg(),
-                                    st.conv_q.as_arg(),
-                                    st.conv_k.as_arg(),
-                                    st.conv_v.as_arg(),
-                                    gw.a_log.as_arg(),
-                                    gw.dt_bias.as_arg(),
-                                    gw.o_norm.as_arg(),
-                                    st.ssm.as_arg(),
-                                    self.scratch.gdp_o.as_arg(),
-                                    KernelArg::from(self.cfg.gdp.n_v_heads as i32),
-                                    KernelArg::from(self.cfg.norm_eps),
-                                    KernelArg::from(0i32),
-                                ],
-                            )
-                            .map_err(|e| e.to_string())?;
-                    } else if can_fuse_multi {
-                        // Wave 11 fused M=2/3 w_qkvg + w_db (1 launch) + 3-in-1 register-resident multi-step GDP!
-                        if let (true, LinearWeight::RowMajorW8a16 { weight, scales, .. }) = (m == 2 || m == 3, &gw.w_qkvg) {
-                            let qkvg_ctas = (gdp_qkvg_n as u32).div_ceil(8);
-                            let db_ctas = (gdp_db_n as u32).div_ceil(4);
-                            let kfn = if m == 2 {
-                                &self.kernels.w8a16_qkvg_bf16_db_m2
-                            } else {
-                                &self.kernels.w8a16_qkvg_bf16_db_m3
-                            };
                             self.stream
                                 .launch(
                                     kfn,
@@ -3160,19 +2756,9 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                 )
                                 .map_err(|e| e.to_string())?;
                         } else {
-                            let overlap_db = !overlap_moe;
+                            let overlap_db = m > 1 && !overlap_moe;
                             if overlap_db {
-                                self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
-                                self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
-                                self.launch_bf16_gemm_on(
-                                    &self.aux_stream,
-                                    &self.scratch.x_mixer,
-                                    &gw.w_db,
-                                    &self.scratch.gdp_db,
-                                    m32,
-                                    gdp_db_n as u32,
-                                    d32,
-                                )?;
+                                fork_db()?;
                             }
                             self.launch_linear(&self.scratch.x_mixer, &gw.w_qkvg, &self.scratch.gdp_qkvg, m32, gdp_qkvg_n as u32, d32)?;
                             if overlap_db {
@@ -3181,71 +2767,51 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                 self.launch_bf16_gemm(&self.scratch.x_mixer, &gw.w_db, &self.scratch.gdp_db, m32, gdp_db_n as u32, d32)?;
                             }
                         }
-                        let snap_q_arg = if save_gdp_snaps {
-                            st.snap_conv_q.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
+                        // 3-in-1 fused GDP step (conv1d + SSM + o_norm_gate) -> bit-exact BF16 into gdp_o!
+                        let mut args = vec![
+                            self.scratch.gdp_qkvg.as_arg(),
+                            self.scratch.gdp_db.as_arg(),
+                            gw.q_conv1d.as_arg(),
+                            gw.k_conv1d.as_arg(),
+                            gw.v_conv1d.as_arg(),
+                            st.conv_q.as_arg(),
+                            st.conv_k.as_arg(),
+                            st.conv_v.as_arg(),
+                            gw.a_log.as_arg(),
+                            gw.dt_bias.as_arg(),
+                            gw.o_norm.as_arg(),
+                            st.ssm.as_arg(),
+                            self.scratch.gdp_o.as_arg(),
+                        ];
+                        let kfn = if m == 1 {
+                            args.extend([
+                                KernelArg::from(self.cfg.gdp.n_v_heads as i32),
+                                KernelArg::from(self.cfg.norm_eps),
+                                KernelArg::from(0i32),
+                            ]);
+                            &self.kernels.gdp_step_fused_m1
                         } else {
-                            KernelArg::from(0u64)
-                        };
-                        let snap_k_arg = if save_gdp_snaps {
-                            st.snap_conv_k.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
-                        } else {
-                            KernelArg::from(0u64)
-                        };
-                        let snap_v_arg = if save_gdp_snaps {
-                            st.snap_conv_v.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
-                        } else {
-                            KernelArg::from(0u64)
-                        };
-                        let snap_ssm_arg = if save_gdp_snaps {
-                            st.snap_ssm.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
-                        } else {
-                            KernelArg::from(0u64)
+                            args.extend([
+                                ptr_or_null(step_snap.map(|s| &s.conv_q)),
+                                ptr_or_null(step_snap.map(|s| &s.conv_k)),
+                                ptr_or_null(step_snap.map(|s| &s.conv_v)),
+                                ptr_or_null(step_snap.map(|s| &s.ssm)),
+                                KernelArg::from(m as i32),
+                                KernelArg::from(self.cfg.gdp.n_v_heads as i32),
+                                KernelArg::from(gdp_qkvg_n as i32),
+                                KernelArg::from(gdp_db_n as i32),
+                                KernelArg::from(self.cfg.norm_eps),
+                            ]);
+                            &self.kernels.gdp_step_fused_multi
                         };
                         self.stream
-                            .launch(
-                                &self.kernels.gdp_step_fused_multi,
-                                LaunchConfig::new([self.cfg.gdp.n_v_heads as u32, 1, 1], [512, 1, 1], 0),
-                                &[
-                                    self.scratch.gdp_qkvg.as_arg(),
-                                    self.scratch.gdp_db.as_arg(),
-                                    gw.q_conv1d.as_arg(),
-                                    gw.k_conv1d.as_arg(),
-                                    gw.v_conv1d.as_arg(),
-                                    st.conv_q.as_arg(),
-                                    st.conv_k.as_arg(),
-                                    st.conv_v.as_arg(),
-                                    gw.a_log.as_arg(),
-                                    gw.dt_bias.as_arg(),
-                                    gw.o_norm.as_arg(),
-                                    st.ssm.as_arg(),
-                                    self.scratch.gdp_o.as_arg(),
-                                    snap_q_arg,
-                                    snap_k_arg,
-                                    snap_v_arg,
-                                    snap_ssm_arg,
-                                    KernelArg::from(m as i32),
-                                    KernelArg::from(self.cfg.gdp.n_v_heads as i32),
-                                    KernelArg::from(gdp_qkvg_n as i32),
-                                    KernelArg::from(gdp_db_n as i32),
-                                    KernelArg::from(self.cfg.norm_eps),
-                                ],
-                            )
+                            .launch(kfn, LaunchConfig::new([self.cfg.gdp.n_v_heads as u32, 1, 1], [512, 1, 1], 0), &args)
                             .map_err(|e| e.to_string())?;
                     } else {
                         // Fused w_qkvg [18432, 3072] + fused w_db [96, 3072] (concurrent on aux_stream if free!)
                         let overlap_db = !overlap_moe && m <= 4;
                         if overlap_db {
-                            self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
-                            self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
-                            self.launch_bf16_gemm_on(
-                                &self.aux_stream,
-                                &self.scratch.x_mixer,
-                                &gw.w_db,
-                                &self.scratch.gdp_db,
-                                m32,
-                                gdp_db_n as u32,
-                                d32,
-                            )?;
+                            fork_db()?;
                         }
                         self.launch_linear(&self.scratch.x_mixer, &gw.w_qkvg, &self.scratch.gdp_qkvg, m32, gdp_qkvg_n as u32, d32)?;
                         if !overlap_db {
@@ -3255,16 +2821,9 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         // Fused Q+K+V causal conv1d + SiLU (Phase 4 fuses conv1d directly into WY prep when m>=32!)
                         let tot_qkv_ch = (gdp_q + gdp_k + gdp_v) as u32;
                         let use_fused_gdp_prep = m >= 32
-                            && !save_gdp_snaps
-                            && self.cfg.gdp.n_v_heads == 24
-                            && self.cfg.gdp.qk_head_dim == 128
-                            && self.cfg.gdp.v_head_dim == 64
-                            && self.cfg.gdp.num_householder == 3
+                            && fused_dims
                             && std::env::var("NEMOCHONK_FUSED_GDP_PREP").as_deref() != Ok("0");
                         if use_fused_gdp_prep {
-                            if overlap_db {
-                                self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
-                            }
                             let wy_chunks = (m as u32).div_ceil(16);
                             self.stream
                                 .launch(
@@ -3296,113 +2855,63 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                     ],
                                 )
                                 .map_err(|e| e.to_string())?;
-                            self.stream
-                                .launch(
-                                    &self.kernels.gdp_conv1d_qkv_commit_state,
-                                    LaunchConfig::one_dimensional(tot_qkv_ch.div_ceil(256), 256),
-                                    &[
-                                        self.scratch.gdp_qkvg.as_arg(),
-                                        st.conv_q.as_arg(),
-                                        st.conv_k.as_arg(),
-                                        st.conv_v.as_arg(),
-                                        KernelArg::from(m as i32),
-                                        KernelArg::from(gdp_qkvg_n as i32),
-                                        KernelArg::from(gdp_q as i32),
-                                        KernelArg::from(gdp_k as i32),
-                                        KernelArg::from(gdp_v as i32),
-                                    ],
-                                )
-                                .map_err(|e| e.to_string())?;
-                        } else if m >= 32 && !save_gdp_snaps {
-                            self.stream
-                                .launch(
-                                    &self.kernels.gdp_conv1d_qkv_silu_prefill,
-                                    LaunchConfig::new([tot_qkv_ch.div_ceil(256), m32.div_ceil(16), 1], [256, 1, 1], 0),
-                                    &[
-                                        self.scratch.gdp_qkvg.as_arg(),
-                                        gw.q_conv1d.as_arg(),
-                                        gw.k_conv1d.as_arg(),
-                                        gw.v_conv1d.as_arg(),
-                                        st.conv_q.as_arg(),
-                                        st.conv_k.as_arg(),
-                                        st.conv_v.as_arg(),
-                                        self.scratch.gdp_q_c.as_arg(),
-                                        self.scratch.gdp_k_c.as_arg(),
-                                        self.scratch.gdp_v_c.as_arg(),
-                                        KernelArg::from(m as i32),
-                                        KernelArg::from(gdp_qkvg_n as i32),
-                                        KernelArg::from(gdp_q as i32),
-                                        KernelArg::from(gdp_k as i32),
-                                        KernelArg::from(gdp_v as i32),
-                                    ],
-                                )
-                                .map_err(|e| e.to_string())?;
-                            self.stream
-                                .launch(
-                                    &self.kernels.gdp_conv1d_qkv_commit_state,
-                                    LaunchConfig::one_dimensional(tot_qkv_ch.div_ceil(256), 256),
-                                    &[
-                                        self.scratch.gdp_qkvg.as_arg(),
-                                        st.conv_q.as_arg(),
-                                        st.conv_k.as_arg(),
-                                        st.conv_v.as_arg(),
-                                        KernelArg::from(m as i32),
-                                        KernelArg::from(gdp_qkvg_n as i32),
-                                        KernelArg::from(gdp_q as i32),
-                                        KernelArg::from(gdp_k as i32),
-                                        KernelArg::from(gdp_v as i32),
-                                    ],
-                                )
-                                .map_err(|e| e.to_string())?;
                         } else {
-                            let snap_q_arg = if save_gdp_snaps && m > 1 {
-                                st.snap_conv_q.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
+                            let mut args = vec![
+                                self.scratch.gdp_qkvg.as_arg(),
+                                gw.q_conv1d.as_arg(),
+                                gw.k_conv1d.as_arg(),
+                                gw.v_conv1d.as_arg(),
+                                st.conv_q.as_arg(),
+                                st.conv_k.as_arg(),
+                                st.conv_v.as_arg(),
+                                self.scratch.gdp_q_c.as_arg(),
+                                self.scratch.gdp_k_c.as_arg(),
+                                self.scratch.gdp_v_c.as_arg(),
+                                KernelArg::from(m as i32),
+                                KernelArg::from(gdp_qkvg_n as i32),
+                                KernelArg::from(gdp_q as i32),
+                                KernelArg::from(gdp_k as i32),
+                                KernelArg::from(gdp_v as i32),
+                            ];
+                            let (kfn, grid_y) = if m >= 32 {
+                                (&self.kernels.gdp_conv1d_qkv_silu_prefill, m32.div_ceil(16))
                             } else {
-                                KernelArg::from(0u64)
-                            };
-                            let snap_k_arg = if save_gdp_snaps && m > 1 {
-                                st.snap_conv_k.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
-                            } else {
-                                KernelArg::from(0u64)
-                            };
-                            let snap_v_arg = if save_gdp_snaps && m > 1 {
-                                st.snap_conv_v.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
-                            } else {
-                                KernelArg::from(0u64)
+                                args.extend([
+                                    ptr_or_null(step_snap.map(|s| &s.conv_q)),
+                                    ptr_or_null(step_snap.map(|s| &s.conv_k)),
+                                    ptr_or_null(step_snap.map(|s| &s.conv_v)),
+                                ]);
+                                (&self.kernels.gdp_conv1d_qkv_silu, 1)
                             };
                             self.stream
+                                .launch(kfn, LaunchConfig::new([tot_qkv_ch.div_ceil(256), grid_y, 1], [256, 1, 1], 0), &args)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        if m >= 32 {
+                            self.stream
                                 .launch(
-                                    &self.kernels.gdp_conv1d_qkv_silu,
+                                    &self.kernels.gdp_conv1d_qkv_commit_state,
                                     LaunchConfig::one_dimensional(tot_qkv_ch.div_ceil(256), 256),
                                     &[
                                         self.scratch.gdp_qkvg.as_arg(),
-                                        gw.q_conv1d.as_arg(),
-                                        gw.k_conv1d.as_arg(),
-                                        gw.v_conv1d.as_arg(),
                                         st.conv_q.as_arg(),
                                         st.conv_k.as_arg(),
                                         st.conv_v.as_arg(),
-                                        self.scratch.gdp_q_c.as_arg(),
-                                        self.scratch.gdp_k_c.as_arg(),
-                                        self.scratch.gdp_v_c.as_arg(),
                                         KernelArg::from(m as i32),
                                         KernelArg::from(gdp_qkvg_n as i32),
                                         KernelArg::from(gdp_q as i32),
                                         KernelArg::from(gdp_k as i32),
                                         KernelArg::from(gdp_v as i32),
-                                        snap_q_arg,
-                                        snap_k_arg,
-                                        snap_v_arg,
                                     ],
                                 )
                                 .map_err(|e| e.to_string())?;
                         }
-                        if overlap_db && !use_fused_gdp_prep {
+                        if overlap_db {
                             self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
                         }
 
                         // Rank-3 Householder recurrence: Chunkwise Parallel WY Tensor-Core for prefill (m >= 32)!
-                        if m >= 32 && !save_gdp_snaps {
+                        if m >= 32 {
                             if !use_fused_gdp_prep {
                                 let wy_chunks = (m as u32).div_ceil(16);
                                 self.stream
@@ -3472,11 +2981,6 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                 )
                                 .map_err(|e| e.to_string())?;
                         } else {
-                            let snap_ssm_arg = if save_gdp_snaps && m > 1 {
-                                st.snap_ssm.as_ref().map(|b| b.as_arg()).unwrap_or_else(|| KernelArg::from(0u64))
-                            } else {
-                                KernelArg::from(0u64)
-                            };
                             let gdp_grid_y = if m >= 16 { 16u32 } else { 4u32 };
                             self.stream
                                 .launch(
@@ -3494,7 +2998,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                                         self.scratch.gdp_y.as_arg(),
                                         KernelArg::from(m as i32),
                                         KernelArg::from(self.cfg.gdp.n_v_heads as i32),
-                                        snap_ssm_arg,
+                                        ptr_or_null(step_snap.map(|s| &s.ssm)),
                                         KernelArg::from(gdp_db_n as i32),
                                         KernelArg::from(gdp_db_n as i32),
                                     ],
@@ -3535,152 +3039,58 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             // Phase 5B: On the final block during non-MTP prefill (m > 1 && !need_all_h),
             // only row m-1's wo + Dense FFN + final readout are needed! Mixer state for all m
             // rows has already been committed above (~13-15 ms saved per 16K chunk!).
-            if next_blk.is_none() && m > 1 && !need_all_h && matches!(&blk.ffn, FfnWeights::Dense(_)) {
-                if let FfnWeights::Dense(df) = &blk.ffn {
-                    let last = m - 1;
-                    let wo_last = wo_in
-                        .view(last * wo_k as usize, wo_k as usize)
-                        .map_err(|e| e.to_string())?;
-                    self.launch_linear(&wo_last, wo_w, &self.scratch.y_mixer, 1, d32, wo_k)?;
-                    sync_add(&self.stream, &mut t_mark, &mut p_wo)?;
-                    let wr_threads = if d == 3072 { 384u32 } else { 256u32 };
-                    let streams_last = self
-                        .scratch
-                        .streams
-                        .view(last * 3 * d, 3 * d)
-                        .map_err(|e| e.to_string())?;
-                    self.stream
-                        .launch(
-                            &self.kernels.wide_write_read_norm_bf16,
-                            LaunchConfig::new([1, 1, 1], [wr_threads, 1, 1], 0),
-                            &[
-                                streams_last.as_arg(),
-                                self.scratch.y_mixer.as_arg(),
-                                KernelArg::from(0u64),
-                                blk.attn_conn.write_logit.as_arg(),
-                                blk.attn_conn.ret_logit.as_arg(),
-                                df.ffn_conn.read_logit.as_arg(),
-                                df.ffn_norm.as_arg(),
-                                self.scratch.x_ffn.as_arg(),
-                                KernelArg::from(1i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(max_forget),
-                                KernelArg::from(self.cfg.norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    sync_add(&self.stream, &mut t_mark, &mut p_wide)?;
-                    self.launch_linear_ex(
-                        &self.stream,
-                        &self.scratch.x_ffn,
-                        &df.w1,
-                        &self.scratch.dense_inter,
-                        1,
-                        self.cfg.hidden_dim as u32,
-                        d32,
-                        self.cfg.squared_relu_tanh_clamp_scale,
-                    )?;
-                    self.launch_linear(&self.scratch.dense_inter, &df.w2, &self.scratch.y_shared, 1, d32, self.cfg.hidden_dim as u32)?;
-                    sync_add(&self.stream, &mut t_mark, &mut p_dense)?;
-                    let x_last = self
-                        .scratch
-                        .x_mixer
-                        .view(last * d, d)
-                        .map_err(|e| e.to_string())?;
-                    self.stream
-                        .launch(
-                            &self.kernels.wide_write_read_norm_bf16,
-                            LaunchConfig::new([1, 1, 1], [wr_threads, 1, 1], 0),
-                            &[
-                                streams_last.as_arg(),
-                                self.scratch.y_shared.as_arg(),
-                                KernelArg::from(0u64),
-                                df.ffn_conn.write_logit.as_arg(),
-                                df.ffn_conn.ret_logit.as_arg(),
-                                self.final_readout_logit.as_arg(),
-                                self.final_norm.as_arg(),
-                                x_last.as_arg(),
-                                KernelArg::from(1i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(max_forget),
-                                KernelArg::from(self.cfg.norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    sync_add(&self.stream, &mut t_mark, &mut p_wide)?;
-                    continue;
-                }
-            }
+            let last_row_only =
+                next_blk.is_none() && m > 1 && !need_all_h && matches!(&blk.ffn, FfnWeights::Dense(_));
+            let (row0, rows) = if last_row_only { (m - 1, 1) } else { (0, m) };
 
             // 2. Mixer wo + fused wide_write + FFN (or next-block / final readout) wide_read_norm
-            self.launch_linear(wo_in, wo_w, &self.scratch.y_mixer, m32, d32, wo_k)?;
+            let wo_rows = wo_in
+                .view(row0 * wo_k as usize, rows * wo_k as usize)
+                .map_err(|e| e.to_string())?;
+            self.launch_linear(&wo_rows, wo_w, &self.scratch.y_mixer, rows as u32, d32, wo_k)?;
             sync_add(&self.stream, &mut t_mark, &mut p_wo)?;
             match &blk.ffn {
                 FfnWeights::None => {
-                    self.fuse_wide_write_and_read_next(&self.scratch.y_mixer, None, &blk.attn_conn, next_blk, m)?;
+                    self.fuse_wide_write_and_read_next((&self.scratch.y_mixer, None), &blk.attn_conn, next_blk, 0, m)?;
                     sync_add(&self.stream, &mut t_mark, &mut p_wide)?;
                 }
                 FfnWeights::Dense(df) => {
-                    let wr_threads = if d == 3072 { 384u32 } else { 256u32 };
-                    self.stream
-                        .launch(
-                            &self.kernels.wide_write_read_norm_bf16,
-                            LaunchConfig::new([m32, 1, 1], [wr_threads, 1, 1], 0),
-                            &[
-                                self.scratch.streams.as_arg(),
-                                self.scratch.y_mixer.as_arg(),
-                                KernelArg::from(0u64),
-                                blk.attn_conn.write_logit.as_arg(),
-                                blk.attn_conn.ret_logit.as_arg(),
-                                df.ffn_conn.read_logit.as_arg(),
-                                df.ffn_norm.as_arg(),
-                                self.scratch.x_ffn.as_arg(),
-                                KernelArg::from(m as i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(max_forget),
-                                KernelArg::from(self.cfg.norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
+                    self.launch_wide_write_read(
+                        (&self.scratch.y_mixer, None),
+                        &blk.attn_conn,
+                        &df.ffn_conn.read_logit,
+                        &df.ffn_norm,
+                        self.scratch.x_ffn.as_arg(),
+                        row0,
+                        rows,
+                    )?;
                     sync_add(&self.stream, &mut t_mark, &mut p_wide)?;
                     self.launch_linear_ex(
                         &self.stream,
                         &self.scratch.x_ffn,
                         &df.w1,
                         &self.scratch.dense_inter,
-                        m32,
+                        rows as u32,
                         self.cfg.hidden_dim as u32,
                         d32,
                         self.cfg.squared_relu_tanh_clamp_scale,
                     )?;
-                    self.launch_linear(&self.scratch.dense_inter, &df.w2, &self.scratch.y_shared, m32, d32, self.cfg.hidden_dim as u32)?;
+                    self.launch_linear(&self.scratch.dense_inter, &df.w2, &self.scratch.y_shared, rows as u32, d32, self.cfg.hidden_dim as u32)?;
                     sync_add(&self.stream, &mut t_mark, &mut p_dense)?;
-                    self.fuse_wide_write_and_read_next(&self.scratch.y_shared, None, &df.ffn_conn, next_blk, m)?;
+                    self.fuse_wide_write_and_read_next((&self.scratch.y_shared, None), &df.ffn_conn, next_blk, row0, rows)?;
                     sync_add(&self.stream, &mut t_mark, &mut p_wide)?;
                 }
                 FfnWeights::Moe(mw) => {
                     let conn = mw.ffn_conn.as_ref().unwrap();
-                    let wr_threads = if d == 3072 { 384u32 } else { 256u32 };
-                    self.stream
-                        .launch(
-                            &self.kernels.wide_write_read_norm_bf16,
-                            LaunchConfig::new([m32, 1, 1], [wr_threads, 1, 1], 0),
-                            &[
-                                self.scratch.streams.as_arg(),
-                                self.scratch.y_mixer.as_arg(),
-                                KernelArg::from(0u64),
-                                blk.attn_conn.write_logit.as_arg(),
-                                blk.attn_conn.ret_logit.as_arg(),
-                                conn.read_logit.as_arg(),
-                                mw.ffn_norm.as_arg(),
-                                self.scratch.x_ffn.as_arg(),
-                                KernelArg::from(m as i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(max_forget),
-                                KernelArg::from(self.cfg.norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
+                    self.launch_wide_write_read(
+                        (&self.scratch.y_mixer, None),
+                        &blk.attn_conn,
+                        &conn.read_logit,
+                        &mw.ffn_norm,
+                        self.scratch.x_ffn.as_arg(),
+                        0,
+                        m,
+                    )?;
                     sync_add(&self.stream, &mut t_mark, &mut p_wide)?;
                     if !overlap_moe && !overlap_moe_prefill {
                         if prof_active {
@@ -3705,10 +3115,10 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         self.launch_linear_ex(&self.stream, &self.scratch.moe_y_norm, &mw.up_proj, &self.scratch.y_routed, m32, d32, lat, 0.0)?;
                     }
                     self.fuse_wide_write_and_read_next(
-                        &self.scratch.y_routed,
-                        Some(&self.scratch.y_shared),
+                        (&self.scratch.y_routed, Some(&self.scratch.y_shared)),
                         conn,
                         next_blk,
+                        0,
                         m,
                     )?;
                     sync_add(&self.stream, &mut t_mark, &mut p_wide)?;
@@ -3758,30 +3168,18 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 )
                 .map_err(|e| e.to_string());
         }
-        let total = token_ids.len() * d;
-        if token_ids.len() <= 4 {
-            let mut pin = self.scratch.host_embeds_pin.borrow_mut();
-            {
-                let dst = pin.as_mut_slice().map_err(|e| e.to_string())?;
-                for (i, &tid) in token_ids.iter().enumerate() {
-                    let id = (tid as usize).min(self.cfg.vocab_size - 1);
-                    dst[i * d..(i + 1) * d]
-                        .copy_from_slice(&self.host_embeddings[id * d..(id + 1) * d]);
-                }
+        // Host-resident table: 1..=4 decode or verify tokens (prefill stages its own rows).
+        let mut pin = self.scratch.host_embeds_pin.borrow_mut();
+        {
+            let dst = pin.as_mut_slice().map_err(|e| e.to_string())?;
+            for (i, &tid) in token_ids.iter().enumerate() {
+                let id = (tid as usize).min(self.cfg.vocab_size - 1);
+                dst[i * d..(i + 1) * d].copy_from_slice(&self.host_embeddings[id * d..(id + 1) * d]);
             }
-            let src = pin.as_slice().map_err(|e| e.to_string())?;
-            return self
-                .stream
-                .copy_from_host_slice_at_async(&src[..total], &self.scratch.embeds, 0)
-                .map_err(|e| e.to_string());
         }
-        let mut staged = vec![0u16; total];
-        for (i, &tid) in token_ids.iter().enumerate() {
-            let id = (tid as usize).min(self.cfg.vocab_size - 1);
-            staged[i * d..(i + 1) * d].copy_from_slice(&self.host_embeddings[id * d..(id + 1) * d]);
-        }
+        let src = pin.as_slice().map_err(|e| e.to_string())?;
         self.stream
-            .copy_from_host_slice_at_async(&staged, &self.scratch.embeds, 0)
+            .copy_from_host_slice_at_async(&src[..token_ids.len() * d], &self.scratch.embeds, 0)
             .map_err(|e| e.to_string())
     }
 
@@ -3791,7 +3189,6 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         gpos_start: usize,
         vis_pos_map: &HashMap<usize, usize>,
         all_vis_emb: &[u16],
-        skip_last_vision: bool,
     ) -> Result<(), String> {
         let d = self.cfg.dim;
         let chunk = chunk_ids.len();
@@ -3800,8 +3197,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             if !vis_pos_map.is_empty() {
                 let mut local_positions: Vec<i32> = Vec::new();
                 let mut chunk_vis_emb: Vec<u16> = Vec::new();
-                let limit = if skip_last_vision { chunk.saturating_sub(1) } else { chunk };
-                for i in 0..limit {
+                for i in 0..chunk {
                     let gpos = gpos_start + i;
                     if let Some(&v_idx) = vis_pos_map.get(&gpos) {
                         local_positions.push(i as i32);
@@ -3839,12 +3235,9 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             return Ok(());
         }
         let mut staged = vec![0u16; chunk * d];
-        let limit = if skip_last_vision { chunk.saturating_sub(1) } else { chunk };
         for i in 0..chunk {
             let gpos = gpos_start + i;
-            if i < limit
-                && let Some(&v_idx) = vis_pos_map.get(&gpos)
-            {
+            if let Some(&v_idx) = vis_pos_map.get(&gpos) {
                 staged[i * d..(i + 1) * d]
                     .copy_from_slice(&all_vis_emb[v_idx * d..(v_idx + 1) * d]);
             } else {
@@ -3878,101 +3271,85 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         let v = self.cfg.vocab_size as u32;
         let m32 = m_logits as u32;
         let splits = self.scratch.num_argmax_splits;
-        match head {
-            LinearWeight::Bf16(wb) => {
-                self.launch_bf16_gemm_f32(h_in, wb, &self.scratch.logits_f32, m32, v, d)?;
-                if with_argmax {
-                    self.stream
-                        .launch(
-                            &self.kernels.argmax_split_f32,
-                            LaunchConfig::new([splits, m32, 1], [256, 1, 1], 0),
-                            &[
-                                self.scratch.logits_f32.as_arg(),
-                                self.scratch.argmax_vals.as_arg(),
-                                self.scratch.argmax_ids.as_arg(),
-                                KernelArg::from(v as i32),
-                                KernelArg::from(splits as i32),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-            }
+        // Fused grid-strided lm_head + register argmax + last-CTA-wins merge (dynamic sm_count * 8 grid, 0 logit HBM writes!)
+        let fused = match head {
             LinearWeight::RowMajorW4g32A16 { weight, scales }
                 if with_argmax && m_logits == 1 && v >= 16 && d <= 3072 && d % 32 == 0 =>
             {
-                // Wave 11 native SM80 W4G32 draft lm_head + register argmax + last-CTA merge (dynamic sm_count * 8 grid!)
-                self.stream
-                    .launch(
-                        &self.kernels.lm_head_w4g32_argmax_m1,
-                        LaunchConfig::new([self.scratch.lm_head_grid, 1, 1], [128, 1, 1], 0),
-                        &[
-                            h_in.as_arg(),
-                            weight.as_arg(),
-                            scales.as_arg(),
-                            self.scratch.argmax_vals.as_arg(),
-                            self.scratch.argmax_ids.as_arg(),
-                            self.scratch.argmax_out.as_arg(),
-                            self.scratch.barrier_cnt.as_arg(),
-                            KernelArg::from(v as i32),
-                            KernelArg::from(d as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                return Ok(());
-            }
-            LinearWeight::RowMajorW4g32A16 { .. } => {
-                return Err("RowMajorW4g32A16 requires with_argmax=true, m_logits=1, d<=3072".to_owned());
+                Some((&self.kernels.lm_head_w4g32_argmax_m1, weight, scales.as_arg()))
             }
             LinearWeight::RowMajorW8a16 { weight, scales, .. }
                 if with_argmax && (1..=3).contains(&m_logits) && v >= 16 && d <= 3072 =>
             {
-                // Wave 9/11 fused grid-strided lm_head + register argmax + last-CTA-wins merge (0 logit HBM writes!)
                 let kfn = match m_logits {
                     1 => &self.kernels.lm_head_w8a16_argmax_m1,
                     2 => &self.kernels.lm_head_w8a16_argmax_m2,
                     _ => &self.kernels.lm_head_w8a16_argmax_m3,
                 };
+                Some((kfn, weight, scales.as_arg()))
+            }
+            _ => None,
+        };
+        if let Some((kfn, weight, scales)) = fused {
+            return self
+                .stream
+                .launch(
+                    kfn,
+                    LaunchConfig::new([self.scratch.lm_head_grid, 1, 1], [128, 1, 1], 0),
+                    &[
+                        h_in.as_arg(),
+                        weight.as_arg(),
+                        scales,
+                        self.scratch.argmax_vals.as_arg(),
+                        self.scratch.argmax_ids.as_arg(),
+                        self.scratch.argmax_out.as_arg(),
+                        self.scratch.barrier_cnt.as_arg(),
+                        KernelArg::from(v as i32),
+                        KernelArg::from(d as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string());
+        }
+        let (argmax_split, logits) = match head {
+            LinearWeight::Bf16(wb) => {
                 self.stream
                     .launch(
-                        kfn,
-                        LaunchConfig::new([self.scratch.lm_head_grid, 1, 1], [128, 1, 1], 0),
+                        &self.kernels.bf16_gemv_f32,
+                        LaunchConfig::new([v.div_ceil(4), 1, 1], [128, 1, 1], 0),
                         &[
                             h_in.as_arg(),
-                            weight.as_arg(),
-                            scales.as_arg(),
-                            self.scratch.argmax_vals.as_arg(),
-                            self.scratch.argmax_ids.as_arg(),
-                            self.scratch.argmax_out.as_arg(),
-                            self.scratch.barrier_cnt.as_arg(),
+                            wb.as_arg(),
+                            self.scratch.logits_f32.as_arg(),
+                            KernelArg::from(m32 as i32),
                             KernelArg::from(v as i32),
                             KernelArg::from(d as i32),
                         ],
                     )
                     .map_err(|e| e.to_string())?;
-                return Ok(());
+                (&self.kernels.argmax_split_f32, self.scratch.logits_f32.as_arg())
             }
-            LinearWeight::RowMajorW8a16 { .. }
-            | LinearWeight::MarlinW8a16 { .. }
-            | LinearWeight::MarlinW4a16 { .. } => {
+            LinearWeight::RowMajorW4g32A16 { .. } => {
+                return Err("RowMajorW4g32A16 requires with_argmax=true, m_logits=1, d<=3072".to_owned());
+            }
+            LinearWeight::RowMajorW8a16 { .. } | LinearWeight::MarlinW8a16 { .. } => {
                 self.launch_linear(h_in, head, &self.scratch.logits_bf16, m32, v, d)?;
-                if with_argmax {
-                    self.stream
-                        .launch(
-                            &self.kernels.argmax_split_bf16,
-                            LaunchConfig::new([splits, m32, 1], [256, 1, 1], 0),
-                            &[
-                                self.scratch.logits_bf16.as_arg(),
-                                self.scratch.argmax_vals.as_arg(),
-                                self.scratch.argmax_ids.as_arg(),
-                                KernelArg::from(v as i32),
-                                KernelArg::from(splits as i32),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
+                (&self.kernels.argmax_split_bf16, self.scratch.logits_bf16.as_arg())
             }
-        }
+        };
         if with_argmax {
+            self.stream
+                .launch(
+                    argmax_split,
+                    LaunchConfig::new([splits, m32, 1], [256, 1, 1], 0),
+                    &[
+                        logits,
+                        self.scratch.argmax_vals.as_arg(),
+                        self.scratch.argmax_ids.as_arg(),
+                        KernelArg::from(v as i32),
+                        KernelArg::from(splits as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
             self.stream
                 .launch(
                     &self.kernels.argmax_merge_f32,
@@ -3989,211 +3366,77 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         Ok(())
     }
 
-    fn compute_logits_and_sample(
-        &self,
-        hidden_row_offset: usize,
-        m_logits: usize,
-        temperature: f32,
-        top_p: f32,
-        min_p: f32,
-        rng_state: &mut u64,
-    ) -> Result<Vec<i32>, String> {
-        let d = self.cfg.dim;
-        let h_view = self
-            .scratch
-            .x_mixer
-            .view(hidden_row_offset * d, m_logits * d)
-            .map_err(|e| e.to_string())?;
-        let greedy = temperature <= 0.0;
-        self.enqueue_head_logits(&h_view, &self.lm_head, m_logits, greedy)?;
-        if greedy {
-            return self.read_argmax_ids(m_logits);
-        }
-        self.read_and_sample_logits(m_logits, temperature, top_p, min_p, rng_state)
-    }
-
     /// Enqueue target `lm_head` (+ optional greedy `argmax`) for `m_logits` rows at row 0 (graph-capturable).
     fn enqueue_logits_from_zero(&self, m_logits: usize, with_argmax: bool) -> Result<(), String> {
         self.enqueue_head_logits(&self.scratch.x_mixer, &self.lm_head, m_logits, with_argmax)
     }
 
-    /// Enqueue MTP draft `lm_head` (lossless Marlin W4A16 copy when loaded) + greedy `argmax` for 1 row at row 0.
+    /// Enqueue MTP draft `lm_head` (quantized copy when loaded) + greedy `argmax` for 1 row at row 0.
     fn enqueue_draft_argmax_from_zero(&self) -> Result<(), String> {
         let head = self.draft_lm_head.as_ref().unwrap_or(&self.lm_head);
         self.enqueue_head_logits(&self.scratch.x_mixer, head, 1, true)
     }
 
     fn read_argmax_ids(&self, m_logits: usize) -> Result<Vec<i32>, String> {
-        if m_logits <= 8 {
-            let mut pin = self.scratch.host_argmax_pin.borrow_mut();
-            {
-                let dst = pin.as_mut_slice().map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_to_host_slice_async(&self.scratch.argmax_out, 0, &mut dst[..m_logits])
-                    .map_err(|e| e.to_string())?;
-            }
-            self.stream.synchronize().map_err(|e| e.to_string())?;
-            let src = pin.as_slice().map_err(|e| e.to_string())?;
-            return Ok(src[..m_logits].to_vec());
+        let mut pin = self.scratch.host_argmax_pin.borrow_mut();
+        {
+            let dst = pin.as_mut_slice().map_err(|e| e.to_string())?;
+            self.stream
+                .copy_to_host_slice_async(&self.scratch.argmax_out, 0, &mut dst[..m_logits])
+                .map_err(|e| e.to_string())?;
         }
-        let mut ids = vec![0i32; m_logits];
-        self.stream
-            .copy_to_host_slice_async(&self.scratch.argmax_out, 0, &mut ids)
-            .map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
-        Ok(ids)
+        let src = pin.as_slice().map_err(|e| e.to_string())?;
+        Ok(src[..m_logits].to_vec())
     }
 
-    fn read_and_sample_logits(
-        &self,
-        m_logits: usize,
-        temperature: f32,
-        top_p: f32,
-        min_p: f32,
-        rng_state: &mut u64,
-    ) -> Result<Vec<i32>, String> {
-        let v = self.cfg.vocab_size;
-        match self.lm_head {
-            LinearWeight::Bf16(_) => {
-                let mut buf = vec![0.0f32; m_logits * v];
-                self.stream
-                    .copy_to_host_slice_async(&self.scratch.logits_f32, 0, &mut buf)
-                    .map_err(|e| e.to_string())?;
-                self.stream.synchronize().map_err(|e| e.to_string())?;
-                let mut out = Vec::with_capacity(m_logits);
-                for row in 0..m_logits {
-                    let slice = &buf[row * v..(row + 1) * v];
-                    out.push(sample_logits_f32(slice, temperature, top_p, min_p, rng_state));
-                }
-                Ok(out)
-            }
-            LinearWeight::RowMajorW8a16 { .. }
-            | LinearWeight::RowMajorW4g32A16 { .. }
-            | LinearWeight::MarlinW8a16 { .. }
-            | LinearWeight::MarlinW4a16 { .. } => {
-                let total = m_logits * v;
-                let mut bm = self.scratch.sampler_block_max.borrow_mut();
-                let mut probs = self.scratch.sampler_probs.borrow_mut();
-                if m_logits <= 4 {
-                    let mut pin = self.scratch.host_logits_pin.borrow_mut();
-                    {
-                        let dst = pin.as_mut_slice().map_err(|e| e.to_string())?;
-                        self.stream
-                            .copy_to_host_slice_async(&self.scratch.logits_bf16, 0, &mut dst[..total])
-                            .map_err(|e| e.to_string())?;
-                    }
-                    self.stream.synchronize().map_err(|e| e.to_string())?;
-                    let src = pin.as_slice().map_err(|e| e.to_string())?;
-                    let mut out = Vec::with_capacity(m_logits);
-                    for row in 0..m_logits {
-                        out.push(sample_bf16(
-                            &src[row * v..(row + 1) * v],
-                            temperature,
-                            top_p,
-                            min_p,
-                            rng_state,
-                            &mut bm,
-                            &mut probs,
-                        ));
-                    }
-                    return Ok(out);
-                }
-                let mut raw = vec![0u16; total];
-                self.stream
-                    .copy_to_host_slice_async(&self.scratch.logits_bf16, 0, &mut raw)
-                    .map_err(|e| e.to_string())?;
-                self.stream.synchronize().map_err(|e| e.to_string())?;
-                let mut out = Vec::with_capacity(m_logits);
-                for row in 0..m_logits {
-                    out.push(sample_bf16(
-                        &raw[row * v..(row + 1) * v],
-                        temperature,
-                        top_p,
-                        min_p,
-                        rng_state,
-                        &mut bm,
-                        &mut probs,
-                    ));
-                }
-                Ok(out)
-            }
-        }
-    }
-
-    /// Coupled lossless speculative verification for `T > 0`: copies `m = 1 + k` logit rows once
-    /// into pinned RAM, then samples rows `0..=k` sequentially with `rng_state`, stopping at the
-    /// first draft mismatch so `rng_state` advances ONLY for emitted tokens (exact target distribution!).
-    fn read_and_sample_verify_coupled(
+    /// Reads the target's tokens for `[current, drafts..]` and returns how many drafts they confirm and the token after those.
+    /// Sampled rows are drawn in order and stop at the first mismatch, so `rng_state` advances ONLY for emitted
+    /// tokens (exact target distribution!).
+    fn read_tokens(
         &self,
         drafts: &[i32],
-        temperature: f32,
-        top_p: f32,
-        min_p: f32,
+        req: &GenerateRequest,
         rng_state: &mut u64,
     ) -> Result<(usize, i32), String> {
-        let k = drafts.len();
-        let m = k + 1;
+        let m = drafts.len() + 1;
         let v = self.cfg.vocab_size;
-        match self.lm_head {
-            LinearWeight::Bf16(_) => {
-                let mut buf = vec![0.0f32; m * v];
-                self.stream
-                    .copy_to_host_slice_async(&self.scratch.logits_f32, 0, &mut buf)
-                    .map_err(|e| e.to_string())?;
-                self.stream.synchronize().map_err(|e| e.to_string())?;
-                let mut accepted = 0usize;
-                for row in 0..m {
-                    let tok = sample_logits_f32(
-                        &buf[row * v..(row + 1) * v],
-                        temperature,
-                        top_p,
-                        min_p,
-                        rng_state,
-                    );
-                    if row < k && tok == drafts[row] {
-                        accepted += 1;
-                    } else {
-                        return Ok((accepted, tok));
-                    }
-                }
-                unreachable!()
-            }
-            LinearWeight::RowMajorW8a16 { .. }
-            | LinearWeight::RowMajorW4g32A16 { .. }
-            | LinearWeight::MarlinW8a16 { .. }
-            | LinearWeight::MarlinW4a16 { .. } => {
-                let total = m * v;
-                let mut bm = self.scratch.sampler_block_max.borrow_mut();
-                let mut probs = self.scratch.sampler_probs.borrow_mut();
-                let mut pin = self.scratch.host_logits_pin.borrow_mut();
-                {
-                    let dst = pin.as_mut_slice().map_err(|e| e.to_string())?;
-                    self.stream
-                        .copy_to_host_slice_async(&self.scratch.logits_bf16, 0, &mut dst[..total])
-                        .map_err(|e| e.to_string())?;
-                }
-                self.stream.synchronize().map_err(|e| e.to_string())?;
-                let src = pin.as_slice().map_err(|e| e.to_string())?;
-                let mut accepted = 0usize;
-                for row in 0..m {
-                    let tok = sample_bf16(
-                        &src[row * v..(row + 1) * v],
-                        temperature,
-                        top_p,
-                        min_p,
-                        rng_state,
-                        &mut bm,
-                        &mut probs,
-                    );
-                    if row < k && tok == drafts[row] {
-                        accepted += 1;
-                    } else {
-                        return Ok((accepted, tok));
-                    }
-                }
-                unreachable!()
-            }
+        if req.temperature <= 0.0 {
+            let ids = self.read_argmax_ids(m)?;
+            return Ok(accept_drafts(drafts, |row| ids[row]));
         }
+        if let LinearWeight::Bf16(_) = self.lm_head {
+            let mut buf = vec![0.0f32; m * v];
+            self.stream
+                .copy_to_host_slice_async(&self.scratch.logits_f32, 0, &mut buf)
+                .map_err(|e| e.to_string())?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+            return Ok(accept_drafts(drafts, |row| {
+                sample_logits_f32(&buf[row * v..(row + 1) * v], req.temperature, req.top_p, req.min_p, rng_state)
+            }));
+        }
+        let mut bm = self.scratch.sampler_block_max.borrow_mut();
+        let mut probs = self.scratch.sampler_probs.borrow_mut();
+        let mut pin = self.scratch.host_logits_pin.borrow_mut();
+        {
+            let dst = pin.as_mut_slice().map_err(|e| e.to_string())?;
+            self.stream
+                .copy_to_host_slice_async(&self.scratch.logits_bf16, 0, &mut dst[..m * v])
+                .map_err(|e| e.to_string())?;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let src = pin.as_slice().map_err(|e| e.to_string())?;
+        Ok(accept_drafts(drafts, |row| {
+            sample_bf16(
+                &src[row * v..(row + 1) * v],
+                req.temperature,
+                req.top_p,
+                req.min_p,
+                rng_state,
+                &mut bm,
+                &mut probs,
+            )
+        }))
     }
 
     fn capture_graph<F>(&self, f: F) -> Result<GraphExec<'ctx>, String>
@@ -4202,7 +3445,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
     {
         self.stream.synchronize().map_err(|e| e.to_string())?;
         self.stream
-            .begin_capture(CaptureMode::ThreadLocal)
+            .begin_capture()
             .map_err(|e| format!("begin_capture: {e}"))?;
         let cap_res = f(self);
         let graph_res = self.stream.end_capture().map_err(|e| format!("end_capture: {e}"));
@@ -4211,170 +3454,44 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         graph.instantiate().map_err(|e| format!("graph instantiate: {e}"))
     }
 
-    /// Execute one `M=1` target decode step (with 2-tier CUDA Graph: standard `<16K`, 64-CTA deep `>=16K`).
-    fn run_decode_m1(
+    /// Runs `step(engine, pos, use_pos_ptr)` directly, or replays its graph, which is captured on first use and
+    /// reads the position from the device.
+    fn run_step(
         &mut self,
+        key: (StepKind, usize, bool),
         pos: usize,
-        tok: i32,
-        temperature: f32,
-        top_p: f32,
-        min_p: f32,
-        rng_state: &mut u64,
         use_graph: bool,
-    ) -> Result<i32, String> {
-        let greedy = temperature <= 0.0;
-        let deep = pos >= DEEP_TOPK_MIN_POS;
-        self.upload_host_embeds(&[tok])?;
-        if use_graph {
-            self.upload_pos_pinned(pos, &self.scratch.d_pos)?;
-            if greedy {
-                let missing = if deep {
-                    self.graph_decode_m1_greedy_deep.is_none()
-                } else {
-                    self.graph_decode_m1_greedy.is_none()
-                };
-                if missing {
-                    let exec = self.capture_graph(|eng| {
-                        eng.forward_chunk(0, 1, true, false, deep, true)?;
-                        eng.enqueue_logits_from_zero(1, true)
-                    })?;
-                    if deep {
-                        self.graph_decode_m1_greedy_deep = Some(exec);
-                    } else {
-                        self.graph_decode_m1_greedy = Some(exec);
-                    }
-                }
-                let exec = if deep {
-                    self.graph_decode_m1_greedy_deep.as_ref().unwrap()
-                } else {
-                    self.graph_decode_m1_greedy.as_ref().unwrap()
-                };
-                self.stream.launch_graph(exec).map_err(|e| e.to_string())?;
-                return Ok(self.read_argmax_ids(1)?[0]);
-            } else {
-                let missing = if deep {
-                    self.graph_decode_m1_logits_deep.is_none()
-                } else {
-                    self.graph_decode_m1_logits.is_none()
-                };
-                if missing {
-                    let exec = self.capture_graph(|eng| {
-                        eng.forward_chunk(0, 1, true, false, deep, true)?;
-                        eng.enqueue_logits_from_zero(1, false)
-                    })?;
-                    if deep {
-                        self.graph_decode_m1_logits_deep = Some(exec);
-                    } else {
-                        self.graph_decode_m1_logits = Some(exec);
-                    }
-                }
-                let exec = if deep {
-                    self.graph_decode_m1_logits_deep.as_ref().unwrap()
-                } else {
-                    self.graph_decode_m1_logits.as_ref().unwrap()
-                };
-                self.stream.launch_graph(exec).map_err(|e| e.to_string())?;
-                return Ok(self.read_and_sample_logits(1, temperature, top_p, min_p, rng_state)?[0]);
-            }
+        step: impl FnOnce(&Self, usize, bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !use_graph {
+            return step(self, pos, false);
         }
-        self.forward_chunk(pos, 1, false, false, deep, true)?;
-        let ids = self.compute_logits_and_sample(0, 1, temperature, top_p, min_p, rng_state)?;
-        Ok(ids[0])
+        let d_pos = if key.0 == StepKind::Draft { &self.scratch.d_mtp_pos } else { &self.scratch.d_pos };
+        self.upload_pos_pinned(pos, d_pos)?;
+        if !self.graphs.contains_key(&key) {
+            let exec = self.capture_graph(|eng| step(eng, 0, true))?;
+            self.graphs.insert(key, exec);
+        }
+        self.stream.launch_graph(&self.graphs[&key]).map_err(|e| e.to_string())
     }
 
-    /// Execute one `M = 1 + k` (`k in 1..=3`) greedy target verify step with per-step GDP snapshots.
-    fn run_verify_step(
+    /// Execute one target step over `toks` (the current token, then up to 3 drafts to verify) for `read_tokens`.
+    /// With drafts, the GDP layers also save the state after each token for rollback.
+    fn run_target_step(
         &mut self,
         base_pos: usize,
-        verify_in: &[i32],
+        toks: &[i32],
+        greedy: bool,
         use_graph: bool,
-    ) -> Result<Vec<i32>, String> {
-        let m = verify_in.len();
-        let k = m - 1;
+    ) -> Result<(), String> {
+        let m = toks.len();
         let deep = base_pos >= DEEP_TOPK_MIN_POS;
-        self.upload_host_embeds(verify_in)?;
-        if use_graph && (1..=3).contains(&k) {
-            self.upload_pos_pinned(base_pos, &self.scratch.d_pos)?;
-            let missing = if deep {
-                self.graph_verify_m_deep[k - 1].is_none()
-            } else {
-                self.graph_verify_m[k - 1].is_none()
-            };
-            if missing {
-                let exec = self.capture_graph(|eng| {
-                    eng.forward_chunk(0, m, true, true, deep, true)?;
-                    eng.enqueue_logits_from_zero(m, true)
-                })?;
-                if deep {
-                    self.graph_verify_m_deep[k - 1] = Some(exec);
-                } else {
-                    self.graph_verify_m[k - 1] = Some(exec);
-                }
-            }
-            let exec = if deep {
-                self.graph_verify_m_deep[k - 1].as_ref().unwrap()
-            } else {
-                self.graph_verify_m[k - 1].as_ref().unwrap()
-            };
-            self.stream.launch_graph(exec).map_err(|e| e.to_string())?;
-            return self.read_argmax_ids(m);
-        }
-        self.forward_chunk(base_pos, m, false, true, deep, true)?;
-        let mut dummy_rng = 0u64;
-        self.compute_logits_and_sample(0, m, 0.0, 1.0, 0.0, &mut dummy_rng)
-    }
-
-    /// Execute one `M = 1 + k` (`k in 1..=3`) sampled target verify step (lossless coupled MTP at `T > 0`!).
-    fn run_verify_step_sampled(
-        &mut self,
-        base_pos: usize,
-        verify_in: &[i32],
-        drafts: &[i32],
-        temperature: f32,
-        top_p: f32,
-        min_p: f32,
-        rng_state: &mut u64,
-        use_graph: bool,
-    ) -> Result<(usize, i32), String> {
-        let m = verify_in.len();
-        let k = m - 1;
-        let deep = base_pos >= DEEP_TOPK_MIN_POS;
-        self.upload_host_embeds(verify_in)?;
-        if use_graph && (1..=3).contains(&k) {
-            self.upload_pos_pinned(base_pos, &self.scratch.d_pos)?;
-            let missing = if deep {
-                self.graph_verify_m_logits_deep[k - 1].is_none()
-            } else {
-                self.graph_verify_m_logits[k - 1].is_none()
-            };
-            if missing {
-                let exec = self.capture_graph(|eng| {
-                    eng.forward_chunk(0, m, true, true, deep, true)?;
-                    eng.enqueue_logits_from_zero(m, false)
-                })?;
-                if deep {
-                    self.graph_verify_m_logits_deep[k - 1] = Some(exec);
-                } else {
-                    self.graph_verify_m_logits[k - 1] = Some(exec);
-                }
-            }
-            let exec = if deep {
-                self.graph_verify_m_logits_deep[k - 1].as_ref().unwrap()
-            } else {
-                self.graph_verify_m_logits[k - 1].as_ref().unwrap()
-            };
-            self.stream.launch_graph(exec).map_err(|e| e.to_string())?;
-            return self.read_and_sample_verify_coupled(
-                drafts,
-                temperature,
-                top_p,
-                min_p,
-                rng_state,
-            );
-        }
-        self.forward_chunk(base_pos, m, false, true, deep, true)?;
-        self.enqueue_logits_from_zero(m, false)?;
-        self.read_and_sample_verify_coupled(drafts, temperature, top_p, min_p, rng_state)
+        self.upload_host_embeds(toks)?;
+        let kind = if greedy { StepKind::TargetArgmax } else { StepKind::TargetLogits };
+        self.run_step((kind, m, deep), base_pos, use_graph, |eng, pos, use_pos_ptr| {
+            eng.forward_chunk(pos, m, use_pos_ptr, m > 1, deep, true)?;
+            eng.enqueue_logits_from_zero(m, greedy)
+        })
     }
 
     /// Execute an `m`-token (`1..=4`) MTP commit/draft step (`h_in` in `x_mixer[0..m*D]`, `toks` in `embeds[0..m*D]`).
@@ -4389,219 +3506,36 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         let d = self.cfg.dim;
         let deep = mtp_pos >= DEEP_TOPK_MIN_POS;
         self.upload_host_embeds(toks)?;
-        if use_graph && (1..=4).contains(&m) {
-            self.upload_pos_pinned(mtp_pos, &self.scratch.d_mtp_pos)?;
-            let missing = if deep {
-                self.graph_mtp_m_deep[m - 1].is_none()
-            } else {
-                self.graph_mtp_m[m - 1].is_none()
-            };
-            if missing {
-                let exec = self.capture_graph(|eng| {
-                    eng.run_mtp_chunk(0, m, true, deep)?;
-                    if m > 1 {
-                        eng.stream
-                            .copy_device_range(
-                                &eng.scratch.x_mixer,
-                                (m - 1) * d,
-                                &eng.scratch.x_mixer,
-                                0,
-                                d,
-                            )
-                            .map_err(|e| e.to_string())?;
-                    }
-                    eng.enqueue_draft_argmax_from_zero()
-                })?;
-                if deep {
-                    self.graph_mtp_m_deep[m - 1] = Some(exec);
-                } else {
-                    self.graph_mtp_m[m - 1] = Some(exec);
-                }
+        self.run_step((StepKind::Draft, m, deep), mtp_pos, use_graph, |eng, pos, use_pos_ptr| {
+            eng.run_mtp_chunk(pos, m, use_pos_ptr, deep)?;
+            if m > 1 {
+                eng.stream
+                    .copy_device_range(&eng.scratch.x_mixer, (m - 1) * d, &eng.scratch.x_mixer, 0, d)
+                    .map_err(|e| e.to_string())?;
             }
-            let exec = if deep {
-                self.graph_mtp_m_deep[m - 1].as_ref().unwrap()
-            } else {
-                self.graph_mtp_m[m - 1].as_ref().unwrap()
-            };
-            self.stream.launch_graph(exec).map_err(|e| e.to_string())?;
-            return Ok(self.read_argmax_ids(1)?[0]);
-        }
-        self.run_mtp_chunk(mtp_pos, m, false, deep)?;
-        if m > 1 {
-            self.stream
-                .copy_device_range(&self.scratch.x_mixer, (m - 1) * d, &self.scratch.x_mixer, 0, d)
-                .map_err(|e| e.to_string())?;
-        }
-        self.enqueue_draft_argmax_from_zero()?;
+            eng.enqueue_draft_argmax_from_zero()
+        })?;
         Ok(self.read_argmax_ids(1)?[0])
     }
 
-    /// Phase 5A: KV-Only MTP prefill (~3 ms/16K chunk vs 138 ms full run_mtp_chunk!).
-    /// Populates MTP's DSA BF16 KV cache and FP8 Indexer K cache at `mtp_pos..mtp_pos+m`
-    /// from target hidden states `x_mixer[0..m*D]` and shifted embeddings `embeds[0..m*D]`,
-    /// skipping dead prompt-row attention, wo, 512E MXFP4 MoE, shared expert, and final norm.
-    fn run_mtp_kv_fill(&self, mtp_pos: usize, m: usize) -> Result<(), String> {
-        if m == 0 {
-            return Ok(());
-        }
-        let mtp = self.mtp.as_ref().ok_or_else(|| "MTP not loaded".to_owned())?;
-        let mtp_st = self.mtp_dsa_state.as_ref().unwrap();
-        let d = self.cfg.dim;
-        let d32 = d as u32;
-        let m32 = m as u32;
-        let qn = (self.cfg.n_heads * self.cfg.head_dim) as u32;
-        let kvn = self.cfg.head_dim as u32;
-        let qkv_n = qn + 2 * kvn;
-        let idx_qn = (self.cfg.dsa.n_heads * self.cfg.dsa.head_dim) as u32;
-        let idx_kn = self.cfg.dsa.head_dim as u32;
-        let idx_h = self.cfg.dsa.n_heads as u32;
-        let idx_kw_n = idx_kn + idx_h;
-
-        self.stream
-            .launch(
-                &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.embeds.as_arg(),
-                    mtp.norm_e.as_arg(),
-                    self.scratch.mtp_e_norm.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.stream
-            .launch(
-                &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.x_mixer.as_arg(),
-                    mtp.norm_h.as_arg(),
-                    self.scratch.mtp_h_norm.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.stream
-            .launch(
-                &self.kernels.concat_2_bf16,
-                LaunchConfig::new([d32.div_ceil(256), m32, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.mtp_e_norm.as_arg(),
-                    self.scratch.mtp_h_norm.as_arg(),
-                    self.scratch.mtp_concat.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.launch_linear(&self.scratch.mtp_concat, &mtp.linear, &self.scratch.mtp_res, m32, d32, 2 * d32)?;
-        self.stream
-            .launch(
-                &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.mtp_res.as_arg(),
-                    mtp.attn_norm.as_arg(),
-                    self.scratch.x_mixer.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        // Only K/V + Indexer K projections and cache writes!
-        self.launch_linear(&self.scratch.x_mixer, &mtp.dsa.w_qkv, &self.scratch.dsa_qkv, m32, qkv_n, d32)?;
-        self.launch_bf16_gemm(&self.scratch.x_mixer, &mtp.dsa.w_idx_kw, &self.scratch.dsa_idx_kw, m32, idx_kw_n, d32)?;
-        self.stream
-            .launch(
-                &self.kernels.layernorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.dsa_idx_kw.as_arg(),
-                    mtp.dsa.idx_k_norm_w.as_arg(),
-                    mtp.dsa.idx_k_norm_b.as_arg(),
-                    self.scratch.dsa_idx_k.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(idx_kn as i32),
-                    KernelArg::from(self.cfg.dsa.norm_eps),
-                    KernelArg::from(idx_kw_n as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.stream
-            .launch(
-                &self.kernels.dsa_write_bf16_kv_and_idx,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.dsa_qkv.as_arg_at(qn as usize).map_err(|e| e.to_string())?,
-                    self.scratch.dsa_qkv.as_arg_at((qn + kvn) as usize).map_err(|e| e.to_string())?,
-                    self.scratch.dsa_idx_k.as_arg(),
-                    self.scratch.dsa_idx_q.as_arg(),
-                    self.scratch.dsa_idx_kw.as_arg_at(idx_kn as usize).map_err(|e| e.to_string())?,
-                    mtp_st.kv_cache.as_arg(),
-                    mtp_st.idx_k_cache.as_arg(),
-                    self.scratch.dsa_idx_q_fp8.as_arg(),
-                    self.scratch.dsa_idx_w_eff.as_arg(),
-                    KernelArg::from(mtp_pos as i32),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(0u64),
-                    KernelArg::from(qkv_n as i32),
-                    KernelArg::from(idx_qn as i32),
-                    KernelArg::from(idx_kw_n as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())
+    fn launch_rmsnorm(
+        &self,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        m: usize,
+    ) -> Result<(), String> {
+        launch_rmsnorm(&self.stream, &self.kernels, x, w, out, m, self.cfg.dim, self.cfg.norm_eps)
     }
 
-    /// Execute an `m`-token MTP chunk (`h_in` in `scratch.x_mixer[0..m*D]`, shifted `e_in` in `scratch.embeds[0..m*D]`).
-    /// Updates MTP's DSA KV cache at `mtp_pos..mtp_pos+m` and writes normalized `mtp_h` into `scratch.x_mixer[0..m*D]`.
-    fn run_mtp_chunk(
-        &self,
-        mtp_pos: usize,
-        m: usize,
-        use_pos_ptr: bool,
-        use_deep_topk: bool,
-    ) -> Result<(), String> {
-        let mtp = self.mtp.as_ref().ok_or_else(|| "MTP not loaded".to_owned())?;
-        let mtp_st = self.mtp_dsa_state.as_ref().unwrap();
+    /// Projects the normalized shifted embeddings and target hidden states (`embeds`, `x_mixer`) into `mtp_res`
+    /// and leaves its pre-attention norm in `x_mixer`.
+    fn run_mtp_input(&self, mtp: &MtpWeights<'ctx>, m: usize) -> Result<(), String> {
         let d = self.cfg.dim;
         let d32 = d as u32;
         let m32 = m as u32;
-        let elems = (m * d) as i64;
-        let add_blocks = (elems as u32).div_ceil(256);
-
-        self.stream
-            .launch(
-                &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.embeds.as_arg(),
-                    mtp.norm_e.as_arg(),
-                    self.scratch.mtp_e_norm.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.stream
-            .launch(
-                &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.x_mixer.as_arg(),
-                    mtp.norm_h.as_arg(),
-                    self.scratch.mtp_h_norm.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        self.launch_rmsnorm(&self.scratch.embeds, &mtp.norm_e, &self.scratch.mtp_e_norm, m)?;
+        self.launch_rmsnorm(&self.scratch.x_mixer, &mtp.norm_h, &self.scratch.mtp_h_norm, m)?;
         // Exact concat order: [e_norm, h_norm]
         self.stream
             .launch(
@@ -4617,130 +3551,66 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             )
             .map_err(|e| e.to_string())?;
         self.launch_linear(&self.scratch.mtp_concat, &mtp.linear, &self.scratch.mtp_res, m32, d32, 2 * d32)?;
+        self.launch_rmsnorm(&self.scratch.mtp_res, &mtp.attn_norm, &self.scratch.x_mixer, m)
+    }
 
+    /// Phase 5A: KV-Only MTP prefill (~3 ms/16K chunk vs 138 ms full run_mtp_chunk!).
+    /// Populates MTP's DSA BF16 KV cache and FP8 Indexer K cache at `mtp_pos..mtp_pos+m`
+    /// from target hidden states `x_mixer[0..m*D]` and shifted embeddings `embeds[0..m*D]`,
+    /// skipping dead prompt-row attention, wo, 512E MXFP4 MoE, shared expert, and final norm.
+    fn run_mtp_kv_fill(&self, mtp_pos: usize, m: usize) -> Result<(), String> {
+        let mtp = self.mtp.as_ref().ok_or_else(|| "MTP not loaded".to_owned())?;
+        let mtp_st = self.mtp_dsa_state.as_ref().unwrap();
+        let d32 = self.cfg.dim as u32;
+        let m32 = m as u32;
+        let qkv_n = ((self.cfg.n_heads + 2) * self.cfg.head_dim) as u32;
+        let idx_kw_n = (self.cfg.dsa.head_dim + self.cfg.dsa.n_heads) as u32;
+
+        self.run_mtp_input(mtp, m)?;
+        // Only K/V + Indexer K projections and cache writes!
+        self.launch_linear(&self.scratch.x_mixer, &mtp.dsa.w_qkv, &self.scratch.dsa_qkv, m32, qkv_n, d32)?;
+        self.launch_bf16_gemm(&self.scratch.x_mixer, &mtp.dsa.w_idx_kw, &self.scratch.dsa_idx_kw, m32, idx_kw_n, d32)?;
+        self.launch_idx_k_norm(&self.stream, &mtp.dsa, m)?;
+        self.write_dsa_caches(&mtp.dsa, mtp_st, mtp_pos, m, None)
+    }
+
+    /// Execute an `m`-token (`1..=4`) MTP chunk (`h_in` in `scratch.x_mixer[0..m*D]`, shifted `e_in` in `scratch.embeds[0..m*D]`).
+    /// Updates MTP's DSA KV cache at `mtp_pos..mtp_pos+m` and writes normalized `mtp_h` into `scratch.x_mixer[0..m*D]`.
+    fn run_mtp_chunk(
+        &self,
+        mtp_pos: usize,
+        m: usize,
+        use_pos_ptr: bool,
+        use_deep_topk: bool,
+    ) -> Result<(), String> {
+        let mtp = self.mtp.as_ref().ok_or_else(|| "MTP not loaded".to_owned())?;
+        let mtp_st = self.mtp_dsa_state.as_ref().unwrap();
+        let d = self.cfg.dim;
+        let d32 = d as u32;
+        let m32 = m as u32;
+
+        self.run_mtp_input(mtp, m)?;
         // Pre-attention norm + shortcut pre-norm both read pre-attn mtp_res
-        self.stream
-            .launch(
-                &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.mtp_res.as_arg(),
-                    mtp.attn_norm.as_arg(),
-                    self.scratch.x_mixer.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.stream
-            .launch(
-                &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.mtp_res.as_arg(),
-                    mtp.moe.shortcut_norm.as_arg(),
-                    self.scratch.x_shortcut.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        self.launch_rmsnorm(&self.scratch.mtp_res, &mtp.moe.shortcut_norm, &self.scratch.x_shortcut, m)?;
 
         let p = if use_pos_ptr {
             Some(&self.scratch.d_mtp_pos)
         } else {
             None
         };
-        let overlap_mtp_moe = m <= 4;
-        if overlap_mtp_moe {
-            self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
-            self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
-            self.run_moe_routed_on(&self.aux_stream, &self.scratch.x_shortcut, &mtp.moe, m)?;
-        }
-        self.run_dsa(
-            &self.scratch.x_mixer,
-            &mtp.dsa,
-            mtp_st,
-            &self.scratch.y_mixer,
-            mtp_pos,
-            m,
-            p,
-            !overlap_mtp_moe,
-            use_deep_topk,
-        )?;
-        self.stream
-            .launch(
-                &self.kernels.add_bf16,
-                LaunchConfig::one_dimensional(add_blocks, 256),
-                &[
-                    self.scratch.mtp_res.as_arg(),
-                    self.scratch.y_mixer.as_arg(),
-                    self.scratch.mtp_res.as_arg(),
-                    KernelArg::from(elems),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.stream
-            .launch(
-                &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.mtp_res.as_arg(),
-                    mtp.moe.ffn_norm.as_arg(),
-                    self.scratch.x_ffn.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        if !overlap_mtp_moe {
-            self.run_moe_routed_on(&self.stream, &self.scratch.x_shortcut, &mtp.moe, m)?;
-        }
+        self.stream.record_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+        self.aux_stream.wait_sync_event(&self.ev_fork).map_err(|e| e.to_string())?;
+        self.run_moe_routed_on(&self.aux_stream, &self.scratch.x_shortcut, &mtp.moe, m)?;
+        self.run_dsa_attn_only(&self.scratch.x_mixer, &mtp.dsa, mtp_st, mtp_pos, m, p, false, use_deep_topk)?;
+        let qn = (self.cfg.n_heads * self.cfg.head_dim) as u32;
+        self.launch_linear(&self.scratch.dsa_attn_out, &mtp.dsa.wo, &self.scratch.y_mixer, m32, d32, qn)?;
+        launch_add_to(&self.stream, &self.kernels, &self.scratch.mtp_res, &self.scratch.y_mixer, m * d)?;
+        self.launch_rmsnorm(&self.scratch.mtp_res, &mtp.moe.ffn_norm, &self.scratch.x_ffn, m)?;
         self.run_moe_shared_on(&self.stream, &self.scratch.x_ffn, &mtp.moe, m)?;
-        if overlap_mtp_moe {
-            self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
-        }
-        self.stream
-            .launch(
-                &self.kernels.add_bf16,
-                LaunchConfig::one_dimensional(add_blocks, 256),
-                &[
-                    self.scratch.mtp_res.as_arg(),
-                    self.scratch.y_routed.as_arg(),
-                    self.scratch.mtp_res.as_arg(),
-                    KernelArg::from(elems),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.stream
-            .launch(
-                &self.kernels.add_bf16,
-                LaunchConfig::one_dimensional(add_blocks, 256),
-                &[
-                    self.scratch.mtp_res.as_arg(),
-                    self.scratch.y_shared.as_arg(),
-                    self.scratch.mtp_res.as_arg(),
-                    KernelArg::from(elems),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.stream
-            .launch(
-                &self.kernels.rmsnorm_bf16,
-                LaunchConfig::new([m32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.scratch.mtp_res.as_arg(),
-                    mtp.final_norm.as_arg(),
-                    self.scratch.x_mixer.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())
+        self.stream.join_stream(&self.aux_stream, &self.ev_join).map_err(|e| e.to_string())?;
+        launch_add_to(&self.stream, &self.kernels, &self.scratch.mtp_res, &self.scratch.y_routed, m * d)?;
+        launch_add_to(&self.stream, &self.kernels, &self.scratch.mtp_res, &self.scratch.y_shared, m * d)?;
+        self.launch_rmsnorm(&self.scratch.mtp_res, &mtp.final_norm, &self.scratch.x_mixer, m)
     }
 
     fn hash_image_input(img: &ImageInput) -> [u8; 32] {
@@ -4793,19 +3663,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         }
         let d = self.cfg.dim;
         if let Some(ap) = self.active_prefix.as_mut() {
-            for (i, st) in self.gdp_states.iter().enumerate() {
-                self.stream
-                    .copy_device_range(&st.conv_q, 0, &ap.gdp_snap.conv_q[i], 0, st.conv_q.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&st.conv_k, 0, &ap.gdp_snap.conv_k[i], 0, st.conv_k.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&st.conv_v, 0, &ap.gdp_snap.conv_v[i], 0, st.conv_v.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&st.ssm, 0, &ap.gdp_snap.ssm[i], 0, st.ssm.len())
-                    .map_err(|e| e.to_string())?;
+            for (st, snap) in self.gdp_states.iter().zip(&ap.gdp_snap) {
+                snap.copy_from(&self.stream, st)?;
             }
             self.stream
                 .copy_device_range(&self.scratch.last_target_h, 0, &ap.last_target_h, 0, d)
@@ -4818,38 +3677,20 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             return Ok(());
         }
 
-        let mut conv_q = Vec::with_capacity(self.gdp_states.len());
-        let mut conv_k = Vec::with_capacity(self.gdp_states.len());
-        let mut conv_v = Vec::with_capacity(self.gdp_states.len());
-        let mut ssm = Vec::with_capacity(self.gdp_states.len());
-        for st in &self.gdp_states {
-            let cq = self.ctx.allocate::<u16>(st.conv_q.len()).map_err(|e| e.to_string())?;
-            let ck = self.ctx.allocate::<u16>(st.conv_k.len()).map_err(|e| e.to_string())?;
-            let cv = self.ctx.allocate::<u16>(st.conv_v.len()).map_err(|e| e.to_string())?;
-            let ss = self.ctx.allocate::<f32>(st.ssm.len()).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&st.conv_q, 0, &cq, 0, st.conv_q.len()).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&st.conv_k, 0, &ck, 0, st.conv_k.len()).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&st.conv_v, 0, &cv, 0, st.conv_v.len()).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&st.ssm, 0, &ss, 0, st.ssm.len()).map_err(|e| e.to_string())?;
-            conv_q.push(cq);
-            conv_k.push(ck);
-            conv_v.push(cv);
-            ssm.push(ss);
-        }
+        let gdp_snap = self
+            .gdp_states
+            .iter()
+            .map(|st| st.duplicate(self.ctx, &self.stream))
+            .collect::<Result<Vec<_>, _>>()?;
         let last_target_h = self.ctx.allocate::<u16>(d).map_err(|e| e.to_string())?;
         self.stream
             .copy_device_range(&self.scratch.last_target_h, 0, &last_target_h, 0, d)
             .map_err(|e| e.to_string())?;
-        self.active_prefix = Some(ActivePrefix {
+        self.active_prefix = Some(CachedPrefix {
             prompt_ids: prompt_ids.to_vec(),
             image_hashes: image_hashes.to_vec(),
             mtp_kv_filled,
-            gdp_snap: PrefixGdpSnapshot {
-                conv_q,
-                conv_k,
-                conv_v,
-                ssm,
-            },
+            gdp_snap,
             last_target_h,
         });
         Ok(())
@@ -4864,28 +3705,21 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             return Ok(());
         }
         if self.prefix_archive.iter().any(|e| {
-            e.prompt_ids == ap.prompt_ids
-                && e.image_hashes == ap.image_hashes
-                && e.mtp_kv_filled == ap.mtp_kv_filled
+            e.prefix.prompt_ids == ap.prompt_ids
+                && e.prefix.image_hashes == ap.image_hashes
+                && e.prefix.mtp_kv_filled == ap.mtp_kv_filled
         }) {
             return Ok(());
         }
         // Estimate exact HBM2e bytes needed; only archive in VRAM if headroom >= 2 GiB!
         let mut need_bytes = self.cfg.dim * 2;
-        for st in &self.dsa_states {
-            need_bytes += p * (if st.kv_is_fp8 { 528 } else { 1024 } + 132);
+        let mtp_dsa_state = self.mtp_dsa_state.as_ref().filter(|_| ap.mtp_kv_filled);
+        for st in self.dsa_states.iter().chain(mtp_dsa_state) {
+            let (kv_b, ik_b) = st.prefix_bytes(p);
+            need_bytes += kv_b + ik_b;
         }
-        if ap.mtp_kv_filled
-            && let Some(mst) = &self.mtp_dsa_state
-        {
-            need_bytes += p * (if mst.kv_is_fp8 { 528 } else { 1024 } + 132);
-        }
-        for i in 0..ap.gdp_snap.conv_q.len() {
-            need_bytes += (ap.gdp_snap.conv_q[i].len()
-                + ap.gdp_snap.conv_k[i].len()
-                + ap.gdp_snap.conv_v[i].len())
-                * 2
-                + ap.gdp_snap.ssm[i].len() * 4;
+        for st in &ap.gdp_snap {
+            need_bytes += (st.conv_q.len() + st.conv_k.len() + st.conv_v.len()) * 2 + st.ssm.len() * 4;
         }
         if need_bytes > PREFIX_ARCHIVE_VRAM_CAP_BYTES {
             return Ok(());
@@ -4901,74 +3735,47 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         if free_vram < PREFIX_ARCHIVE_MIN_FREE_BYTES + need_bytes {
             return Ok(());
         }
-        let mut dsa_kv = Vec::with_capacity(self.dsa_states.len());
-        let mut dsa_idx_k = Vec::with_capacity(self.dsa_states.len());
-        for st in &self.dsa_states {
-            let kv_b = p * if st.kv_is_fp8 { 528 } else { 1024 };
-            let ik_b = p * 132;
-            let d_kv = self.ctx.allocate::<u8>(kv_b).map_err(|e| e.to_string())?;
-            let d_ik = self.ctx.allocate::<u8>(ik_b).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&st.kv_cache, 0, &d_kv, 0, kv_b).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&st.idx_k_cache, 0, &d_ik, 0, ik_b).map_err(|e| e.to_string())?;
-            dsa_kv.push(d_kv);
-            dsa_idx_k.push(d_ik);
-        }
-        let (mtp_kv, mtp_idx_k) = if ap.mtp_kv_filled {
-            if let Some(mst) = &self.mtp_dsa_state {
-                let kv_b = p * if mst.kv_is_fp8 { 528 } else { 1024 };
-                let ik_b = p * 132;
-                let d_kv = self.ctx.allocate::<u8>(kv_b).map_err(|e| e.to_string())?;
-                let d_ik = self.ctx.allocate::<u8>(ik_b).map_err(|e| e.to_string())?;
-                self.stream.copy_device_range(&mst.kv_cache, 0, &d_kv, 0, kv_b).map_err(|e| e.to_string())?;
-                self.stream.copy_device_range(&mst.idx_k_cache, 0, &d_ik, 0, ik_b).map_err(|e| e.to_string())?;
-                (Some(d_kv), Some(d_ik))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-        let mut conv_q = Vec::with_capacity(ap.gdp_snap.conv_q.len());
-        let mut conv_k = Vec::with_capacity(ap.gdp_snap.conv_k.len());
-        let mut conv_v = Vec::with_capacity(ap.gdp_snap.conv_v.len());
-        let mut ssm = Vec::with_capacity(ap.gdp_snap.ssm.len());
-        for i in 0..ap.gdp_snap.conv_q.len() {
-            let cq = self.ctx.allocate::<u16>(ap.gdp_snap.conv_q[i].len()).map_err(|e| e.to_string())?;
-            let ck = self.ctx.allocate::<u16>(ap.gdp_snap.conv_k[i].len()).map_err(|e| e.to_string())?;
-            let cv = self.ctx.allocate::<u16>(ap.gdp_snap.conv_v[i].len()).map_err(|e| e.to_string())?;
-            let ss = self.ctx.allocate::<f32>(ap.gdp_snap.ssm[i].len()).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&ap.gdp_snap.conv_q[i], 0, &cq, 0, cq.len()).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&ap.gdp_snap.conv_k[i], 0, &ck, 0, ck.len()).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&ap.gdp_snap.conv_v[i], 0, &cv, 0, cv.len()).map_err(|e| e.to_string())?;
-            self.stream.copy_device_range(&ap.gdp_snap.ssm[i], 0, &ss, 0, ss.len()).map_err(|e| e.to_string())?;
-            conv_q.push(cq);
-            conv_k.push(ck);
-            conv_v.push(cv);
-            ssm.push(ss);
-        }
+        let dsa = self
+            .dsa_states
+            .iter()
+            .map(|st| st.duplicate_prefix(self.ctx, &self.stream, p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mtp_dsa = mtp_dsa_state
+            .map(|st| st.duplicate_prefix(self.ctx, &self.stream, p))
+            .transpose()?;
+        let gdp_snap = ap
+            .gdp_snap
+            .iter()
+            .map(|st| st.duplicate(self.ctx, &self.stream))
+            .collect::<Result<Vec<_>, _>>()?;
         let last_target_h = self.ctx.allocate::<u16>(self.cfg.dim).map_err(|e| e.to_string())?;
         self.stream
             .copy_device_range(&ap.last_target_h, 0, &last_target_h, 0, self.cfg.dim)
             .map_err(|e| e.to_string())?;
         self.prefix_archive_bytes += need_bytes;
         self.prefix_archive.push(ArchivedPrefix {
-            prompt_ids: ap.prompt_ids.clone(),
-            image_hashes: ap.image_hashes.clone(),
-            mtp_kv_filled: ap.mtp_kv_filled,
-            vram_bytes: need_bytes,
-            dsa_kv,
-            dsa_idx_k,
-            mtp_kv,
-            mtp_idx_k,
-            gdp_snap: PrefixGdpSnapshot {
-                conv_q,
-                conv_k,
-                conv_v,
-                ssm,
+            prefix: CachedPrefix {
+                prompt_ids: ap.prompt_ids.clone(),
+                image_hashes: ap.image_hashes.clone(),
+                mtp_kv_filled: ap.mtp_kv_filled,
+                gdp_snap,
+                last_target_h,
             },
-            last_target_h,
+            vram_bytes: need_bytes,
+            dsa,
+            mtp_dsa,
         });
         Ok(())
+    }
+
+    /// Copies a cached prefix's GDP state and last hidden row back into the live buffers.
+    fn restore_gdp_prefix(&self, cached: &CachedPrefix<'ctx>) -> Result<(), String> {
+        for (st, snap) in self.gdp_states.iter().zip(&cached.gdp_snap) {
+            st.copy_from(&self.stream, snap)?;
+        }
+        self.stream
+            .copy_device_range(&cached.last_target_h, 0, &self.scratch.last_target_h, 0, self.cfg.dim)
+            .map_err(|e| e.to_string())
     }
 
     /// Try to reuse the longest matching cached prefix from hot GPU Slot 0 or archived host slots.
@@ -4983,58 +3790,26 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             self.reset_sequence()?;
             return Ok(0);
         }
-        let active_len = self
-            .active_prefix
-            .as_ref()
-            .filter(|ap| {
-                Self::prefix_matches(
-                    &ap.prompt_ids,
-                    &ap.image_hashes,
-                    ap.mtp_kv_filled,
-                    prompt_ids,
-                    image_hashes,
-                    need_mtp,
-                )
-            })
-            .map(|ap| ap.prompt_ids.len())
-            .unwrap_or(0);
+        let matches = |c: &CachedPrefix| {
+            Self::prefix_matches(&c.prompt_ids, &c.image_hashes, c.mtp_kv_filled, prompt_ids, image_hashes, need_mtp)
+        };
+        let active = self.active_prefix.as_ref().filter(|ap| matches(ap));
+        let active_len = active.map_or(0, |ap| ap.prompt_ids.len());
 
         let mut best_arch: Option<(usize, usize)> = None;
         for (idx, arch) in self.prefix_archive.iter().enumerate() {
-            if Self::prefix_matches(
-                &arch.prompt_ids,
-                &arch.image_hashes,
-                arch.mtp_kv_filled,
-                prompt_ids,
-                image_hashes,
-                need_mtp,
-            ) {
-                let len = arch.prompt_ids.len();
+            if matches(&arch.prefix) {
+                let len = arch.prefix.prompt_ids.len();
                 if best_arch.is_none_or(|(_, bl)| len > bl) {
                     best_arch = Some((idx, len));
                 }
             }
         }
 
-        if active_len > 0 && active_len >= best_arch.map_or(0, |(_, l)| l) {
-            let ap = self.active_prefix.as_ref().unwrap();
-            for (i, st) in self.gdp_states.iter().enumerate() {
-                self.stream
-                    .copy_device_range(&ap.gdp_snap.conv_q[i], 0, &st.conv_q, 0, st.conv_q.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&ap.gdp_snap.conv_k[i], 0, &st.conv_k, 0, st.conv_k.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&ap.gdp_snap.conv_v[i], 0, &st.conv_v, 0, st.conv_v.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&ap.gdp_snap.ssm[i], 0, &st.ssm, 0, st.ssm.len())
-                    .map_err(|e| e.to_string())?;
-            }
-            self.stream
-                .copy_device_range(&ap.last_target_h, 0, &self.scratch.last_target_h, 0, self.cfg.dim)
-                .map_err(|e| e.to_string())?;
+        if let Some(ap) = active
+            && active_len >= best_arch.map_or(0, |(_, l)| l)
+        {
+            self.restore_gdp_prefix(ap)?;
             self.seq_len = active_len;
             return Ok(active_len);
         }
@@ -5043,42 +3818,14 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             let arch = self.prefix_archive.remove(arch_idx);
             self.prefix_archive_bytes = self.prefix_archive_bytes.saturating_sub(arch.vram_bytes);
             self.archive_current_active_prefix()?;
-            for (i, st) in self.dsa_states.iter().enumerate() {
-                self.stream
-                    .copy_device_range(&arch.dsa_kv[i], 0, &st.kv_cache, 0, arch.dsa_kv[i].len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&arch.dsa_idx_k[i], 0, &st.idx_k_cache, 0, arch.dsa_idx_k[i].len())
-                    .map_err(|e| e.to_string())?;
+            for (st, cached) in self.dsa_states.iter().zip(&arch.dsa) {
+                cached.copy_prefix_to(&self.stream, st, arch_len)?;
             }
-            if let (Some(mst), Some(mkv), Some(mik)) =
-                (&self.mtp_dsa_state, &arch.mtp_kv, &arch.mtp_idx_k)
-            {
-                self.stream
-                    .copy_device_range(mkv, 0, &mst.kv_cache, 0, mkv.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(mik, 0, &mst.idx_k_cache, 0, mik.len())
-                    .map_err(|e| e.to_string())?;
+            if let (Some(mst), Some(cached)) = (&self.mtp_dsa_state, &arch.mtp_dsa) {
+                cached.copy_prefix_to(&self.stream, mst, arch_len)?;
             }
-            for (i, st) in self.gdp_states.iter().enumerate() {
-                self.stream
-                    .copy_device_range(&arch.gdp_snap.conv_q[i], 0, &st.conv_q, 0, st.conv_q.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&arch.gdp_snap.conv_k[i], 0, &st.conv_k, 0, st.conv_k.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&arch.gdp_snap.conv_v[i], 0, &st.conv_v, 0, st.conv_v.len())
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_device_range(&arch.gdp_snap.ssm[i], 0, &st.ssm, 0, st.ssm.len())
-                    .map_err(|e| e.to_string())?;
-            }
-            self.stream
-                .copy_device_range(&arch.last_target_h, 0, &self.scratch.last_target_h, 0, self.cfg.dim)
-                .map_err(|e| e.to_string())?;
-            self.snapshot_active_prefix(&arch.prompt_ids, &arch.image_hashes, arch.mtp_kv_filled)?;
+            self.restore_gdp_prefix(&arch.prefix)?;
+            self.snapshot_active_prefix(&arch.prefix.prompt_ids, &arch.prefix.image_hashes, arch.prefix.mtp_kv_filled)?;
             self.seq_len = arch_len;
             return Ok(arch_len);
         }
@@ -5209,7 +3956,6 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     prefix_cached_tokens,
                     &vis_pos_map,
                     &all_vis_emb,
-                    false,
                 )?;
                 self.run_mtp_kv_fill(prefix_cached_tokens - 1, 1)?;
             }
@@ -5223,7 +3969,6 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                     pos,
                     &vis_pos_map,
                     &all_vis_emb,
-                    false,
                 )?;
                 let use_deep = pos >= DEEP_TOPK_MIN_POS;
                 // Only need all m hidden states if MTP will consume them for this chunk!
@@ -5248,7 +3993,6 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                             pos + 1,
                             &vis_pos_map,
                             &all_vis_emb,
-                            false,
                         )?;
                         self.run_mtp_kv_fill(pos, chunk - 1)?;
                     }
@@ -5258,7 +4002,6 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                         pos + 1,
                         &vis_pos_map,
                         &all_vis_emb,
-                        false,
                     )?;
                     self.run_mtp_kv_fill(pos, chunk)?;
                 }
@@ -5274,103 +4017,49 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             .map_err(|e| e.to_string())?;
 
         let mut rng = req.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let first_tok = self.compute_logits_and_sample(
-            0,
-            1,
-            req.temperature,
-            req.top_p,
-            req.min_p,
-            &mut rng,
-        )?[0];
+        let greedy = req.temperature <= 0.0;
+        self.enqueue_logits_from_zero(1, greedy)?;
+        let (_, first_tok) = self.read_tokens(&[], req, &mut rng)?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         // 3. Decode loop (with lossless EAGLE-style MTP for BOTH T=0 and T>0 + thinking-budget guard)
         let t_decode = Instant::now();
-        let mut emitted = Vec::with_capacity(req.max_tokens);
-        let mut finish_reason = "length".to_owned();
+        let mut completion = Completion {
+            tokens: Vec::with_capacity(req.max_tokens),
+            finish_reason: "length".to_owned(),
+            max_tokens: req.max_tokens,
+            eos_ids: &[TOK_EOS],
+            think_open_id: Some(TOK_THINK),
+            think_close_id: Some(TOK_THINK_END),
+            think_cap: resolve_thinking_budget(
+                req.max_tokens,
+                req.thinking_budget,
+                req.thinking_answer_reserve,
+            ),
+            think_tokens: 0,
+            in_think: false,
+        };
         let mut mtp_accepted = 0usize;
         let mut mtp_proposed = 0usize;
 
-        let effective_think_cap = resolve_thinking_budget(
-            req.max_tokens,
-            req.thinking_budget,
-            req.thinking_answer_reserve,
-        );
-        let mut in_think = false;
-        let mut think_tokens = 0usize;
-
-        let mut emit_one = |tok: i32,
-                            emitted: &mut Vec<i32>,
-                            in_think: &mut bool,
-                            think_tokens: &mut usize,
-                            finish: &mut String|
-         -> (i32, bool) {
-            let mut actual = tok;
-            if *in_think {
-                *think_tokens += 1;
-                if let Some(cap) = effective_think_cap
-                    && *think_tokens >= cap
-                    && actual != TOK_THINK_END
-                {
-                    actual = TOK_THINK_END;
-                }
-            }
-            if actual == TOK_THINK {
-                *in_think = true;
-            } else if actual == TOK_THINK_END {
-                *in_think = false;
-            }
-            if actual == TOK_EOS {
-                *finish = "stop".to_owned();
-                return (actual, false);
-            }
-            emitted.push(actual);
-            if !on_token(actual) {
-                *finish = "cancelled".to_owned();
-                return (actual, false);
-            }
-            (actual, emitted.len() < req.max_tokens)
-        };
-
-        let (mut cur_tok, keep_going_first) =
-            emit_one(first_tok, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason);
-        if !keep_going_first {
-            let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-            return Ok((
-                emitted,
-                GenerateStats {
-                    prompt_tokens: total_p,
-                    generated_tokens: if finish_reason == "stop" { 0 } else { 1 },
-                    prefill_ms,
-                    decode_ms,
-                    decode_tok_s: 0.0,
-                    mtp_accepted: 0,
-                    mtp_proposed: 0,
-                    prefix_cached_tokens,
-                    finish_reason,
-                },
-            ));
-        }
+        let (mut cur_tok, keep_going_first) = completion.push(first_tok, &mut on_token);
 
         // Phase 5A: Rows 0..total_p-2 of MTP KV cache are ALREADY populated during prefill!
         // Generating draft_0 is now a single m=1 CUDA-graphed MTP step (~0.9 ms vs 138 ms!)
         let use_graph = req.use_cuda_graphs;
         let mut next_draft0: Option<i32> = None;
-        if can_mtp {
+        if can_mtp && keep_going_first {
             let d0 = self.run_mtp_step_and_sample(total_p - 1, &[cur_tok], use_graph)?;
             next_draft0 = Some(d0);
         }
 
-        while emitted.len() < req.max_tokens {
-            let near_think_cap = in_think
-                && effective_think_cap
-                    .is_some_and(|cap| think_tokens + eff_mtp_steps + 1 >= cap);
+        while keep_going_first && completion.tokens.len() < req.max_tokens {
             if can_mtp
-                && !near_think_cap
-                && req.max_tokens - emitted.len() >= 2
+                && !completion.near_think_cap(eff_mtp_steps + 1)
+                && req.max_tokens - completion.tokens.len() >= 2
                 && let Some(d0) = next_draft0.take()
             {
-                let k = eff_mtp_steps.min(req.max_tokens - emitted.len() - 1);
+                let k = eff_mtp_steps.min(req.max_tokens - completion.tokens.len() - 1);
                 let mut drafts = Vec::with_capacity(k);
                 drafts.push(d0);
                 for step in 1..k {
@@ -5388,29 +4077,8 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 verify_in.extend_from_slice(&drafts);
                 let base_pos = self.seq_len;
 
-                let (accepted, bonus) = if req.temperature <= 0.0 {
-                    let verified = self.run_verify_step(base_pos, &verify_in, use_graph)?;
-                    let mut acc = 0usize;
-                    for i in 0..k {
-                        if verified[i] == drafts[i] {
-                            acc += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    (acc, verified[acc])
-                } else {
-                    self.run_verify_step_sampled(
-                        base_pos,
-                        &verify_in,
-                        &drafts,
-                        req.temperature,
-                        req.top_p,
-                        req.min_p,
-                        &mut rng,
-                        use_graph,
-                    )?
-                };
+                self.run_target_step(base_pos, &verify_in, greedy, use_graph)?;
+                let (accepted, bonus) = self.read_tokens(&drafts, req, &mut rng)?;
                 mtp_accepted += accepted;
 
                 // Emit accepted drafts, checking for thinking-budget rewrites inside the batch!
@@ -5418,8 +4086,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 let mut rewritten_at: Option<usize> = None;
                 let mut mtp_next = Vec::with_capacity(accepted + 1);
                 for (i, &t) in drafts[..accepted].iter().enumerate() {
-                    let (actual, cont) =
-                        emit_one(t, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason);
+                    let (actual, cont) = completion.push(t, &mut on_token);
                     mtp_next.push(actual);
                     if actual != t {
                         // Thinking-budget cap rewrote accepted draft i: truncate here, restore GDP slot i,
@@ -5453,8 +4120,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 if !keep_going {
                     break;
                 }
-                let (actual_bonus, cont_bonus) =
-                    emit_one(bonus, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason);
+                let (actual_bonus, cont_bonus) = completion.push(bonus, &mut on_token);
                 cur_tok = actual_bonus;
                 mtp_next.push(actual_bonus);
                 if !cont_bonus {
@@ -5465,23 +4131,10 @@ impl<'ctx> NemoChonkEngine<'ctx> {
                 next_draft0 = Some(next_d0);
             } else {
                 let base_pos = self.seq_len;
-                let next_tok = self.run_decode_m1(
-                    base_pos,
-                    cur_tok,
-                    req.temperature,
-                    req.top_p,
-                    req.min_p,
-                    &mut rng,
-                    use_graph,
-                )?;
+                self.run_target_step(base_pos, &[cur_tok], greedy, use_graph)?;
+                let (_, next_tok) = self.read_tokens(&[], req, &mut rng)?;
                 self.seq_len += 1;
-                let (actual, cont) = emit_one(
-                    next_tok,
-                    &mut emitted,
-                    &mut in_think,
-                    &mut think_tokens,
-                    &mut finish_reason,
-                );
+                let (actual, cont) = completion.push(next_tok, &mut on_token);
                 cur_tok = actual;
                 if !cont {
                     break;
@@ -5494,27 +4147,96 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         }
 
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-        let gen_n = emitted.len();
-        let decode_tok_s = if decode_ms > 0.0 && gen_n > 1 {
-            (gen_n - 1) as f64 / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
+        let generated_tokens = completion.tokens.len();
         Ok((
-            emitted,
+            completion.tokens,
             GenerateStats {
                 prompt_tokens: total_p,
-                generated_tokens: gen_n,
+                generated_tokens,
                 prefill_ms,
                 decode_ms,
-                decode_tok_s,
+                decode_tok_s: decode_tok_s(generated_tokens, decode_ms),
                 mtp_accepted,
                 mtp_proposed,
                 prefix_cached_tokens,
-                finish_reason,
+                finish_reason: completion.finish_reason,
             },
         ))
     }
+}
+
+/// Block size of the wide-residual write kernels.
+fn wide_threads(d: usize) -> u32 {
+    if d == 3072 { 384 } else { 256 }
+}
+
+/// Expands row-major W8A16 weights to BF16.
+fn launch_w8_dequant<'ctx>(
+    stream: &Stream<'ctx>,
+    k: &NemoChonkKernels<'ctx>,
+    weight: &DeviceBuffer<'ctx, u8>,
+    scales: &DeviceBuffer<'ctx, f32>,
+    out: &DeviceBuffer<'ctx, u16>,
+    rows: u32,
+    cols: u32,
+) -> Result<(), String> {
+    stream
+        .launch(
+            &k.w8_dequant_bf16,
+            LaunchConfig::new([(cols >> 3).div_ceil(256), rows, 1], [256, 1, 1], 0),
+            &[
+                weight.as_arg(),
+                scales.as_arg(),
+                out.as_arg(),
+                KernelArg::from(rows as i32),
+                KernelArg::from(cols as i32),
+            ],
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// RMSNorm over `m` rows of width `d`.
+pub(super) fn launch_rmsnorm<'ctx>(
+    stream: &Stream<'ctx>,
+    k: &NemoChonkKernels<'ctx>,
+    x: &DeviceBuffer<'ctx, u16>,
+    w: &DeviceBuffer<'ctx, u16>,
+    out: &DeviceBuffer<'ctx, u16>,
+    m: usize,
+    d: usize,
+    eps: f32,
+) -> Result<(), String> {
+    stream
+        .launch(
+            &k.rmsnorm_bf16,
+            LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
+            &[
+                x.as_arg(),
+                w.as_arg(),
+                out.as_arg(),
+                KernelArg::from(m as i32),
+                KernelArg::from(d as i32),
+                KernelArg::from(eps),
+            ],
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// `acc += x` over the first `elems` values.
+pub(super) fn launch_add_to<'ctx>(
+    stream: &Stream<'ctx>,
+    k: &NemoChonkKernels<'ctx>,
+    acc: &DeviceBuffer<'ctx, u16>,
+    x: &DeviceBuffer<'ctx, u16>,
+    elems: usize,
+) -> Result<(), String> {
+    stream
+        .launch(
+            &k.add_bf16,
+            LaunchConfig::one_dimensional((elems as u32).div_ceil(256), 256),
+            &[acc.as_arg(), x.as_arg(), acc.as_arg(), KernelArg::from(elems as i64)],
+        )
+        .map_err(|e| e.to_string())
 }
 
 pub fn resolve_thinking_budget(
@@ -5528,6 +4250,18 @@ pub fn resolve_thinking_budget(
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
+    }
+}
+
+/// Compares target tokens (`token_at(row)`, asked in order) with `drafts`: how many match, and the first token that does not.
+fn accept_drafts(drafts: &[i32], mut token_at: impl FnMut(usize) -> i32) -> (usize, i32) {
+    let mut accepted = 0;
+    loop {
+        let tok = token_at(accepted);
+        if drafts.get(accepted) != Some(&tok) {
+            return (accepted, tok);
+        }
+        accepted += 1;
     }
 }
 
@@ -5631,34 +4365,7 @@ pub fn sample_bf16(
     if probs.is_empty() || sum <= 0.0 {
         return find_argmax();
     }
-    if top_p < 1.0 {
-        probs.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut cum = 0.0f32;
-        let mut keep = probs.len();
-        for (idx, &(_, p)) in probs.iter().enumerate() {
-            cum += p / sum;
-            if cum >= top_p {
-                keep = idx + 1;
-                break;
-            }
-        }
-        probs.truncate(keep);
-        sum = probs.iter().map(|x| x.1).sum();
-    }
-    *rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *rng_state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    let u = ((z >> 11) as f64 / ((1u64 << 53) as f64)) as f32 * sum;
-    let mut acc = 0.0f32;
-    for &(id, p) in probs.iter() {
-        acc += p;
-        if acc >= u {
-            return id as i32;
-        }
-    }
-    probs.last().map(|x| x.0 as i32).unwrap_or_else(find_argmax)
+    pick_token(probs, sum, top_p, rng_state)
 }
 
 pub fn sample_logits_f32(
@@ -5695,6 +4402,11 @@ pub fn sample_logits_f32(
     if probs.is_empty() || sum <= 0.0 {
         return argmax as i32;
     }
+    pick_token(&mut probs, sum, top_p, rng_state)
+}
+
+/// Nucleus cut, then one draw from the non-empty `(token, weight)` list whose weights add up to `sum`.
+fn pick_token(probs: &mut Vec<(usize, f32)>, mut sum: f32, top_p: f32, rng_state: &mut u64) -> i32 {
     if top_p < 1.0 {
         probs.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut cum = 0.0f32;
@@ -5717,13 +4429,13 @@ pub fn sample_logits_f32(
     z ^= z >> 31;
     let u = ((z >> 11) as f64 / ((1u64 << 53) as f64)) as f32 * sum;
     let mut acc = 0.0f32;
-    for &(id, p) in &probs {
+    for &(id, p) in probs.iter() {
         acc += p;
         if acc >= u {
             return id as i32;
         }
     }
-    probs.last().map(|x| x.0 as i32).unwrap_or(argmax as i32)
+    probs[probs.len() - 1].0 as i32
 }
 
 #[cfg(test)]

@@ -4,11 +4,14 @@ import ctypes
 import importlib.util
 import os
 from pathlib import Path
-import subprocess
 import sys
 import unittest
 
 import numpy as np
+
+from _triton_fixtures import (
+    Buffer, bf16_round, cuda_tensor, from_bf16, patch_interpreter_bf16_dot, run_script, to_bf16,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TRITON = importlib.util.find_spec("triton") is not None
@@ -17,14 +20,7 @@ HAS_TRITON = importlib.util.find_spec("triton") is not None
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
 class DenseKernelInterpreterTest(unittest.TestCase):
     def test_gemv_variants_match_reference_at_real_shapes(self):
-        result = subprocess.run(
-            [sys.executable, __file__],
-            env={**os.environ, "TRITON_INTERPRET": "1"},
-            capture_output=True,
-            text=True,
-            timeout=1800,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        run_script(__file__)
 
 
 def patch_interpreter_vector_load():
@@ -52,52 +48,15 @@ def patch_interpreter_vector_load():
     interpreter.InterpreterBuilder.create_inline_asm = create_inline_asm
 
 
-def patch_interpreter_bf16_dot():
-    """Triton 3.7.1's interpreter hands BF16 dot operands to numpy as raw
-    uint16 bits; widen them to float32 (exact) so the interpreter
-    computes what the GPU MMA does with FP32 accumulation. Same patch as
-    tests/test_qsa_kernels.py; it touches only create_dot, so the GEMV
-    vector-load patch above is unaffected."""
-    from triton.runtime import interpreter
-
-    original = interpreter.InterpreterBuilder.create_dot
-
-    def widen_bits(bits):
-        return (bits.astype(np.uint32) << 16).view(np.float32)
-
-    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
-        def widen(handle):
-            if handle.dtype.scalar == interpreter.tl.bfloat16:
-                return interpreter.TensorHandle(widen_bits(handle.data), interpreter.tl.float32)
-            return handle
-
-        return original(self, widen(a), widen(b), d, input_precision, max_num_imprecise_acc)
-
-    interpreter.InterpreterBuilder.create_dot = create_dot
-
-
 def run_checks(gpu=False):
     if not gpu:
         patch_interpreter_vector_load()
         patch_interpreter_bf16_dot()
     sys.path.insert(0, str(ROOT))
-    sys.path.insert(0, str(ROOT / "tests"))
     from kernels.layer0 import dense
-    from test_moe_kernels import Buffer, bf16_round, from_bf16, to_bf16
-
-    Buffer.NAMES[np.dtype(np.int8)] = "int8"
 
     def device_arrays(arrays):
-        if not gpu:
-            return [Buffer(array) for array in arrays]
-        import torch
-
-        def device(array):
-            if array.dtype == np.uint16:
-                return torch.from_numpy(array.view(np.int16)).view(torch.bfloat16).cuda()
-            return torch.from_numpy(array).cuda()
-
-        return [device(array) for array in arrays]
+        return [cuda_tensor(array) if gpu else Buffer(array) for array in arrays]
 
     def copy_back(tensor, array):
         if gpu:
@@ -123,6 +82,41 @@ def run_checks(gpu=False):
         )
         print(f"PASS {label}", flush=True)
 
+    def check_w8a16(label, rng, kernel, x, activations, n):
+        m, k = activations.shape
+        weight = rng.integers(-128, 128, (n, k), dtype=np.int8)
+        scales = rng.uniform(0.001, 0.01, n).astype(np.float32)
+        out = np.full((m, n), 0x7E7E, dtype=np.uint16)
+        launch(
+            kernel,
+            (n // 32,),
+            [x, weight, scales, out],
+            3,
+            M=m,
+            N=n,
+            K=k,
+            BLOCK_N=32,
+            BLOCK_K=128,
+        )
+        expected = bf16_round((activations @ weight.astype(np.float32).T) * scales)
+        check_close(label, out, expected)
+
+    def reduce_splits(label, partials):
+        splits, m, n = partials.shape
+        assert np.isfinite(partials).all(), f"{label}: unwritten partials"
+        out = np.full((m, n), 0x7E7E, dtype=np.uint16)
+        launch(
+            dense.bf16_gemv_reduce_kernel,
+            ((m * n + 255) // 256,),
+            [partials, out],
+            1,
+            M=m,
+            N=n,
+            BLOCK_OUT=256,
+            SPLIT_K=splits,
+        )
+        return out
+
     def check_splitk(label, x, w, m, n, k, narrow):
         block_n, splits = (16, 8) if narrow else (32, 5)
         partials = np.full((splits, m, n), np.nan, dtype=np.float32)
@@ -138,20 +132,8 @@ def run_checks(gpu=False):
             BLOCK_K=128,
             SPLIT_K=splits,
         )
-        assert np.isfinite(partials).all(), f"{label}: unwritten partials"
-        out = np.full((m, n), 0x7E7E, dtype=np.uint16)
-        launch(
-            dense.bf16_gemv_reduce_kernel,
-            ((m * n + 255) // 256,),
-            [partials, out],
-            1,
-            M=m,
-            N=n,
-            BLOCK_OUT=256,
-            SPLIT_K=splits,
-        )
         expected = bf16_round(from_bf16(x) @ from_bf16(w).T)
-        check_close(label, out, expected)
+        check_close(label, reduce_splits(label, partials), expected)
 
     def check_small_gemm(label, x, w, m, n, k):
         # Unit RRR small-M split-K GEMM plus the shared deterministic
@@ -174,19 +156,7 @@ def run_checks(gpu=False):
                 BLOCK_K=64,
                 SPLIT_K=8,
             )
-            assert np.isfinite(partials).all(), f"{label}: unwritten partials"
-            out = np.full((m, n), 0x7E7E, dtype=np.uint16)
-            launch(
-                dense.bf16_gemv_reduce_kernel,
-                ((m * n + 255) // 256,),
-                [partials, out],
-                1,
-                M=m,
-                N=n,
-                BLOCK_OUT=256,
-                SPLIT_K=8,
-            )
-            outs.append(out.copy())
+            outs.append(reduce_splits(label, partials))
         np.testing.assert_array_equal(outs[0], outs[1], err_msg=f"{label}: nondeterministic")
         expected = bf16_round(from_bf16(x) @ from_bf16(w).T)
         check_close(label, outs[0], expected)
@@ -195,61 +165,15 @@ def run_checks(gpu=False):
         rng = np.random.default_rng(20261102 + m)
         x = to_bf16(rng.normal(0, 0.2, (m, 2560)).astype(np.float32))
 
-        w8 = rng.integers(-128, 128, (16384, 2560), dtype=np.int8)
-        scales = rng.uniform(0.001, 0.01, 16384).astype(np.float32)
-        out = np.full((m, 16384), 0x7E7E, dtype=np.uint16)
-        launch(
-            dense.w8a16_gemv_kernel,
-            (512,),
-            [x, w8, scales, out],
-            3,
-            M=m,
-            N=16384,
-            K=2560,
-            BLOCK_N=32,
-            BLOCK_K=128,
-        )
-        expected = bf16_round((from_bf16(x) @ w8.astype(np.float32).T) * scales)
-        check_close(f"w8a16_qkvz/m{m}", out, expected)
+        check_w8a16(f"w8a16_qkvz/m{m}", rng, dense.w8a16_gemv_kernel, x, from_bf16(x), 16384)
 
         # Shared-expert shapes (Unit WW): gate_up through the plain GEMV and
         # down through the silu-fused GEMV (x rows are gate||up).
-        gate_w = rng.integers(-128, 128, (1280, 2560), dtype=np.int8)
-        gate_s = rng.uniform(0.001, 0.01, 1280).astype(np.float32)
-        gate_out = np.full((m, 1280), 0x7E7E, dtype=np.uint16)
-        launch(
-            dense.w8a16_gemv_kernel,
-            (40,),
-            [x, gate_w, gate_s, gate_out],
-            3,
-            M=m,
-            N=1280,
-            K=2560,
-            BLOCK_N=32,
-            BLOCK_K=128,
-        )
-        expected = bf16_round((from_bf16(x) @ gate_w.astype(np.float32).T) * gate_s)
-        check_close(f"w8a16_shared_gate_up/m{m}", gate_out, expected)
-
+        check_w8a16(f"w8a16_shared_gate_up/m{m}", rng, dense.w8a16_gemv_kernel, x, from_bf16(x), 1280)
         gate_up = to_bf16(rng.normal(0, 0.5, (m, 1280)).astype(np.float32))
-        down_w = rng.integers(-128, 128, (2560, 640), dtype=np.int8)
-        down_s = rng.uniform(0.001, 0.01, 2560).astype(np.float32)
-        down_out = np.full((m, 2560), 0x7E7E, dtype=np.uint16)
-        launch(
-            dense.w8a16_gemv_silu_kernel,
-            (80,),
-            [gate_up, down_w, down_s, down_out],
-            3,
-            M=m,
-            N=2560,
-            K=640,
-            BLOCK_N=32,
-            BLOCK_K=128,
-        )
         gate, up = np.split(from_bf16(gate_up), 2, axis=1)
         hidden = bf16_round(gate / (1.0 + np.exp(-gate)) * up)
-        expected = bf16_round((hidden @ down_w.astype(np.float32).T) * down_s)
-        check_close(f"w8a16_shared_down_silu/m{m}", down_out, expected)
+        check_w8a16(f"w8a16_shared_down_silu/m{m}", rng, dense.w8a16_gemv_silu_kernel, gate_up, hidden, 2560)
 
         ba = to_bf16(rng.normal(0, 0.02, (96, 2560)).astype(np.float32))
         check_splitk(f"bf16_ba/m{m}", x, ba, m, 96, 2560, True)

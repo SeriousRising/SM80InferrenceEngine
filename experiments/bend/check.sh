@@ -26,7 +26,6 @@ gzip -dc "$repo/experiments/bend/admission_cases.txt.gz" | cmp "$output/admissio
 "$bend" "$repo/experiments/bend/scheduler.bend" -o "$output/scheduler.mjs"
 "$bend" "$repo/experiments/bend/policy.bend" -o "$output/policy.mjs"
 "$bend" "$repo/experiments/bend/lifecycle.bend" -o "$output/lifecycle.mjs"
-cmp "$output/policy.mjs" "$repo/runtime/bend/policy.mjs"
 node "$repo/experiments/bend/check.mjs" "$output/scheduler.mjs"
 node "$repo/experiments/bend/check_policy.mjs" "$output/policy.mjs" \
   "$output/admission_cases.txt"
@@ -39,9 +38,6 @@ export BENDTT=${BENDTT:-"$repo/.local/bendtt"}
 "$bend" "$repo/experiments/bend/LIFECYCLE_PROOF.bend" --verdict
 "$bend" "$repo/experiments/bend/scheduler.bend" -o "$output/scheduler.c"
 "$bend" "$repo/experiments/bend/policy.bend" -o "$output/policy.c"
-"$bend" "$repo/experiments/bend/bridge.bend" -o "$output/policy_bridge.raw.c"
-python3 "$repo/experiments/bend/generate_bridge.py" --check "$output/policy_bridge.raw.c"
-printf 'Committed Bend runtime artifacts are current.\n'
 "$lean/bin/clang" -isystem "$lean/include/clang" -std=c11 -O3 \
   "$output/scheduler.c" -lpthread -lm -o "$output/scheduler"
 "$lean/bin/clang" -isystem "$lean/include/clang" -std=c11 -O3 \

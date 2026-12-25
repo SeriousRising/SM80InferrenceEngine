@@ -16,10 +16,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
+use crate::cuda::{Context, Function, KernelArg, Stream};
 
+use super::cuda_pack::{
+    check_entry_symbol, constexpr, find_kernel, has_arguments, launch_config, load_functions,
+    read_native_manifest, require_kernels, require_kernels_for,
+};
 use super::grid::Grid;
-use super::manifest::{KernelManifest, KernelSpec};
+use super::manifest::{KernelSpec, verify_cubins};
 use super::{ExecutorError, QwenModelSpec};
 
 pub(crate) const WY_PREP_KERNEL: &str = "gdn_chunk64_wy_prep_cuda";
@@ -72,7 +76,7 @@ const WY_PREP_V5_ARGS: &[(&str, &str)] = &[
     ("T", "i64"),
 ];
 
-const STATE_SCAN_ARGS: &[(&str, &str)] = &[
+const STATE_SCAN_ARGS: [(&str, &str); 13] = [
     ("q", "*fp32"),
     ("k", "*fp32"),
     ("w", "*bf16"),
@@ -88,21 +92,12 @@ const STATE_SCAN_ARGS: &[(&str, &str)] = &[
     ("T", "i64"),
 ];
 
-const STATE_SCAN_V4_ARGS: &[(&str, &str)] = &[
-    ("q", "*bf16"),
-    ("k", "*fp32"),
-    ("w", "*bf16"),
-    ("u", "*bf16"),
-    ("g_cum", "*fp32"),
-    ("o", "*bf16"),
-    ("h0", "*fp32"),
-    ("ht", "*fp32"),
-    ("cu_seqlens", "*i32"),
-    ("ssm_state_indices", "*i32"),
-    ("num_accepted_tokens", "*i32"),
-    ("N", "i64"),
-    ("T", "i64"),
-];
+/// `STATE_SCAN_ARGS` with `q` in BF16.
+const STATE_SCAN_V4_ARGS: [(&str, &str); 13] = {
+    let mut args = STATE_SCAN_ARGS;
+    args[0].1 = "*bf16";
+    args
+};
 
 const STATE_SCAN_V5_ARGS: &[(&str, &str)] = &[
     ("q", "*bf16"),
@@ -121,7 +116,7 @@ const STATE_SCAN_V5_ARGS: &[(&str, &str)] = &[
     ("T", "i64"),
 ];
 
-const CONV_PREPARE_BA_PREFILL_ARGS: &[(&str, &str)] = &[
+const CONV_PREPARE_BA_PREFILL_ARGS: [(&str, &str); 22] = [
     ("x_ptr", "*bf16"),
     ("w_ptr", "*bf16"),
     ("conv_state_ptr", "*bf16"),
@@ -146,30 +141,12 @@ const CONV_PREPARE_BA_PREFILL_ARGS: &[(&str, &str)] = &[
     ("stride_o_token", "i64"),
 ];
 
-const CONV_PREPARE_BA_PREFILL_V4_ARGS: &[(&str, &str)] = &[
-    ("x_ptr", "*bf16"),
-    ("w_ptr", "*bf16"),
-    ("conv_state_ptr", "*bf16"),
-    ("conv_state_indices_ptr", "*i32"),
-    ("num_accepted_tokens_ptr", "*i32"),
-    ("query_start_loc_ptr", "*i32"),
-    ("o_ptr", "*bf16"),
-    ("q_ptr", "*bf16"),
-    ("k_ptr", "*fp32"),
-    ("v_ptr", "*bf16"),
-    ("A_log_ptr", "*fp32"),
-    ("ba_ptr", "*bf16"),
-    ("dt_bias_ptr", "*bf16"),
-    ("decay_ptr", "*fp32"),
-    ("beta_ptr", "*fp32"),
-    ("scale", "fp32"),
-    ("softplus_beta", "fp32"),
-    ("softplus_threshold", "fp32"),
-    ("batch", "i32"),
-    ("num_cache_lines", "i32"),
-    ("stride_x_token", "i64"),
-    ("stride_o_token", "i64"),
-];
+/// `CONV_PREPARE_BA_PREFILL_ARGS` with `q_ptr` in BF16.
+const CONV_PREPARE_BA_PREFILL_V4_ARGS: [(&str, &str); 22] = {
+    let mut args = CONV_PREPARE_BA_PREFILL_ARGS;
+    args[7].1 = "*bf16";
+    args
+};
 
 pub(crate) struct GdnChunkCudaBackend<'ctx> {
     model: QwenModelSpec,
@@ -179,11 +156,6 @@ pub(crate) struct GdnChunkCudaBackend<'ctx> {
 
 impl<'ctx> GdnChunkCudaBackend<'ctx> {
     /// Device scratch bytes (`w` and `u` in BF16, `g_cum` in FP32) required by `gdn_chunk_cuda`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const fn workspace_bytes(flat_rows: usize) -> usize {
-        Self::workspace_bytes_for(QwenModelSpec::QWEN38_FLASH_NEXT, flat_rows)
-    }
-
     pub(crate) const fn workspace_bytes_for(model: QwenModelSpec, flat_rows: usize) -> usize {
         flat_rows
             * (model.gdn_num_v_heads * (model.gdn_k_dim + model.gdn_v_dim) * size_of::<u16>()
@@ -194,11 +166,6 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
     /// allocated ONLY when `--gdn-prefill-chunk-v5` is enabled (`0 B` when off).
     pub(crate) const fn v5_p_workspace_bytes_for(model: QwenModelSpec, flat_rows: usize) -> usize {
         flat_rows * model.gdn_num_v_heads * GDN_CHUNK_SIZE as usize * size_of::<u16>()
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const fn workspace_bytes_with_v5(flat_rows: usize, v5: bool) -> usize {
-        Self::workspace_bytes_with_v5_for(QwenModelSpec::QWEN38_FLASH_NEXT, flat_rows, v5)
     }
 
     pub(crate) const fn workspace_bytes_with_v5_for(
@@ -214,71 +181,27 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
             }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn load(
-        ctx: &'ctx Context,
-        directory: &Path,
-        require_conv_prepare_prefill: bool,
-    ) -> Result<Self, ExecutorError> {
-        Self::load_with_spec(
-            ctx,
-            directory,
-            require_conv_prepare_prefill,
-            QwenModelSpec::QWEN38_FLASH_NEXT,
-        )
-    }
-
     pub fn load_with_spec(
         ctx: &'ctx Context,
         directory: &Path,
         require_conv_prepare_prefill: bool,
         model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
-        let path = directory.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let manifest = KernelManifest::parse_any(&text)?;
-        manifest.validate_device(&ctx.device_info())?;
-        if !manifest.is_native_cuda() {
-            return Err(ExecutorError::Manifest(
-                "gdn_chunk_cuda kernel set must use format sm80-cuda-kernels/v1".to_owned(),
-            ));
-        }
+        let manifest = read_native_manifest(ctx, directory, "gdn_chunk_cuda")?;
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
             validate_spec(&spec, &model)?;
-            if specs.insert(spec.name.clone(), spec).is_some() {
-                return Err(ExecutorError::Manifest(
-                    "gdn_chunk_cuda manifest has duplicate kernel entry".to_owned(),
-                ));
-            }
+            specs.insert(spec.name.clone(), spec);
         }
-        for name in CORE_KERNEL_NAMES {
-            if !specs.contains_key(name) {
-                return Err(ExecutorError::Manifest(format!(
-                    "gdn_chunk_cuda kernel set is missing {name}"
-                )));
-            }
-        }
-        if require_conv_prepare_prefill && !specs.contains_key(CONV_PREPARE_BA_PREFILL_KERNEL) {
-            return Err(ExecutorError::Manifest(format!(
-                "--gdn-prefill-conv-fused requires {CONV_PREPARE_BA_PREFILL_KERNEL} in \
-                 gdn_chunk_cuda kernel set (rebuild with tools/build_kernels.py --set gdn_chunk_cuda)"
-            )));
+        require_kernels(&specs, "gdn_chunk_cuda", &CORE_KERNEL_NAMES)?;
+        if require_conv_prepare_prefill {
+            let option = "--gdn-prefill-conv-fused";
+            let names = [CONV_PREPARE_BA_PREFILL_KERNEL];
+            require_kernels_for(option, &specs, "gdn_chunk_cuda", &names)?;
         }
 
-        let mut functions = HashMap::new();
-        let images = super::manifest::verify_cubins(directory, specs.values())?;
-        let mut modules = HashMap::new();
-        for spec in specs.values() {
-            if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
-            }
-            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-            functions.insert(spec.name.clone(), function);
-        }
+        let images = verify_cubins(directory, specs.values())?;
+        let functions = load_functions(ctx, &images, specs.values())?;
         Ok(Self {
             model,
             specs,
@@ -305,76 +228,24 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
                 .contains_key(CONV_PREPARE_BA_PREFILL_V5_KERNEL)
     }
 
+    /// Launches one of the three `gdn_conv_prepare_ba_prefill*` kernels.
     pub fn launch_conv_prepare_ba_prefill(
         &self,
         stream: &Stream<'ctx>,
-        batch: u32,
-        tokens: u32,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        self.launch_conv_prepare_named(CONV_PREPARE_BA_PREFILL_KERNEL, stream, batch, tokens, args)
-    }
-
-    pub fn launch_conv_prepare_ba_prefill_v4(
-        &self,
-        stream: &Stream<'ctx>,
-        batch: u32,
-        tokens: u32,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        self.launch_conv_prepare_named(
-            CONV_PREPARE_BA_PREFILL_V4_KERNEL,
-            stream,
-            batch,
-            tokens,
-            args,
-        )
-    }
-
-    pub fn launch_conv_prepare_ba_prefill_v5(
-        &self,
-        stream: &Stream<'ctx>,
-        batch: u32,
-        tokens: u32,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        self.launch_conv_prepare_named(
-            CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-            stream,
-            batch,
-            tokens,
-            args,
-        )
-    }
-
-    fn launch_conv_prepare_named(
-        &self,
         name: &str,
-        stream: &Stream<'ctx>,
         batch: u32,
         tokens: u32,
         args: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
-        if batch == 0 || tokens == 0 {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "{name} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
-            )));
-        }
+        check_work(name, batch, tokens)?;
         debug_assert_eq!(args.len(), CONV_PREPARE_BA_PREFILL_ARGS.len());
-        let spec = self.specs.get(name).ok_or_else(|| {
-            ExecutorError::Manifest(format!("gdn_chunk_cuda kernel set is missing {name}"))
-        })?;
-        let function = self.functions.get(name).ok_or_else(|| {
-            ExecutorError::Manifest(format!("gdn_chunk_cuda kernel set is missing {name}"))
-        })?;
         let max_tiles = tokens.div_ceil(GDN_CHUNK_SIZE);
-        let config = LaunchConfig::new(
+        self.launch(
+            stream,
+            name,
             [max_tiles, batch * self.model.gdn_conv_chunks(), 1],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        );
-        stream.launch(function, config, args)?;
-        Ok(())
+            args,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -394,21 +265,12 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         batch: u32,
         tokens: u32,
     ) -> Result<(), ExecutorError> {
-        if batch == 0 || tokens == 0 {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "{WY_PREP_KERNEL} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
-            )));
-        }
-        let spec = &self.specs[WY_PREP_KERNEL];
+        check_work(WY_PREP_KERNEL, batch, tokens)?;
         let max_chunks = tokens.div_ceil(GDN_CHUNK_SIZE);
-        let config = LaunchConfig::new(
+        self.launch(
+            stream,
+            WY_PREP_KERNEL,
             [max_chunks, batch * self.model.gdn_num_v_heads as u32, 1],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        );
-        stream.launch(
-            &self.functions[WY_PREP_KERNEL],
-            config,
             &[
                 decay,
                 beta,
@@ -423,8 +285,7 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
                 i64::from(batch).into(),
                 i64::from(tokens).into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -446,30 +307,12 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         batch: u32,
         tokens: u32,
     ) -> Result<(), ExecutorError> {
-        if batch == 0 || tokens == 0 {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "{WY_PREP_V5_KERNEL} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
-            )));
-        }
-        let spec = self.specs.get(WY_PREP_V5_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "gdn_chunk_cuda kernel set is missing {WY_PREP_V5_KERNEL}"
-            ))
-        })?;
-        let function = self.functions.get(WY_PREP_V5_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "gdn_chunk_cuda kernel set is missing {WY_PREP_V5_KERNEL}"
-            ))
-        })?;
+        check_work(WY_PREP_V5_KERNEL, batch, tokens)?;
         let max_chunks = tokens.div_ceil(GDN_CHUNK_SIZE);
-        let config = LaunchConfig::new(
+        self.launch(
+            stream,
+            WY_PREP_V5_KERNEL,
             [max_chunks, batch * self.model.gdn_num_v_heads as u32, 1],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        );
-        stream.launch(
-            function,
-            config,
             &[
                 decay,
                 beta,
@@ -486,89 +329,15 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
                 i64::from(batch).into(),
                 i64::from(tokens).into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
+    /// Launches `gdn_chunk64_state_scan_cuda` or its v4 build.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_state_scan(
         &self,
         stream: &Stream<'ctx>,
-        q: KernelArg<'ctx, '_>,
-        k: KernelArg<'ctx, '_>,
-        w: KernelArg<'ctx, '_>,
-        u: KernelArg<'ctx, '_>,
-        g_cum: KernelArg<'ctx, '_>,
-        o: KernelArg<'ctx, '_>,
-        h0: KernelArg<'ctx, '_>,
-        ht: KernelArg<'ctx, '_>,
-        cu_seqlens: KernelArg<'ctx, '_>,
-        ssm_state_indices: KernelArg<'ctx, '_>,
-        num_accepted_tokens: KernelArg<'ctx, '_>,
-        batch: u32,
-        tokens: u32,
-    ) -> Result<(), ExecutorError> {
-        self.launch_state_scan_named(
-            STATE_SCAN_KERNEL,
-            stream,
-            q,
-            k,
-            w,
-            u,
-            g_cum,
-            o,
-            h0,
-            ht,
-            cu_seqlens,
-            ssm_state_indices,
-            num_accepted_tokens,
-            batch,
-            tokens,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_state_scan_v4(
-        &self,
-        stream: &Stream<'ctx>,
-        q: KernelArg<'ctx, '_>,
-        k: KernelArg<'ctx, '_>,
-        w: KernelArg<'ctx, '_>,
-        u: KernelArg<'ctx, '_>,
-        g_cum: KernelArg<'ctx, '_>,
-        o: KernelArg<'ctx, '_>,
-        h0: KernelArg<'ctx, '_>,
-        ht: KernelArg<'ctx, '_>,
-        cu_seqlens: KernelArg<'ctx, '_>,
-        ssm_state_indices: KernelArg<'ctx, '_>,
-        num_accepted_tokens: KernelArg<'ctx, '_>,
-        batch: u32,
-        tokens: u32,
-    ) -> Result<(), ExecutorError> {
-        self.launch_state_scan_named(
-            STATE_SCAN_V4_KERNEL,
-            stream,
-            q,
-            k,
-            w,
-            u,
-            g_cum,
-            o,
-            h0,
-            ht,
-            cu_seqlens,
-            ssm_state_indices,
-            num_accepted_tokens,
-            batch,
-            tokens,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_state_scan_named(
-        &self,
         name: &str,
-        stream: &Stream<'ctx>,
         q: KernelArg<'ctx, '_>,
         k: KernelArg<'ctx, '_>,
         w: KernelArg<'ctx, '_>,
@@ -583,25 +352,11 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         batch: u32,
         tokens: u32,
     ) -> Result<(), ExecutorError> {
-        if batch == 0 || tokens == 0 {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "{name} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
-            )));
-        }
-        let spec = self.specs.get(name).ok_or_else(|| {
-            ExecutorError::Manifest(format!("gdn_chunk_cuda kernel set is missing {name}"))
-        })?;
-        let function = self.functions.get(name).ok_or_else(|| {
-            ExecutorError::Manifest(format!("gdn_chunk_cuda kernel set is missing {name}"))
-        })?;
-        let config = LaunchConfig::new(
+        check_work(name, batch, tokens)?;
+        self.launch(
+            stream,
+            name,
             [GDN_V_TILES, batch * self.model.gdn_num_v_heads as u32, 1],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        );
-        stream.launch(
-            function,
-            config,
             &[
                 q,
                 k,
@@ -617,8 +372,7 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
                 i64::from(batch).into(),
                 i64::from(tokens).into(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -640,29 +394,11 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
         batch: u32,
         tokens: u32,
     ) -> Result<(), ExecutorError> {
-        if batch == 0 || tokens == 0 {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "{STATE_SCAN_V5_KERNEL} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
-            )));
-        }
-        let spec = self.specs.get(STATE_SCAN_V5_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "gdn_chunk_cuda kernel set is missing {STATE_SCAN_V5_KERNEL}"
-            ))
-        })?;
-        let function = self.functions.get(STATE_SCAN_V5_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "gdn_chunk_cuda kernel set is missing {STATE_SCAN_V5_KERNEL}"
-            ))
-        })?;
-        let config = LaunchConfig::new(
+        check_work(STATE_SCAN_V5_KERNEL, batch, tokens)?;
+        self.launch(
+            stream,
+            STATE_SCAN_V5_KERNEL,
             [GDN_V_TILES, batch * self.model.gdn_num_v_heads as u32, 1],
-            [spec.num_warps * 32, 1, 1],
-            spec.shared_memory_bytes,
-        );
-        stream.launch(
-            function,
-            config,
             &[
                 q,
                 k,
@@ -679,9 +415,29 @@ impl<'ctx> GdnChunkCudaBackend<'ctx> {
                 i64::from(batch).into(),
                 i64::from(tokens).into(),
             ],
-        )?;
-        Ok(())
+        )
     }
+
+    /// Launches kernel `name` over `grid` blocks.
+    fn launch(
+        &self,
+        stream: &Stream<'ctx>,
+        name: &str,
+        grid: [u32; 3],
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let (spec, function) = find_kernel("gdn_chunk_cuda", &self.specs, &self.functions, name)?;
+        Ok(stream.launch(function, launch_config(spec, grid), args)?)
+    }
+}
+
+fn check_work(name: &str, batch: u32, tokens: u32) -> Result<(), ExecutorError> {
+    if batch == 0 || tokens == 0 {
+        return Err(ExecutorError::InvalidBatch(format!(
+            "{name} requires batch > 0 and tokens > 0, got batch={batch} tokens={tokens}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
@@ -693,12 +449,12 @@ fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executo
     let (expected_args, expected_grid): (&[(&str, &str)], &str) = match spec.name.as_str() {
         WY_PREP_KERNEL => (WY_PREP_ARGS, &wy_grid),
         WY_PREP_V5_KERNEL => (WY_PREP_V5_ARGS, &wy_grid),
-        STATE_SCAN_KERNEL => (STATE_SCAN_ARGS, &scan_grid),
-        STATE_SCAN_V4_KERNEL => (STATE_SCAN_V4_ARGS, &scan_grid),
+        STATE_SCAN_KERNEL => (&STATE_SCAN_ARGS, &scan_grid),
+        STATE_SCAN_V4_KERNEL => (&STATE_SCAN_V4_ARGS, &scan_grid),
         STATE_SCAN_V5_KERNEL => (STATE_SCAN_V5_ARGS, &scan_grid),
-        CONV_PREPARE_BA_PREFILL_KERNEL => (CONV_PREPARE_BA_PREFILL_ARGS, &conv_grid),
+        CONV_PREPARE_BA_PREFILL_KERNEL => (&CONV_PREPARE_BA_PREFILL_ARGS, &conv_grid),
         CONV_PREPARE_BA_PREFILL_V4_KERNEL | CONV_PREPARE_BA_PREFILL_V5_KERNEL => {
-            (CONV_PREPARE_BA_PREFILL_V4_ARGS, &conv_grid)
+            (&CONV_PREPARE_BA_PREFILL_V4_ARGS, &conv_grid)
         }
         other => {
             return Err(ExecutorError::Manifest(format!(
@@ -706,12 +462,7 @@ fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executo
             )));
         }
     };
-    if spec.entry_symbol != spec.name {
-        return Err(ExecutorError::Manifest(format!(
-            "{}: entry_symbol must match kernel name",
-            spec.name
-        )));
-    }
+    check_entry_symbol(spec)?;
     if spec.num_warps != GDN_NUM_WARPS || spec.shared_memory_bytes != 0 {
         return Err(ExecutorError::Manifest(format!(
             "{}: wrong gdn_chunk_cuda launch config (expected num_warps={GDN_NUM_WARPS}, smem=0)",
@@ -724,22 +475,13 @@ fn validate_spec(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executo
             spec.name
         )));
     }
-    let actual: Vec<(&str, &str)> = spec
-        .arguments
-        .iter()
-        .map(|arg| (arg.name.as_str(), arg.argument_type.as_str()))
-        .collect();
-    if actual != expected_args {
+    if !has_arguments(spec, expected_args) {
         return Err(ExecutorError::Manifest(format!(
             "{}: wrong gdn_chunk_cuda ABI",
             spec.name
         )));
     }
-    let get = |key: &str| -> Result<u32, ExecutorError> {
-        spec.constexprs.get(key).copied().ok_or_else(|| {
-            ExecutorError::Manifest(format!("{}: missing constexpr {key}", spec.name))
-        })
-    };
+    let get = |key: &str| constexpr(spec, key);
     let h = get("H")?;
     let hv = get("HV")?;
     let k = get("K")?;
@@ -819,73 +561,53 @@ fn write_mock_pack_entries(directory: &Path, include_conv_prepare_prefill: bool)
     use super::cuda_pack_test::{entry, write_pack};
     use serde_json::json;
 
-    let wy = json!({"H": 16, "HV": 48, "K": 128, "V": 128, "CHUNK": 64, "INDICES_SEQ_STRIDE": 5});
-    let mut scan = wy.clone();
-    scan["BV"] = json!(32);
-    scan["V_TILES"] = json!(4);
-    let conv = json!({
-        "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240,
-        "STATE_LEN": 7, "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 5,
-        "BA_STRIDE": 96, "TILE_T": 64,
-    });
+    let wy = |name, args| {
+        let constexprs = json!({
+            "H": 16, "HV": 48, "K": 128, "V": 128, "CHUNK": 64, "INDICES_SEQ_STRIDE": 5
+        });
+        let grid = "(cdiv(M, 64), B * 48, 1)";
+        entry(name, args, grid, GDN_NUM_WARPS, constexprs)
+    };
+    let scan = |name, args| {
+        let constexprs = json!({
+            "H": 16, "HV": 48, "K": 128, "V": 128, "CHUNK": 64, "INDICES_SEQ_STRIDE": 5,
+            "BV": 32, "V_TILES": 4
+        });
+        entry(name, args, "(4, B * 48, 1)", GDN_NUM_WARPS, constexprs)
+    };
+    let conv = |name, args| {
+        let constexprs = json!({
+            "H": 16, "HV": 48, "K": 128, "V": 128, "CONV_DIM": 10240,
+            "STATE_LEN": 7, "STRIDE_CONV_STATE_SEQ": 71680, "STRIDE_STATE_INDICES": 5,
+            "BA_STRIDE": 96, "TILE_T": 64
+        });
+        let grid = "(cdiv(M, 64), B * 80, 1)";
+        entry(name, args, grid, GDN_NUM_WARPS, constexprs)
+    };
     let mut entries = vec![
-        (
-            WY_PREP_KERNEL,
-            WY_PREP_ARGS,
-            "(cdiv(M, 64), B * 48, 1)",
-            &wy,
-        ),
-        (STATE_SCAN_KERNEL, STATE_SCAN_ARGS, "(4, B * 48, 1)", &scan),
+        wy(WY_PREP_KERNEL, WY_PREP_ARGS),
+        scan(STATE_SCAN_KERNEL, &STATE_SCAN_ARGS),
     ];
     if include_conv_prepare_prefill {
-        let conv_grid = "(cdiv(M, 64), B * 80, 1)";
         entries.extend([
-            (
+            conv(
                 CONV_PREPARE_BA_PREFILL_KERNEL,
-                CONV_PREPARE_BA_PREFILL_ARGS,
-                conv_grid,
-                &conv,
+                &CONV_PREPARE_BA_PREFILL_ARGS,
             ),
-            (
-                STATE_SCAN_V4_KERNEL,
-                STATE_SCAN_V4_ARGS,
-                "(4, B * 48, 1)",
-                &scan,
-            ),
-            (
+            scan(STATE_SCAN_V4_KERNEL, &STATE_SCAN_V4_ARGS),
+            conv(
                 CONV_PREPARE_BA_PREFILL_V4_KERNEL,
-                CONV_PREPARE_BA_PREFILL_V4_ARGS,
-                conv_grid,
-                &conv,
+                &CONV_PREPARE_BA_PREFILL_V4_ARGS,
             ),
-            (
-                WY_PREP_V5_KERNEL,
-                WY_PREP_V5_ARGS,
-                "(cdiv(M, 64), B * 48, 1)",
-                &wy,
-            ),
-            (
-                STATE_SCAN_V5_KERNEL,
-                STATE_SCAN_V5_ARGS,
-                "(4, B * 48, 1)",
-                &scan,
-            ),
-            (
+            wy(WY_PREP_V5_KERNEL, WY_PREP_V5_ARGS),
+            scan(STATE_SCAN_V5_KERNEL, STATE_SCAN_V5_ARGS),
+            conv(
                 CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-                CONV_PREPARE_BA_PREFILL_V4_ARGS,
-                conv_grid,
-                &conv,
+                &CONV_PREPARE_BA_PREFILL_V4_ARGS,
             ),
         ]);
     }
-
-    write_pack(
-        directory,
-        "gdn_chunk_prefill.cubin",
-        entries.into_iter().map(|(name, args, grid, constants)| {
-            entry(name, args, grid, GDN_NUM_WARPS, constants.clone())
-        }),
-    );
+    write_pack(directory, "gdn_chunk_prefill.cubin", entries);
 }
 
 #[cfg(test)]
@@ -893,6 +615,8 @@ mod tests {
     use super::*;
     use crate::cuda::ffi::mock;
     use crate::executor::cuda_pack_test::{TempDir, argument, edit_manifest, kernel};
+
+    const MODEL: QwenModelSpec = QwenModelSpec::QWEN38_FLASH_NEXT;
 
     #[test]
     fn load_validates_manifest_sha_abi_grid_and_launches_both_kernels() {
@@ -906,7 +630,7 @@ mod tests {
         let corrupt = TempDir::new("corrupt");
         write_mock_pack(&corrupt.0);
         std::fs::write(corrupt.0.join("gdn_chunk_prefill.cubin"), b"corrupt").unwrap();
-        let err = GdnChunkCudaBackend::load(&ctx, &corrupt.0, false)
+        let err = GdnChunkCudaBackend::load_with_spec(&ctx, &corrupt.0, false, MODEL)
             .err()
             .unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
@@ -938,7 +662,7 @@ mod tests {
             let pack = TempDir::new("invalid");
             write_mock_pack(&pack.0);
             edit_manifest(&pack.0, |manifest| mutate(kernel(manifest, name)));
-            let error = GdnChunkCudaBackend::load(&ctx, &pack.0, false)
+            let error = GdnChunkCudaBackend::load_with_spec(&ctx, &pack.0, false, MODEL)
                 .err()
                 .unwrap();
             assert!(
@@ -948,7 +672,7 @@ mod tests {
         }
 
         assert_eq!(
-            GdnChunkCudaBackend::workspace_bytes(2048),
+            GdnChunkCudaBackend::workspace_bytes_for(MODEL, 2048),
             2048 * (2 * 48 * 128 * 2 + 48 * 4)
         );
 
@@ -956,9 +680,9 @@ mod tests {
         // and rejects when require_conv_prepare_prefill=true.
         let v2_pack = TempDir::new("v2compat");
         write_mock_pack_v2(&v2_pack.0);
-        let legacy = GdnChunkCudaBackend::load(&ctx, &v2_pack.0, false).unwrap();
+        let legacy = GdnChunkCudaBackend::load_with_spec(&ctx, &v2_pack.0, false, MODEL).unwrap();
         assert!(!legacy.has_conv_prepare_ba_prefill());
-        let err = GdnChunkCudaBackend::load(&ctx, &v2_pack.0, true)
+        let err = GdnChunkCudaBackend::load_with_spec(&ctx, &v2_pack.0, true, MODEL)
             .err()
             .unwrap();
         assert!(
@@ -967,49 +691,52 @@ mod tests {
         );
 
         // Valid v3 load & launch all 3 kernels.
-        let backend = GdnChunkCudaBackend::load(&ctx, &valid.0, true).unwrap();
+        let backend = GdnChunkCudaBackend::load_with_spec(&ctx, &valid.0, true, MODEL).unwrap();
         assert!(backend.has_conv_prepare_ba_prefill());
         let stream = ctx.stream().unwrap();
         let f32_buf = ctx.allocate::<f32>(128 * 48 * 128).unwrap();
         let bf16_buf = ctx.allocate::<u16>(128 * 48 * 128).unwrap();
         let i32_buf = ctx.allocate::<i32>(16).unwrap();
+        let wy_prep = |batch, tokens| {
+            backend.launch_wy_prep(
+                &stream,
+                f32_buf.as_arg(),
+                f32_buf.as_arg(),
+                f32_buf.as_arg(),
+                bf16_buf.as_arg(),
+                bf16_buf.as_arg(),
+                bf16_buf.as_arg(),
+                f32_buf.as_arg(),
+                i32_buf.as_arg(),
+                i32_buf.as_arg(),
+                i32_buf.as_arg(),
+                batch,
+                tokens,
+            )
+        };
+        let state_scan = |batch, tokens| {
+            backend.launch_state_scan(
+                &stream,
+                STATE_SCAN_KERNEL,
+                f32_buf.as_arg(),
+                f32_buf.as_arg(),
+                bf16_buf.as_arg(),
+                bf16_buf.as_arg(),
+                f32_buf.as_arg(),
+                bf16_buf.as_arg(),
+                f32_buf.as_arg(),
+                f32_buf.as_arg(),
+                i32_buf.as_arg(),
+                i32_buf.as_arg(),
+                i32_buf.as_arg(),
+                batch,
+                tokens,
+            )
+        };
 
         mock::clear_launches();
-        backend
-            .launch_wy_prep(
-                &stream,
-                f32_buf.as_arg(),
-                f32_buf.as_arg(),
-                f32_buf.as_arg(),
-                bf16_buf.as_arg(),
-                bf16_buf.as_arg(),
-                bf16_buf.as_arg(),
-                f32_buf.as_arg(),
-                i32_buf.as_arg(),
-                i32_buf.as_arg(),
-                i32_buf.as_arg(),
-                2,
-                130,
-            )
-            .unwrap();
-        backend
-            .launch_state_scan(
-                &stream,
-                f32_buf.as_arg(),
-                f32_buf.as_arg(),
-                bf16_buf.as_arg(),
-                bf16_buf.as_arg(),
-                f32_buf.as_arg(),
-                bf16_buf.as_arg(),
-                f32_buf.as_arg(),
-                f32_buf.as_arg(),
-                i32_buf.as_arg(),
-                i32_buf.as_arg(),
-                i32_buf.as_arg(),
-                2,
-                130,
-            )
-            .unwrap();
+        wy_prep(2, 130).unwrap();
+        state_scan(2, 130).unwrap();
 
         let launches = mock::launches();
         assert_eq!(launches.len(), 2);
@@ -1054,7 +781,13 @@ mod tests {
             10240_i64.into(),
         ];
         backend
-            .launch_conv_prepare_ba_prefill(&stream, 2, 3072, &conv_args)
+            .launch_conv_prepare_ba_prefill(
+                &stream,
+                CONV_PREPARE_BA_PREFILL_KERNEL,
+                2,
+                3072,
+                &conv_args,
+            )
             .unwrap();
         let conv_launches = mock::launches();
         assert_eq!(conv_launches.len(), 1);
@@ -1068,71 +801,52 @@ mod tests {
         assert_eq!(conv_launches[0].arguments[20], 16384);
         assert!(
             backend
-                .launch_conv_prepare_ba_prefill(&stream, 0, 64, &conv_args)
+                .launch_conv_prepare_ba_prefill(
+                    &stream,
+                    CONV_PREPARE_BA_PREFILL_KERNEL,
+                    0,
+                    64,
+                    &conv_args
+                )
                 .is_err()
         );
         assert!(
             backend
-                .launch_conv_prepare_ba_prefill(&stream, 1, 0, &conv_args)
+                .launch_conv_prepare_ba_prefill(
+                    &stream,
+                    CONV_PREPARE_BA_PREFILL_KERNEL,
+                    1,
+                    0,
+                    &conv_args
+                )
                 .is_err()
         );
 
         // Zero batch/tokens rejected.
-        assert!(
-            backend
-                .launch_wy_prep(
-                    &stream,
-                    f32_buf.as_arg(),
-                    f32_buf.as_arg(),
-                    f32_buf.as_arg(),
-                    bf16_buf.as_arg(),
-                    bf16_buf.as_arg(),
-                    bf16_buf.as_arg(),
-                    f32_buf.as_arg(),
-                    i32_buf.as_arg(),
-                    i32_buf.as_arg(),
-                    i32_buf.as_arg(),
-                    0,
-                    64,
-                )
-                .is_err()
-        );
-        assert!(
-            backend
-                .launch_state_scan(
-                    &stream,
-                    f32_buf.as_arg(),
-                    f32_buf.as_arg(),
-                    bf16_buf.as_arg(),
-                    bf16_buf.as_arg(),
-                    f32_buf.as_arg(),
-                    bf16_buf.as_arg(),
-                    f32_buf.as_arg(),
-                    f32_buf.as_arg(),
-                    i32_buf.as_arg(),
-                    i32_buf.as_arg(),
-                    i32_buf.as_arg(),
-                    1,
-                    0,
-                )
-                .is_err()
-        );
+        assert!(wy_prep(0, 64).is_err());
+        assert!(state_scan(1, 0).is_err());
 
         // Wave V3: verify v5 workspace accounting (0 B when off, flat * 6144 B when on) and launches.
         assert_eq!(
-            GdnChunkCudaBackend::workspace_bytes_with_v5(3072, false),
-            GdnChunkCudaBackend::workspace_bytes(3072)
+            GdnChunkCudaBackend::workspace_bytes_with_v5_for(MODEL, 3072, false),
+            GdnChunkCudaBackend::workspace_bytes_for(MODEL, 3072)
         );
         assert_eq!(
-            GdnChunkCudaBackend::workspace_bytes_with_v5(3072, true)
-                - GdnChunkCudaBackend::workspace_bytes(3072),
+            GdnChunkCudaBackend::workspace_bytes_with_v5_for(MODEL, 3072, true)
+                - GdnChunkCudaBackend::workspace_bytes_for(MODEL, 3072),
             3072 * 6_144
         );
         assert!(backend.has_v5());
         assert!(!legacy.has_v5());
         mock::clear_launches();
         backend
-            .launch_conv_prepare_ba_prefill_v5(&stream, 2, 130, &conv_args)
+            .launch_conv_prepare_ba_prefill(
+                &stream,
+                CONV_PREPARE_BA_PREFILL_V5_KERNEL,
+                2,
+                130,
+                &conv_args,
+            )
             .unwrap();
         backend
             .launch_wy_prep_v5(

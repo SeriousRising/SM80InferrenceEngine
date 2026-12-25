@@ -301,7 +301,6 @@ def parse_package(data, host=None, device=None):
                 'file': fields[2], 'offset': int(fields[3]),
                 'byte_length': int(fields[4]), 'sha256': fields[5],
             })
-        fields = line.split()
         if fields[0] == 'tensor':
             tensors[fields[1]] = {
                 'dtype': fields[2],
@@ -319,6 +318,18 @@ def parse_package(data, host=None, device=None):
 def payload(data, descriptor):
     start = descriptor['offset']
     return data[start:start + descriptor['byte_length']]
+
+
+def device_payload(checkpoint, descriptor):
+    """Bytes a device_tensor record loads from the checkpoint, each range checked against its hash."""
+    chunks = []
+    for r in descriptor['ranges']:
+        raw = (checkpoint / r['file']).read_bytes()
+        part = raw[r['offset']:r['offset'] + r['byte_length']]
+        assert hashlib.sha256(part).hexdigest() == r['sha256']
+        chunks.append(part)
+    chunks.append(bytes(descriptor['zero_tail']))
+    return b''.join(chunks)
 
 
 class ExportPackageTests(unittest.TestCase):
@@ -452,14 +463,8 @@ class ExportPackageTests(unittest.TestCase):
             )
             self.assertLess(len(reference_data), len(embedded_data))
             for name, descriptor in device.items():
-                stored = b''.join(
-                    (checkpoint / range_['file']).read_bytes()[
-                        range_['offset']:range_['offset'] + range_['byte_length']
-                    ]
-                    for range_ in descriptor['ranges']
-                ) + bytes(descriptor['zero_tail'])
                 original = embedded[name]
-                self.assertEqual(stored, payload(embedded_data, original), name)
+                self.assertEqual(device_payload(checkpoint, descriptor), payload(embedded_data, original), name)
                 self.assertEqual(descriptor['range_count'], len(descriptor['ranges']), name)
                 self.assertEqual(descriptor['dtype'], original['dtype'], name)
                 self.assertEqual(descriptor['shape'], original['shape'], name)
@@ -606,14 +611,8 @@ class ExportPackageTests(unittest.TestCase):
             self.assertEqual(len(device), 22)
             self.assertEqual(len(provenance), 22)
             for name, descriptor in device.items():
-                stored = b''.join(
-                    (checkpoint / range_['file']).read_bytes()[
-                        range_['offset']:range_['offset'] + range_['byte_length']
-                    ]
-                    for range_ in descriptor['ranges']
-                ) + bytes(descriptor['zero_tail'])
                 original = embedded[name]
-                self.assertEqual(stored, payload(embedded_data, original), name)
+                self.assertEqual(device_payload(checkpoint, descriptor), payload(embedded_data, original), name)
                 self.assertEqual(descriptor['dtype'], original['dtype'], name)
                 self.assertEqual(descriptor['shape'], original['shape'], name)
                 self.assertEqual(descriptor['layout'], original['layout'], name)

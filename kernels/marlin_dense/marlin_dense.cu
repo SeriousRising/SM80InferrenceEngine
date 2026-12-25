@@ -26,11 +26,10 @@
 #include "kernel.h"
 #include "marlin_template.h"
 #include "marlin_n32_template.h"
-#include "marlin_m64_template.h"
 #include "marlin_n64_sk4_template.h"
 
 // Keep optional code in separate modules even under eager CUDA module loading.
-#if !defined(MARLIN_BUILD_M64) && !defined(MARLIN_BUILD_W4)
+#if !defined(MARLIN_BUILD_W4)
 MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k128_n128_t256, 256, 1, 8, 8, true)
 MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k64_n128_t128, 128, 1, 8, 4, true)
 MARLIN_DENSE_U8_ENTRY(marlin_dense_u8_m8_k128_n64_t128, 128, 1, 4, 8, true)
@@ -54,26 +53,18 @@ MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m8_k64_n64_t128_s3, 128, 1, 4, 4, true,
 MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m8_k64_n256_t128_s3, 128, 1, 16, 4, true, 2)
 MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m8_k128_n64_t128_s3, 128, 1, 4, 8, true, 4)
 // Wave D5: 3-stage SM80 zero-lock N=32 narrow-N decode/absorb tiles (80 tiles for N=2560).
-MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m8_k128_n32_t128_s3, 128, 1, true, 4)
-MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m16_k128_n32_t128_s3, 128, 1, false, 4)
-MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m32_k128_n32_t128_s3, 128, 2, false, 2)
+MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m8_k128_n32_t128_s3, 1, true, 4)
+MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m16_k128_n32_t128_s3, 1, false, 4)
+MARLIN_DENSE_U8_N32_S3_ENTRY(marlin_dense_u8_m32_k128_n32_t128_s3, 2, false, 2)
 // Wave D8: 3-stage SM80 coalesced N=64 parallel self-cleaning Split-K=4 m8 decode tile (160 CTAs for N=2560).
-MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m8_k128_n64_t128_s3_sk4, 128, 1, true, 4, 4)
+MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m8_k128_n64_t128_s3_sk4, 1, true, 4)
 // Wave P1b: 3-stage SM80 M=9..48 multi-CTA batch-decode tiles (zero-lock k64_n128 + Split-K=4 k128_n64).
 MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m16_k64_n128_t128_s3, 128, 1, 8, 4, false, 2)
 MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m32_k64_n128_t128_s3, 128, 2, 8, 4, false, 2)
 MARLIN_DENSE_U8_S3_ENTRY(marlin_dense_u8_m48_k64_n128_t128_s3, 128, 3, 8, 4, false, 2)
-MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m16_k128_n64_t128_s3_sk4, 128, 1, false, 4, 2)
-MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m32_k128_n64_t128_s3_sk4, 128, 2, false, 4, 2)
-MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m48_k128_n64_t128_s3_sk4, 128, 3, false, 4, 2)
-#elif defined(MARLIN_BUILD_M64)
-extern "C" __global__ __launch_bounds__(128, 3) void marlin_dense_u8_m64_k64_n128_t128_s3(
-    MARLIN_DENSE_KERNEL_PARAMS) {
-  marlin::MarlinDeviceU8M64<false>(A, B, C, C_tmp, b_bias_ptr, scales_ptr,
-                                    prob_m, prob_n, prob_k, lda, locks, has_bias != 0);
-}
-MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m64_k128_n64_t128_s3_sk4, 128, 4, false, 4, 2)
-
+MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m16_k128_n64_t128_s3_sk4, 1, false, 2)
+MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m32_k128_n64_t128_s3_sk4, 2, false, 2)
+MARLIN_DENSE_U8_N64_SK4_S3_ENTRY(marlin_dense_u8_m48_k128_n64_t128_s3_sk4, 3, false, 2)
 #else
 MARLIN_DENSE_U4_G128_ENTRY(marlin_dense_u4_g128_m8_k64_n128_t128_s3, 128, 1, 8, 4, true, 3, 4)
 MARLIN_DENSE_U4_G128_ENTRY(marlin_dense_u4_g128_m8_k128_n64_t128_s3, 128, 1, 4, 8, true, 3, 4)

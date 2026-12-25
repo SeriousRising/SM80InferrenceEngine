@@ -7,7 +7,7 @@ from pathlib import Path
 
 from _cuda_pack_fixtures import assert_build_dispatch, dry_run, ptxas_output, write_fake_nvcc
 
-from tools import build_kernels, qsa_cuda
+from tools import qsa_cuda
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,12 +17,6 @@ SAMPLE_PTXAS_CLEAN = ptxas_output([
     ("qsa_select_split_thresh_cuda", 30, 16520, 368),
     ("qsa_select_split_compact_cuda", 36, 30856, 392),
     ("qsa_select_split_finalize_cuda", 46, 38028, 400),
-    ("qsa_qk_norm_rope_cache_tree_cuda", 38, 2048, 400),
-    ("qsa_index_prep_tree_cuda", 36, 1024, 400),
-    ("qsa_tree_block_scores_cuda", 32, 512, 392),
-    ("qsa_tree_remap_selection_cuda", 24, 0, 368),
-    ("qsa_tree_commit_compact_cuda", 30, 0, 416),
-    ("qsa_tree_short_selection_cuda", 24, 0, 368),
 ])
 
 
@@ -322,9 +316,6 @@ class QsaCudaPackTest(unittest.TestCase):
             manifest = qsa_cuda.build_qsa_cuda(out_dir, nvcc=str(fake_nvcc))
             self.assertEqual(manifest["format"], "sm80-cuda-kernels/v1")
             expected_sha = hashlib.sha256((out_dir / qsa_cuda.CUBIN_NAME).read_bytes()).hexdigest()
-            expected_tree_sha = hashlib.sha256(
-                (out_dir / qsa_cuda.TREE_CUBIN_NAME).read_bytes()
-            ).hexdigest()
             self.assertEqual(
                 [k["name"] for k in manifest["kernels"]],
                 [
@@ -333,12 +324,6 @@ class QsaCudaPackTest(unittest.TestCase):
                     "qsa_select_split_thresh_cuda",
                     "qsa_select_split_compact_cuda",
                     "qsa_select_split_finalize_cuda",
-                    "qsa_qk_norm_rope_cache_tree_cuda",
-                    "qsa_index_prep_tree_cuda",
-                    "qsa_tree_block_scores_cuda",
-                    "qsa_tree_remap_selection_cuda",
-                    "qsa_tree_commit_compact_cuda",
-                    "qsa_tree_short_selection_cuda",
                     "qsa_prep_fused_cuda",
                 ],
             )
@@ -350,17 +335,13 @@ class QsaCudaPackTest(unittest.TestCase):
                 self.assertEqual(k["ptxas"]["stack_frame_bytes"], 0)
                 self.assertEqual(k["ptxas"]["spill_stores_bytes"], 0)
                 self.assertEqual(k["ptxas"]["spill_loads_bytes"], 0)
-            for k in manifest["kernels"][5:-1]:
-                self.assertEqual(k["sha256"], expected_tree_sha)
-                self.assertEqual(k["cubin"], qsa_cuda.TREE_CUBIN_NAME)
-                self.assertEqual(k["shared_memory_bytes"], 0)
 
             prep = manifest["kernels"][-1]
             self.assertEqual(prep["cubin"], qsa_cuda.PREP_CUBIN)
             self.assertEqual(prep["grid"], "(M, 33, 1)")
             self.assertEqual(prep["num_warps"], 1)
             self.assertEqual([(a["name"], a["type"]) for a in prep["arguments"]], list(qsa_cuda.PREP_ARGUMENTS))
-            assert_build_dispatch(self, "qsa_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 12)
+            assert_build_dispatch(self, "qsa_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 6)
 
     def test_test_qsa_cuda_default_dry_run_lists_split_cases(self):
         payload = dry_run(self, "test_qsa_cuda.py")

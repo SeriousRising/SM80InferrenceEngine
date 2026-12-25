@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
-import shutil
-import subprocess
 from typing import Any
 
 if __package__:
-    from ._cuda_test_common import parse_ptxas_v, verify_ptxas
+    from . import _cuda_pack as pack
+    from ._cuda_test_common import verify_ptxas
 else:
-    from _cuda_test_common import parse_ptxas_v, verify_ptxas
+    import _cuda_pack as pack
+    from _cuda_test_common import verify_ptxas
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "qwen4_dflash2_cuda"
@@ -22,24 +20,18 @@ SOURCE_FILE = SOURCE_DIR / "dflash2_kernels.cu"
 CUBIN_NAME = "qwen4_dflash2.cubin"
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 
+GCONV_FINISH_ADD_RMSNORM_ARGS = [
+    ("x", "*bf16"),
+    ("coef", "*bf16"),
+    ("base_side1", "*bf16"),
+    ("residual", "*bf16"),
+    ("w", "*bf16"),
+    ("out", "*bf16"),
+    ("batch", "u32"),
+]
+
 # (name, arguments, warps, shared_bytes, grid, constexprs)
 KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = [
-    (
-        "dflash2_hc_combine_mean_2048_cuda",
-        [
-            ("streams_b", "*bf16"),
-            ("pending_block", "*bf16"),
-            ("pending_injection", "*bf16"),
-            ("taps_out", "*bf16"),
-            ("tap_idx", "u32"),
-            ("num_taps", "u32"),
-            ("rows", "u32"),
-        ],
-        8,
-        0,
-        "(rows, 1, 1)",
-        {"H": 2048, "HC": 4},
-    ),
     (
         "dflash2_rmsnorm_2048_cuda",
         [
@@ -97,15 +89,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "dflash2_gconv_finish_add_rmsnorm_2048_cuda",
-        [
-            ("x", "*bf16"),
-            ("coef", "*bf16"),
-            ("base_side1", "*bf16"),
-            ("residual", "*bf16"),
-            ("w", "*bf16"),
-            ("out", "*bf16"),
-            ("batch", "u32"),
-        ],
+        GCONV_FINISH_ADD_RMSNORM_ARGS,
         8,
         0,
         "(batch, 8, 1)",
@@ -265,15 +249,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "dflash2_gconv_finish_add_gemma_rmsnorm_2048_cuda",
-        [
-            ("x", "*bf16"),
-            ("coef", "*bf16"),
-            ("base_side1", "*bf16"),
-            ("residual", "*bf16"),
-            ("w", "*bf16"),
-            ("out", "*bf16"),
-            ("batch", "u32"),
-        ],
+        GCONV_FINISH_ADD_RMSNORM_ARGS,
         8,
         0,
         "(batch, 8, 1)",
@@ -341,86 +317,10 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
 ]
 
 
-def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
-    return [{"name": name, "type": kind} for name, kind in values]
-
-
-def verify_ptxas_stats(
-    ptxas_stats: dict[str, dict[str, int]],
-    *,
-    max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
-    require_all_kernels: bool = True,
-) -> None:
-    expected = [entry[0] for entry in KERNEL_CONFIGS] if require_all_kernels else ()
-    verify_ptxas(ptxas_stats, expected_names=expected, max_smem_bytes=max_smem_bytes)
-
-
-def kernel_entry(
-    name: str,
-    cubin: str,
-    sha256_hex: str,
-    args: list[tuple[str, str]],
-    warps: int,
-    shared: int,
-    grid: str,
-    constexprs: dict[str, int],
-    ptxas: dict[str, int] | None = None,
-) -> dict[str, Any]:
-    entry: dict[str, Any] = {
-        "name": name,
-        "entry_symbol": name,
-        "arguments": arguments(args),
-        "hidden_arguments": [],
-        "constexprs": dict(constexprs),
-        "num_warps": warps,
-        "num_stages": 1,
-        "shared_memory_bytes": shared,
-        "grid": grid,
-        "cubin": cubin,
-        "sha256": sha256_hex,
-    }
-    if ptxas is not None:
-        entry["ptxas"] = dict(ptxas)
-    return entry
-
-
-SM_CHOICES = (80, 86)
-
-
-def _validate_sm(sm: int) -> int:
-    if isinstance(sm, bool) or sm not in SM_CHOICES:
-        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
-    return sm
-
-
-def compile_cubin(
-    nvcc: str,
-    source: Path,
-    output: Path,
-    *,
-    sm: int = 80,
-) -> tuple[str, dict[str, dict[str, int]]]:
-    sm = _validate_sm(sm)
-    proc = subprocess.run(
-        [
-            nvcc,
-            "-std=c++17",
-            "-O3",
-            f"-arch=sm_{sm}",
-            "-cubin",
-            "-Xptxas=-v",
-            f"-I{SOURCE_DIR}",
-            "-o",
-            str(output),
-            str(source),
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-    return combined, parse_ptxas_v(combined)
+def compile_cubin(nvcc: str, source: Path, output: Path, *, sm: int = 80) -> dict[str, dict[str, int]]:
+    return pack.run_nvcc(pack.nvcc_command(
+        nvcc, source, output, "-cubin", "-Xptxas=-v", f"-I{SOURCE_DIR}", sm=sm
+    ))
 
 
 def manifest_for_digest(
@@ -429,56 +329,24 @@ def manifest_for_digest(
     *,
     sm: int = 80,
 ) -> dict[str, Any]:
-    sm = _validate_sm(sm)
-    kernels = [
-        kernel_entry(
-            name,
-            CUBIN_NAME,
-            sha256_hex,
-            args,
-            warps,
-            shared,
-            grid,
-            constexprs,
-            ptxas_stats.get(name) if ptxas_stats else None,
-        )
-        for name, args, warps, shared, grid, constexprs in KERNEL_CONFIGS
-    ]
-    manifest: dict[str, Any] = {
-        "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
-        "kernels": kernels,
-    }
-    if ptxas_stats:
-        manifest["ptxas"] = {k: dict(v) for k, v in sorted(ptxas_stats.items())}
-    return manifest
+    pack.validate_sm(sm)
+    kernels = [pack.kernel_entry(*config, CUBIN_NAME, sha256_hex, ptxas_stats) for config in KERNEL_CONFIGS]
+    return pack.cuda_manifest(kernels, sm, ptxas_stats)
 
 
-def build_qwen4_dflash2_cuda(
-    out: Path,
-    nvcc: str | None = None,
-    *,
-    check_spills: bool = True,
-    sm: int = 80,
-) -> dict[str, Any]:
-    sm = _validate_sm(sm)
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError(
-            "nvcc is required for --set qwen4_dflash2 (serving image: /usr/local/cuda/bin/nvcc)"
-        )
+def build_qwen4_dflash2_cuda(out: Path, nvcc: str | None = None, *, sm: int = 80) -> dict[str, Any]:
+    pack.validate_sm(sm)
+    nvcc = pack.find_nvcc(nvcc, "qwen4_dflash2")
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, sm=sm)
-    if check_spills:
-        verify_ptxas_stats(ptxas_stats)
-    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats or None, sm=sm)
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
+    ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, sm=sm)
+    verify_ptxas(
+        ptxas_stats,
+        expected_names=[entry[0] for entry in KERNEL_CONFIGS],
+        max_smem_bytes=MAX_STATIC_SMEM_BYTES,
     )
+    manifest = manifest_for_digest(pack.sha256_file(cubin), ptxas_stats, sm=sm)
+    pack.write_manifest(out, manifest)
     return manifest
 
 
@@ -494,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--sm",
         type=int,
-        choices=SM_CHOICES,
+        choices=pack.SM_CHOICES,
         default=80,
         help="CUDA SM architecture target (default: 80)",
     )

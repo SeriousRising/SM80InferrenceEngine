@@ -84,15 +84,12 @@ class ExportError(Exception):
 _FILE_HASHES = {}
 
 
-def sha256_file(path, *, fresh=False):
+def sha256_file(path):
     stat = os.stat(path)
     key = (str(path), stat.st_size, stat.st_mtime_ns)
-    if fresh or key not in _FILE_HASHES:
-        digest = hashlib.sha256()
+    if key not in _FILE_HASHES:
         with open(path, "rb") as source:
-            for chunk in iter(lambda: source.read(CHUNK_BYTES), b""):
-                digest.update(chunk)
-        _FILE_HASHES[key] = digest.hexdigest()
+            _FILE_HASHES[key] = hashlib.file_digest(source, "sha256").hexdigest()
     return _FILE_HASHES[key]
 
 
@@ -203,16 +200,11 @@ class SourceTensor:
 
 
 class Checkpoint:
-    def __init__(self, root, *, metadata_hashes=None):
+    def __init__(self, root):
         self.root = Path(root)
         self.config_bytes = (self.root / "config.json").read_bytes()
         try:
             index_bytes = (self.root / "model.safetensors.index.json").read_bytes()
-            if metadata_hashes is not None:
-                for filename, data in (("config.json", self.config_bytes),
-                                       ("model.safetensors.index.json", index_bytes)):
-                    if hashlib.sha256(data).hexdigest() != metadata_hashes[filename]:
-                        raise ExportError(f"{filename} does not match the pinned revision")
             self.config = json.loads(self.config_bytes)
             self.weight_map = json.loads(index_bytes)["weight_map"]
         except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -541,7 +533,7 @@ def _add_gdn_tensors(tensors, config, source, add_direct, package_prefix):
             "gdn-conv-v1",
         )
     )
-    add_direct("linear_attn.dt_bias", "linear_attn.dt_bias", (value_heads,))
+    add_direct("linear_attn.dt_bias", (value_heads,))
     a_log = source("linear_attn.A_log", dtype=None, shape=(value_heads,))
     if a_log.dtype == "bf16":
         converted = bf16_to_f32(a_log.read())
@@ -560,12 +552,8 @@ def _add_gdn_tensors(tensors, config, source, add_direct, package_prefix):
         tensors.append(direct_tensor(f"{package_prefix}.linear_attn.A_log", a_log))
     else:
         raise ExportError(f"{a_log.name}: expected bf16 or f32 {(value_heads,)}, got {a_log.dtype} {a_log.shape}")
-    add_direct(
-        "linear_attn.norm.weight",
-        "linear_attn.norm.weight",
-        (config["linear_value_head_dim"],),
-    )
-    add_direct("linear_attn.out_proj.weight", "linear_attn.out_proj.weight", (hidden, value_size))
+    add_direct("linear_attn.norm.weight", (config["linear_value_head_dim"],))
+    add_direct("linear_attn.out_proj.weight", (hidden, value_size))
 
 
 def _add_qsa_tensors(tensors, config, source, add_direct, package_prefix):
@@ -593,14 +581,10 @@ def _add_qsa_tensors(tensors, config, source, add_direct, package_prefix):
         )
     )
     for name in ("q_norm", "k_norm"):
-        add_direct(f"self_attn.{name}.weight", f"self_attn.{name}.weight", (head_dim,))
+        add_direct(f"self_attn.{name}.weight", (head_dim,))
     for name in ("q_layernorm", "k_layernorm"):
-        add_direct(
-            f"self_attn.indexer.{name}.weight",
-            f"self_attn.indexer.{name}.weight",
-            (config["indexer_head_dim"],),
-        )
-    add_direct("self_attn.o_proj.weight", "self_attn.o_proj.weight", (hidden, heads * head_dim))
+        add_direct(f"self_attn.indexer.{name}.weight", (config["indexer_head_dim"],))
+    add_direct("self_attn.o_proj.weight", (hidden, heads * head_dim))
 
 
 _E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -735,19 +719,15 @@ def build_tensors(checkpoint, layer, source_prefix=None, force_qsa=False, bf16_e
     package_prefix = f"layers.{layer}"
     tensors = []
 
-    def source(suffix, dtype="bf16", shape=None):
+    def source(suffix, dtype, shape):
         tensor = checkpoint.tensor(f"{prefix}.{suffix}")
-        expected_dtype = tensor.dtype if dtype is None else dtype
-        return expect(tensor, expected_dtype, shape if shape is not None else tensor.shape)
+        return expect(tensor, tensor.dtype if dtype is None else dtype, shape)
 
-    def add_direct(package_suffix, source_suffix, shape=None, dtype="bf16", layout="row-major"):
-        src = source(source_suffix, dtype, shape)
-        tensors.append(
-            direct_tensor(f"{package_prefix}.{package_suffix}", src, layout=layout)
-        )
+    def add_direct(suffix, shape):
+        tensors.append(direct_tensor(f"{package_prefix}.{suffix}", source(suffix, "bf16", shape)))
 
     for branch in ("attn_hyper_connection", "mlp_hyper_connection"):
-        add_direct(f"{branch}.hc_norm.weight", f"{branch}.hc_norm.weight", (hc_count * hidden,))
+        add_direct(f"{branch}.hc_norm.weight", (hc_count * hidden,))
         down = source(f"{branch}.input_mix_weight_down.weight", "bf16", (lowrank, hc_count * hidden))
         inject = source(f"{branch}.block_inject_weight.weight", "bf16", (hc_count, hc_count * hidden))
         padding = (-(lowrank + hc_count)) % 16
@@ -762,18 +742,14 @@ def build_tensors(checkpoint, layer, source_prefix=None, force_qsa=False, bf16_e
                 bytes(padding * hc_count * hidden * 2),
             )
         )
-        add_direct(
-            f"{branch}.input_mix_weight_up.weight",
-            f"{branch}.input_mix_weight_up.weight",
-            (hc_count * hidden, lowrank),
-        )
+        add_direct(f"{branch}.input_mix_weight_up.weight", (hc_count * hidden, lowrank))
 
     if force_qsa or is_qsa_layer(config, layer):
         _add_qsa_tensors(tensors, config, source, add_direct, package_prefix)
     else:
         _add_gdn_tensors(tensors, config, source, add_direct, package_prefix)
-    add_direct("mlp.gate.weight", "mlp.gate.weight", (experts, hidden))
-    add_direct("mlp.shared_expert_gate.weight", "mlp.shared_expert_gate.weight", (1, hidden))
+    add_direct("mlp.gate.weight", (experts, hidden))
+    add_direct("mlp.shared_expert_gate.weight", (1, hidden))
 
     shared_gate = source(
         "mlp.shared_expert.gate_proj.weight", "bf16", (shared_intermediate, hidden)
@@ -788,11 +764,7 @@ def build_tensors(checkpoint, layer, source_prefix=None, force_qsa=False, bf16_e
             [shared_gate, shared_up],
         )
     )
-    add_direct(
-        "mlp.shared_expert.down_proj.weight",
-        "mlp.shared_expert.down_proj.weight",
-        (hidden, shared_intermediate),
-    )
+    add_direct("mlp.shared_expert.down_proj.weight", (hidden, shared_intermediate))
 
     if bf16_experts is not None:
         gate_up, down = bf16_experts
@@ -818,87 +790,26 @@ def build_tensors(checkpoint, layer, source_prefix=None, force_qsa=False, bf16_e
                 result.append(expect(tensor, dtype, shape))
         return result
 
-    w13 = []
-    w13_scales = []
-    w13_globals = []
-    for gate, up in zip(
-        expert_sources("gate_proj", "weight", "u8", (intermediate, hidden // 2)),
-        expert_sources("up_proj", "weight", "u8", (intermediate, hidden // 2)),
+    gate_up, down = ("gate_proj", "up_proj"), ("down_proj",)
+    for name, projections, suffix, dtype, source_shape, shape, layout in (
+        ("w13_weight", gate_up, "weight", "u8", (intermediate, hidden // 2),
+         (experts, 2 * intermediate, hidden // 2), "modelopt-nvfp4-weight-v1"),
+        ("w13_weight_scale", gate_up, "weight_scale", "fp8e4m3", (intermediate, hidden // group_size),
+         (experts, 2 * intermediate, hidden // group_size), "modelopt-nvfp4-block-scale-v1"),
+        ("w13_weight_scale_2", gate_up, "weight_scale_2", "f32", (),
+         (experts, 2), "modelopt-nvfp4-global-scale-v1"),
+        ("w2_weight", down, "weight", "u8", (hidden, intermediate // 2),
+         (experts, hidden, intermediate // 2), "modelopt-nvfp4-weight-v1"),
+        ("w2_weight_scale", down, "weight_scale", "fp8e4m3", (hidden, intermediate // group_size),
+         (experts, hidden, intermediate // group_size), "modelopt-nvfp4-block-scale-v1"),
+        ("w2_weight_scale_2", down, "weight_scale_2", "f32", (),
+         (experts,), "modelopt-nvfp4-global-scale-v1"),
     ):
-        w13.extend((gate, up))
-    for gate, up in zip(
-        expert_sources("gate_proj", "weight_scale", "fp8e4m3", (intermediate, hidden // group_size)),
-        expert_sources("up_proj", "weight_scale", "fp8e4m3", (intermediate, hidden // group_size)),
-    ):
-        w13_scales.extend((gate, up))
-    for gate, up in zip(
-        expert_sources("gate_proj", "weight_scale_2", "f32", ()),
-        expert_sources("up_proj", "weight_scale_2", "f32", ()),
-    ):
-        w13_globals.extend((gate, up))
-
-    tensors.extend(
-        (
-            concat_tensor(
-                f"{package_prefix}.mlp.experts.w13_weight",
-                "u8",
-                (experts, 2 * intermediate, hidden // 2),
-                "modelopt-nvfp4-weight-v1",
-                w13,
-                "stack0-gate-up",
-            ),
-            concat_tensor(
-                f"{package_prefix}.mlp.experts.w13_weight_scale",
-                "fp8e4m3",
-                (experts, 2 * intermediate, hidden // group_size),
-                "modelopt-nvfp4-block-scale-v1",
-                w13_scales,
-                "stack0-gate-up",
-            ),
-            concat_tensor(
-                f"{package_prefix}.mlp.experts.w13_weight_scale_2",
-                "f32",
-                (experts, 2),
-                "modelopt-nvfp4-global-scale-v1",
-                w13_globals,
-                "stack0-gate-up",
-            ),
-        )
-    )
-
-    w2 = expert_sources("down_proj", "weight", "u8", (hidden, intermediate // 2))
-    w2_scales = expert_sources(
-        "down_proj", "weight_scale", "fp8e4m3", (hidden, intermediate // group_size)
-    )
-    w2_globals = expert_sources("down_proj", "weight_scale_2", "f32", ())
-    tensors.extend(
-        (
-            concat_tensor(
-                f"{package_prefix}.mlp.experts.w2_weight",
-                "u8",
-                (experts, hidden, intermediate // 2),
-                "modelopt-nvfp4-weight-v1",
-                w2,
-                "stack0",
-            ),
-            concat_tensor(
-                f"{package_prefix}.mlp.experts.w2_weight_scale",
-                "fp8e4m3",
-                (experts, hidden, intermediate // group_size),
-                "modelopt-nvfp4-block-scale-v1",
-                w2_scales,
-                "stack0",
-            ),
-            concat_tensor(
-                f"{package_prefix}.mlp.experts.w2_weight_scale_2",
-                "f32",
-                (experts,),
-                "modelopt-nvfp4-global-scale-v1",
-                w2_globals,
-                "stack0",
-            ),
-        )
-    )
+        by_projection = [expert_sources(projection, suffix, dtype, source_shape) for projection in projections]
+        # Expert by expert: gate, up, gate, up, ...
+        sources = [tensor for expert in zip(*by_projection) for tensor in expert]
+        transform = "stack0-gate-up" if projections is gate_up else "stack0"
+        tensors.append(concat_tensor(f"{package_prefix}.mlp.experts.{name}", dtype, shape, layout, sources, transform))
     return tensors
 
 
@@ -910,12 +821,13 @@ class ConfigValue:
 
 
 class HostTensor:
-    def __init__(self, name, source, dtype=None, shape=None, layout="row-major"):
+    def __init__(self, name, source):
         self.name = name
         self.source = source
-        self.dtype = source.dtype if dtype is None else dtype
-        self.shape = source.shape if shape is None else tuple(shape)
-        self.layout = layout
+        self.dtype = source.dtype
+        self.shape = source.shape
+        self.layout = "row-major"
+        self.path = source.shard.path
         self.file = Path(source.shard.path).name
         self.offset = source.shard.data_start + source.start
         self.byte_length = source.byte_length
@@ -1097,8 +1009,7 @@ def build_head(checkpoint, mixer_prefix=None, include_lm_head=True):
 
 MTP_PACKAGE_LAYER = 48
 
-# Host-side MTP glue tensors (docs/mtp.md): read by the drafter's host norms.
-# The executor also uploads the hidden norm weight for its device norm. The
+# Host-side MTP glue tensors (docs/mtp.md): read by the drafter's host norms. The
 # FCs are device tensors the executor GEMMs against in the step (host GEMVs
 # measured ~78 ms/absorb).
 MTP_GLUE_HOST_TENSORS = (
@@ -1111,14 +1022,13 @@ MTP_GLUE_DEVICE_TENSORS = (
 )
 
 
-def build_mtp_layer(checkpoint, mtp_layer=None):
+def build_mtp_layer(checkpoint, mtp_layer):
     """The MTP decoder layer as package layer `num_hidden_layers` plus its mixer/head and glue.
 
     Returns (tensors, host): the layer in the executor's per-layer format
     (BF16 experts quantized to NVFP4), the MTP final mixer under the head
     names, and host tensors for the embedding table and glue FCs/norms."""
     text = _text_config(checkpoint.config)
-    mtp_layer = _mtp_package_layer(text) if mtp_layer is None else mtp_layer
     hidden = text["hidden_size"]
     width = text["hc_count"] * hidden
     experts = text["num_experts"]
@@ -1183,26 +1093,11 @@ def build_mtp(checkpoint):
     return tensors
 
 
-def hash_host_tensors(host):
+def hash_ranges(ranges):
+    """Set `sha256` on byte ranges of checkpoint files; each file is read once."""
     by_file = {}
-    for tensor in host:
-        by_file.setdefault(tensor.source.shard.path, []).append(tensor)
-
-    def run(item):
-        path, tensors = item
-        ranges = [(tensor.offset, tensor.offset + tensor.byte_length) for tensor in tensors]
-        for tensor, digest in zip(tensors, hash_file_and_ranges(path, ranges)):
-            tensor.sha256 = digest
-
-    with ThreadPoolExecutor(max_workers=min(8, len(by_file) or 1)) as pool:
-        list(pool.map(run, by_file.items()))
-
-
-def hash_device_tensors(device):
-    by_file = {}
-    for tensor in device:
-        for range_ in tensor.ranges:
-            by_file.setdefault(range_.path, []).append(range_)
+    for range_ in ranges:
+        by_file.setdefault(range_.path, []).append(range_)
 
     def run(item):
         path, ranges = item
@@ -1292,16 +1187,12 @@ def manifest_lines(
 
 
 def build_manifest(checkpoint, tensors, host, device, layers, project_root, force_hybrid=False):
-    return render_manifest(tensors, lambda size: manifest_lines(
-        checkpoint, tensors, host, device, layers, size, project_root, force_hybrid
-    ))
-
-
-def render_manifest(tensors, records):
     """Resolve absolute inline offsets and file size in the ASCII manifest."""
     file_bytes = 0
     for _ in range(100):
-        lines = records(file_bytes)
+        lines = manifest_lines(
+            checkpoint, tensors, host, device, layers, file_bytes, project_root, force_hybrid
+        )
         header_len = len("\n".join(lines).encode("ascii")) + 1
         if tensors:
             offset = align(header_len)
@@ -1377,7 +1268,6 @@ def export_package(
             raise ExportError("output must be outside the read-only checkpoint directory")
         text = _text_config(checkpoint.config)
         layer_types = _layer_types(text)
-        mtp_layer = None
         if mtp_package:
             mtp_layer = _mtp_package_layer(text)
             if not layer_types or len(layer_types) != mtp_layer:
@@ -1433,8 +1323,8 @@ def export_package(
             tensors = [tensor for tensor, reference in zip(tensors, referenced) if reference is None]
         for tensor in tensors:
             tensor.hash()
-        hash_host_tensors(host)
-        hash_device_tensors(device)
+        hash_ranges(host)
+        hash_ranges(range_ for tensor in device for range_ in tensor.ranges)
         header = build_manifest(
             checkpoint, tensors, host, device, layers, project_root, force_hybrid=mtp_package
         )

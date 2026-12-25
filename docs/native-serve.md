@@ -773,7 +773,7 @@ unchanged, and no field is added.
   engine that can only fail.
 - **Shared setup, no forked flags.** `serve::engine::EngineConfig` owns
   every engine flag and `load_engine` owns construction (package load
-  order, draft vocab/head, peer-payload probe and fallback logging).
+  order, draft head, peer-payload probe and fallback logging).
   `sm80-generate` now parses through the same config and loads through
   the same function, keeping only its reporting loop; `sm80-serve` adds
   listen/model/queue flags on top. Each native worker owns the CUDA contexts
@@ -844,7 +844,7 @@ unchanged, and no field is added.
   --serve` (usually via `--tokenizer-command ../tools/tokenize_image.sh`,
   which passes `-i` to Docker in this mode) speaks JSON lines.
   `{"op":"encode_chat","messages":[...],"tools":[...],"chat_template_kwargs":...}` →
-  `{"prompt_ids":[...]}`, `{"op":"encode_raw","text":"..."}` → `{"prompt_ids":[...]}`,
+  `{"prompt_ids":[...]}`,
   `{"op":"decode_marked","ids":[...]}` → `{"text":...}` (see "Reply tags
   are tokens" above), and
   `{"op":"token_ids","added":"<tool_call>","plain":["\n","<"]}` →
@@ -899,8 +899,7 @@ unchanged, and no field is added.
 - `serve::engine` `prefix_cache_*`, `serve::http` `batched_prefix_cache_*`
   and `batched_engine_death_releases_retained_prefixes`: the prefix cache
   (list in `docs/prefix-cache.md`, CPU evidence).
-- `serve::engine`: shared flag parsing/cross-checks, draft-vocab
-  (incl. negative/non-integer id rejection) and EOS parsing (moved
+- `serve::engine`: shared flag parsing/cross-checks and EOS parsing (moved
   from `sm80-generate`'s tests), mock engine EOS/cap/abort/context
   behavior, checked-arithmetic validation, injected mid-step failure.
 - `serve::http`: mock-engine end-to-end HTTP — non-streaming JSON +

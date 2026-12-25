@@ -5,7 +5,7 @@ Default mode is a dry run that requires no GPU, writes no files, and prints
 the planned verification matrix. Pass `--execute --kernels DIR` on an SM80 GPU
 host to load `small_gemm_cuda.cubin` and verify:
   - Manifest format, SHA-256 on every entry, and CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0
-  - Exact BF16 parity (<= 1 ULP vs FP32 reference, plus N8 vs N16 cross-parity)
+  - BF16 parity vs FP32 reference
     for M = 1..8, N in {8, 1280, 1792, 1800, 2560}, K in {64, 192, 640, 2560, 6144}
   - Fused `silu_and_mul + shared_down` (`bf16_silu_mul_gemm_tc_m8_{n8,n16}_cuda`)
     for M = 1..8, N = 2560, K = 640, lda in {1280, 1800}
@@ -15,7 +15,7 @@ host to load `small_gemm_cuda.cubin` and verify:
   - Invalid-dimension guards (M=0, M=9, N=0, N=4, K=0, K=32, lda<2K, ldc=N-1, null pointers)
   - Determinism across repeated launches
 Pass `--bench` alongside `--execute` to run batched (200-launch) CUDA-event
-microbenchmarks comparing row-major N8, prepacked N8, N16, fused `silu_mul + shared_down`,
+microbenchmarks comparing row-major N8, prepacked N8, fused `silu_mul + shared_down`,
 and cuBLASLt (`torch.mm`) at M = 1, 5, 7, 8 with effective HBM bandwidth (GB/s) and speedup.
 """
 
@@ -27,18 +27,13 @@ from pathlib import Path
 import sys
 from typing import Any
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools._cuda_test_common import (
     Driver,
-    bf16_bits_to_f32_np,
     bf16_max_ulp as _bf16_ulp_diff_torch,
-    f32_to_bf16_bits_np,
-    f32_to_bf16_rn_np,
     time_batched_us,
 )
 
@@ -108,40 +103,6 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
-def reference_bf16_gemm_np(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Exact BF16-input FP32-accumulate BF16-output GEMM: C[M, N] = A[M, K] @ B[N, K]^T."""
-    a32 = f32_to_bf16_rn_np(a)
-    b32 = f32_to_bf16_rn_np(b)
-    return f32_to_bf16_rn_np(a32 @ b32.T)
-
-
-def reference_bf16_silu_mul_gemm_np(
-    gate_up: np.ndarray, b: np.ndarray, k: int
-) -> np.ndarray:
-    """Exact BF16 silu(gate) * up followed by BF16-input FP32-acc GEMM."""
-    gu32 = f32_to_bf16_rn_np(gate_up)
-    gate = gu32[:, :k]
-    up = gu32[:, k : 2 * k]
-    sig = np.float32(1.0) / (np.float32(1.0) + np.exp(-gate).astype(np.float32))
-    hidden = f32_to_bf16_rn_np((gate * sig).astype(np.float32) * up)
-    return reference_bf16_gemm_np(hidden, b)
-
-
-def reference_bf16_repack_b_tc_m8_np(b_bf16_u16: np.ndarray) -> np.ndarray:
-    """Exact CPU reference for `bf16_repack_b_tc_m8_cuda` tile-major MMA bijection."""
-    arr = np.asarray(b_bf16_u16, dtype=np.uint16)
-    assert arr.ndim == 2
-    n, k = arr.shape
-    assert n >= 8 and n % 8 == 0 and k >= 64 and k % 64 == 0
-    num_tiles = n // 8
-    num_k32 = k // 32
-    # Each (n_tile, g in 0..7, kb, t in 0..3) holds 8 BF16 elements = 4 bf16x2 words.
-    # transpose_words maps lane (g, t) word s -> original lane (g, s) word t.
-    words = arr.reshape(num_tiles, 8, num_k32, 4, 4, 2)  # (tile, g, kb, s, word_t, pair)
-    transposed = np.transpose(words, (0, 2, 1, 4, 3, 5))  # (tile, kb, g, t, s, pair)
-    return transposed.reshape(n, k)
-
-
 def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any]:
     return {
         "mode": "dry-run",
@@ -187,8 +148,8 @@ def dry_run_plan(kernels_dir: Path | None, bench: bool = False) -> dict[str, Any
     }
 
 
-def _bench_cuda_fn(fn, *, warmup: int = BENCH_WARMUP, iters: int = BENCH_ITERS) -> float:
-    return time_batched_us(fn, warmup, iters)
+def _bench_cuda_fn(fn) -> float:
+    return time_batched_us(fn, BENCH_WARMUP, BENCH_ITERS)
 
 
 def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str, Any]:
@@ -226,6 +187,12 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     gen = torch.Generator(device=device)
     gen.manual_seed(20261128)
 
+    def prepare_launch(name, grid, *arguments):
+        return driver.prepare_launch(functions[name], grid, (TC_M8_THREADS, 1, 1), 0, arguments, stream)
+
+    def launch(name, grid, *arguments):
+        prepare_launch(name, grid, *arguments)()
+
     # 1. Invalid-dimension and null-pointer guards.
     guard_sentinel = torch.full((8, 64), 3.25, dtype=torch.bfloat16, device=device)
     guard_out = guard_sentinel.clone()
@@ -246,19 +213,11 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     ]
     for name, n_tile in (
         ("bf16_gemm_tc_m8_n8_cuda", TC_M8_N8_TILE),
-        ("bf16_gemm_tc_m8_n16_cuda", TC_M8_N16_TILE),
         ("bf16_gemm_tc_m8_n8_prepacked_cuda", TC_M8_N8_TILE),
     ):
         for a_arg, b_arg, c_arg, m, n, k, ldc in bad_cases:
             gx = max(1, _cdiv(max(n, 8), n_tile))
-            driver.launch(
-                functions[name],
-                (gx, 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [a_arg, b_arg, c_arg, m, n, k, ldc],
-                stream,
-            )
+            launch(name, (gx, 1, 1), a_arg, b_arg, c_arg, m, n, k, ldc)
     bad_silu_cases = [
         (guard_a, guard_b, guard_out, 4, 64, 64, 120, 64),  # lda < 2*k
         (guard_a, guard_b, guard_out, 4, 64, 64, 132, 64),  # lda % 8 != 0
@@ -273,14 +232,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         ("bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda", TC_M8_N16_TILE),
     ):
         for a_arg, b_arg, c_arg, m, n, k, lda, ldc in bad_silu_cases:
-            driver.launch(
-                functions[name],
-                (max(1, _cdiv(max(n, 8), n_tile)), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [a_arg, b_arg, c_arg, m, n, k, lda, ldc],
-                stream,
-            )
+            launch(name, (max(1, _cdiv(max(n, 8), n_tile)), 1, 1), a_arg, b_arg, c_arg, m, n, k, lda, ldc)
     guard_partials = torch.zeros((64 * 8 * 64,), dtype=torch.float32, device=device)
     guard_locks = torch.zeros((64,), dtype=torch.int32, device=device)
     for m, n, k, ldc, sk in (
@@ -290,34 +242,20 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         (4, 96, 2560, 96, 0),
         (4, 96, 2560, 96, TC_M8_SMALL_N_MAX_SPLIT_K + 1),
     ):
-        driver.launch(
-            functions["bf16_gemm_tc_m8_small_n_sk_cuda"],
-            (max(1, _cdiv(max(n, 8), TC_M8_N8_TILE)), max(1, min(sk, 8)), 1),
-            (TC_M8_THREADS, 1, 1),
-            0,
-            [guard_a, guard_b, guard_out, guard_partials, guard_locks, m, n, k, ldc, sk],
-            stream,
+        launch(
+            "bf16_gemm_tc_m8_small_n_sk_cuda", (max(1, _cdiv(max(n, 8), TC_M8_N8_TILE)), max(1, min(sk, 8)), 1),
+            guard_a, guard_b, guard_out, guard_partials, guard_locks, m, n, k, ldc, sk,
         )
     # Repack aliasing guard: b_in == b_out must be a no-op.
     repack_guard = guard_b.clone()
-    driver.launch(
-        functions["bf16_repack_b_tc_m8_cuda"],
-        (_cdiv(64, TC_M8_N8_TILE), 1, 1),
-        (TC_M8_THREADS, 1, 1),
-        0,
-        [repack_guard, repack_guard, 64, 64],
-        stream,
-    )
+    launch("bf16_repack_b_tc_m8_cuda", (_cdiv(64, TC_M8_N8_TILE), 1, 1), repack_guard, repack_guard, 64, 64)
     torch.cuda.synchronize(device)
     assert torch.equal(guard_out, guard_sentinel), "kernel wrote to output on invalid args"
     assert torch.equal(repack_guard, guard_b), "repack kernel mutated aliased buffer"
 
-    # 2. Full (M, N, K) parity matrix for N8, N16, and prepacked N8.
+    # 2. Full (M, N, K) parity matrix for N8 and prepacked N8.
     max_abs_n8 = 0.0
-    max_abs_n16 = 0.0
     max_ulp_n8 = 0
-    max_ulp_n16 = 0
-    max_n8_vs_n16_ulp = 0
     max_n8_vs_prepacked_ulp = 0
     checked_cases = 0
 
@@ -325,14 +263,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         b = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen) * (k**-0.5)
         b_orig = b.clone()
         b_prepacked = torch.empty_like(b)
-        driver.launch(
-            functions["bf16_repack_b_tc_m8_cuda"],
-            (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-            (TC_M8_THREADS, 1, 1),
-            0,
-            [b, b_prepacked, n, k],
-            stream,
-        )
+        launch("bf16_repack_b_tc_m8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1), b, b_prepacked, n, k)
         torch.cuda.synchronize(device)
         assert torch.equal(b, b_orig), f"repack clobbered row-major weight at N={n} K={k}"
 
@@ -340,40 +271,13 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=gen)
             out_n8 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
             out_n8_rep = torch.empty((m, n), dtype=torch.bfloat16, device=device)
-            out_n16 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
             out_pre = torch.empty((m, n), dtype=torch.bfloat16, device=device)
 
-            driver.launch(
-                functions["bf16_gemm_tc_m8_n8_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [a, b, out_n8, m, n, k, n],
-                stream,
-            )
-            driver.launch(
-                functions["bf16_gemm_tc_m8_n8_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [a, b, out_n8_rep, m, n, k, n],
-                stream,
-            )
-            driver.launch(
-                functions["bf16_gemm_tc_m8_n16_cuda"],
-                (_cdiv(n, TC_M8_N16_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [a, b, out_n16, m, n, k, n],
-                stream,
-            )
-            driver.launch(
-                functions["bf16_gemm_tc_m8_n8_prepacked_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [a, b_prepacked, out_pre, m, n, k, n],
-                stream,
+            launch("bf16_gemm_tc_m8_n8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1), a, b, out_n8, m, n, k, n)
+            launch("bf16_gemm_tc_m8_n8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1), a, b, out_n8_rep, m, n, k, n)
+            launch(
+                "bf16_gemm_tc_m8_n8_prepacked_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1),
+                a, b_prepacked, out_pre, m, n, k, n,
             )
             torch.cuda.synchronize(device)
 
@@ -381,28 +285,16 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
             ref = (a.float() @ b.float().T).to(torch.bfloat16)
             abs_n8 = float((out_n8.float() - ref.float()).abs().max().item())
-            abs_n16 = float((out_n16.float() - ref.float()).abs().max().item())
             ulp_n8 = _bf16_ulp_diff_torch(out_n8, ref)
-            ulp_n16 = _bf16_ulp_diff_torch(out_n16, ref)
-            cross_ulp = _bf16_ulp_diff_torch(out_n8, out_n16)
             pre_ulp = _bf16_ulp_diff_torch(out_n8, out_pre)
 
             max_abs_n8 = max(max_abs_n8, abs_n8)
-            max_abs_n16 = max(max_abs_n16, abs_n16)
             max_ulp_n8 = max(max_ulp_n8, ulp_n8)
-            max_ulp_n16 = max(max_ulp_n16, ulp_n16)
-            max_n8_vs_n16_ulp = max(max_n8_vs_n16_ulp, cross_ulp)
             max_n8_vs_prepacked_ulp = max(max_n8_vs_prepacked_ulp, pre_ulp)
             checked_cases += 1
 
             assert torch.allclose(out_n8.float(), ref.float(), atol=2e-2, rtol=1e-2), (
                 f"n8 parity fail M={m} N={n} K={k}: max_abs={abs_n8} ulp={ulp_n8}"
-            )
-            assert torch.allclose(out_n16.float(), ref.float(), atol=2e-2, rtol=1e-2), (
-                f"n16 parity fail M={m} N={n} K={k}: max_abs={abs_n16} ulp={ulp_n16}"
-            )
-            assert cross_ulp == 0, (
-                f"n8 vs n16 mismatch at M={m} N={n} K={k}: cross_ulp={cross_ulp}"
             )
             assert pre_ulp == 0, (
                 f"n8 vs prepacked mismatch at M={m} N={n} K={k}: pre_ulp={pre_ulp}"
@@ -417,14 +309,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
     for n, k, lda in SILU_MUL_SHAPES_NKLDA:
         b = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen) * (k**-0.5)
         b_prepacked = torch.empty_like(b)
-        driver.launch(
-            functions["bf16_repack_b_tc_m8_cuda"],
-            (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-            (TC_M8_THREADS, 1, 1),
-            0,
-            [b, b_prepacked, n, k],
-            stream,
-        )
+        launch("bf16_repack_b_tc_m8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1), b, b_prepacked, n, k)
         for m in TEST_MS:
             # Test with a 512-element prefix offset when lda == 1800 to mirror small_gemm_fused.
             if lda == 1800:
@@ -444,45 +329,25 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             out_sp = torch.empty((m, n), dtype=torch.bfloat16, device=device)
             out_sp16 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
 
-            driver.launch(
-                functions["bf16_gemm_tc_m8_n8_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [hidden, b, ref_2stage, m, n, k, n],
-                stream,
+            launch(
+                "bf16_gemm_tc_m8_n8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1),
+                hidden, b, ref_2stage, m, n, k, n,
             )
-            driver.launch(
-                functions["bf16_silu_mul_gemm_tc_m8_n8_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [gate_up_ptr, b, out_s8, m, n, k, lda, n],
-                stream,
+            launch(
+                "bf16_silu_mul_gemm_tc_m8_n8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1),
+                gate_up_ptr, b, out_s8, m, n, k, lda, n,
             )
-            driver.launch(
-                functions["bf16_silu_mul_gemm_tc_m8_n16_cuda"],
-                (_cdiv(n, TC_M8_N16_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [gate_up_ptr, b, out_s16, m, n, k, lda, n],
-                stream,
+            launch(
+                "bf16_silu_mul_gemm_tc_m8_n16_cuda", (_cdiv(n, TC_M8_N16_TILE), 1, 1),
+                gate_up_ptr, b, out_s16, m, n, k, lda, n,
             )
-            driver.launch(
-                functions["bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [gate_up_ptr, b_prepacked, out_sp, m, n, k, lda, n],
-                stream,
+            launch(
+                "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1),
+                gate_up_ptr, b_prepacked, out_sp, m, n, k, lda, n,
             )
-            driver.launch(
-                functions["bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda"],
-                (_cdiv(n, TC_M8_N16_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [gate_up_ptr, b_prepacked, out_sp16, m, n, k, lda, n],
-                stream,
+            launch(
+                "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda", (_cdiv(n, TC_M8_N16_TILE), 1, 1),
+                gate_up_ptr, b_prepacked, out_sp16, m, n, k, lda, n,
             )
             torch.cuda.synchronize(device)
             ulp = _bf16_ulp_diff_torch(out_s8, ref_2stage)
@@ -518,21 +383,13 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
             sentinel_val = torch.tensor(-7.5, dtype=torch.bfloat16, device=device)
             out1 = torch.full((m, ldc), -7.5, dtype=torch.bfloat16, device=device)
             out2 = torch.full((m, ldc), -7.5, dtype=torch.bfloat16, device=device)
-            driver.launch(
-                functions["bf16_gemm_tc_m8_small_n_sk_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), sk, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [a, b, out1, sk_partials, sk_locks, m, n, k, ldc, sk],
-                stream,
+            launch(
+                "bf16_gemm_tc_m8_small_n_sk_cuda", (_cdiv(n, TC_M8_N8_TILE), sk, 1),
+                a, b, out1, sk_partials, sk_locks, m, n, k, ldc, sk,
             )
-            driver.launch(
-                functions["bf16_gemm_tc_m8_small_n_sk_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), sk, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [a, b, out2, sk_partials, sk_locks, m, n, k, ldc, sk],
-                stream,
+            launch(
+                "bf16_gemm_tc_m8_small_n_sk_cuda", (_cdiv(n, TC_M8_N8_TILE), sk, 1),
+                a, b, out2, sk_partials, sk_locks, m, n, k, ldc, sk,
             )
             torch.cuda.synchronize(device)
             assert int(sk_locks.abs().sum().item()) == 0, (
@@ -558,24 +415,16 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=gen)
         b = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen) * (k**-0.5)
         ref = (a.float() @ b.float().T).to(torch.bfloat16)
-        for name, n_tile in (("bf16_gemm_tc_m8_n8_cuda", TC_M8_N8_TILE), ("bf16_gemm_tc_m8_n16_cuda", TC_M8_N16_TILE)):
-            sentinel_val = torch.tensor(-7.5, dtype=torch.bfloat16, device=device)
-            out = torch.full((m, ldc), -7.5, dtype=torch.bfloat16, device=device)
-            driver.launch(
-                functions[name],
-                (_cdiv(n, n_tile), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [a, b, out, m, n, k, ldc],
-                stream,
-            )
-            torch.cuda.synchronize(device)
-            assert torch.allclose(out[:, :n].float(), ref.float(), atol=2e-2, rtol=1e-2), (
-                f"{name} strided ldc={ldc} parity fail M={m} N={n} K={k}"
-            )
-            assert torch.all(out[:, n:] == sentinel_val), (
-                f"{name} clobbered padding columns beyond N={n} (ldc={ldc})"
-            )
+        sentinel_val = torch.tensor(-7.5, dtype=torch.bfloat16, device=device)
+        out = torch.full((m, ldc), -7.5, dtype=torch.bfloat16, device=device)
+        launch("bf16_gemm_tc_m8_n8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1), a, b, out, m, n, k, ldc)
+        torch.cuda.synchronize(device)
+        assert torch.allclose(out[:, :n].float(), ref.float(), atol=2e-2, rtol=1e-2), (
+            f"n8 strided ldc={ldc} parity fail M={m} N={n} K={k}"
+        )
+        assert torch.all(out[:, n:] == sentinel_val), (
+            f"n8 clobbered padding columns beyond N={n} (ldc={ldc})"
+        )
 
     result: dict[str, Any] = {
         "mode": "execute",
@@ -586,10 +435,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         "strided_ldc_cases": len(STRIDED_LDC_CASES),
         "local_size_bytes": local_sizes,
         "max_abs_n8": max_abs_n8,
-        "max_abs_n16": max_abs_n16,
         "max_ulp_n8": max_ulp_n8,
-        "max_ulp_n16": max_ulp_n16,
-        "max_n8_vs_n16_ulp": max_n8_vs_n16_ulp,
         "max_n8_vs_prepacked_ulp": max_n8_vs_prepacked_ulp,
         "max_silu_mul_ulp": max_silu_ulp,
         "max_silu_mul_cross_ulp": max_silu_cross_ulp,
@@ -603,46 +449,22 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         for n, k in BENCH_SHAPES_NK:
             b = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen) * (k**-0.5)
             b_pre = torch.empty_like(b)
-            driver.launch(
-                functions["bf16_repack_b_tc_m8_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [b, b_pre, n, k],
-                stream,
-            )
+            launch("bf16_repack_b_tc_m8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1), b, b_pre, n, k)
             torch.cuda.synchronize(device)
             shape_entry: dict[str, Any] = {}
             for m in BENCH_MS:
                 a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=gen)
                 out_n8 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
                 out_pre = torch.empty((m, n), dtype=torch.bfloat16, device=device)
-                out_n16 = torch.empty((m, n), dtype=torch.bfloat16, device=device)
                 out_cublas = torch.empty((m, n), dtype=torch.bfloat16, device=device)
 
-                launch_n8 = driver.prepare_launch(
-                    functions["bf16_gemm_tc_m8_n8_cuda"],
-                    (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                    (TC_M8_THREADS, 1, 1),
-                    0,
-                    [a, b, out_n8, m, n, k, n],
-                    stream,
+                launch_n8 = prepare_launch(
+                    "bf16_gemm_tc_m8_n8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1),
+                    a, b, out_n8, m, n, k, n,
                 )
-                launch_pre = driver.prepare_launch(
-                    functions["bf16_gemm_tc_m8_n8_prepacked_cuda"],
-                    (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                    (TC_M8_THREADS, 1, 1),
-                    0,
-                    [a, b_pre, out_pre, m, n, k, n],
-                    stream,
-                )
-                launch_n16 = driver.prepare_launch(
-                    functions["bf16_gemm_tc_m8_n16_cuda"],
-                    (_cdiv(n, TC_M8_N16_TILE), 1, 1),
-                    (TC_M8_THREADS, 1, 1),
-                    0,
-                    [a, b, out_n16, m, n, k, n],
-                    stream,
+                launch_pre = prepare_launch(
+                    "bf16_gemm_tc_m8_n8_prepacked_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1),
+                    a, b_pre, out_pre, m, n, k, n,
                 )
                 bt = b.t()
 
@@ -651,26 +473,19 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
 
                 t_n8 = _bench_cuda_fn(launch_n8)
                 t_pre = _bench_cuda_fn(launch_pre)
-                t_n16 = _bench_cuda_fn(launch_n16)
                 t_cublas = _bench_cuda_fn(launch_cublas)
 
                 total_bytes = 2 * (m * k + n * k + m * n)
                 shape_entry[f"M={m}"] = {
                     "n8_us": round(t_n8, 3),
                     "n8_prepacked_us": round(t_pre, 3),
-                    "n16_us": round(t_n16, 3),
                     "cublaslt_us": round(t_cublas, 3),
                     "n8_gbps": round((total_bytes / (t_n8 * 1e-6)) / 1e9, 1),
                     "n8_prepacked_gbps": round((total_bytes / (t_pre * 1e-6)) / 1e9, 1),
-                    "n16_gbps": round((total_bytes / (t_n16 * 1e-6)) / 1e9, 1),
                     "cublaslt_gbps": round((total_bytes / (t_cublas * 1e-6)) / 1e9, 1),
                     "n8_vs_cublaslt_speedup": round(t_cublas / t_n8, 3),
                     "n8_prepacked_vs_cublaslt_speedup": round(t_cublas / t_pre, 3),
-                    "n16_vs_cublaslt_speedup": round(t_cublas / t_n16, 3),
-                    "winner": min(
-                        (("n8", t_n8), ("n8_prepacked", t_pre), ("n16", t_n16)),
-                        key=lambda kv: kv[1],
-                    )[0],
+                    "winner": "n8" if t_n8 <= t_pre else "n8_prepacked",
                 }
             bench_results[f"N={n}_K={k}"] = shape_entry
 
@@ -678,14 +493,7 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
         for n, k, lda in BENCH_SILU_MUL_SHAPES_NKLDA:
             b = torch.randn((n, k), dtype=torch.bfloat16, device=device, generator=gen) * (k**-0.5)
             b_pre = torch.empty_like(b)
-            driver.launch(
-                functions["bf16_repack_b_tc_m8_cuda"],
-                (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                (TC_M8_THREADS, 1, 1),
-                0,
-                [b, b_pre, n, k],
-                stream,
-            )
+            launch("bf16_repack_b_tc_m8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1), b, b_pre, n, k)
             torch.cuda.synchronize(device)
             bt = b.t()
             shape_entry = {}
@@ -695,37 +503,21 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 hidden = torch.empty((m, k), dtype=torch.bfloat16, device=device)
                 out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
 
-                launch_s8 = driver.prepare_launch(
-                    functions["bf16_silu_mul_gemm_tc_m8_n8_cuda"],
-                    (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                    (TC_M8_THREADS, 1, 1),
-                    0,
-                    [gu_ptr, b, out, m, n, k, lda, n],
-                    stream,
+                launch_s8 = prepare_launch(
+                    "bf16_silu_mul_gemm_tc_m8_n8_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1),
+                    gu_ptr, b, out, m, n, k, lda, n,
                 )
-                launch_sp = driver.prepare_launch(
-                    functions["bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda"],
-                    (_cdiv(n, TC_M8_N8_TILE), 1, 1),
-                    (TC_M8_THREADS, 1, 1),
-                    0,
-                    [gu_ptr, b_pre, out, m, n, k, lda, n],
-                    stream,
+                launch_sp = prepare_launch(
+                    "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda", (_cdiv(n, TC_M8_N8_TILE), 1, 1),
+                    gu_ptr, b_pre, out, m, n, k, lda, n,
                 )
-                launch_s16 = driver.prepare_launch(
-                    functions["bf16_silu_mul_gemm_tc_m8_n16_cuda"],
-                    (_cdiv(n, TC_M8_N16_TILE), 1, 1),
-                    (TC_M8_THREADS, 1, 1),
-                    0,
-                    [gu_ptr, b, out, m, n, k, lda, n],
-                    stream,
+                launch_s16 = prepare_launch(
+                    "bf16_silu_mul_gemm_tc_m8_n16_cuda", (_cdiv(n, TC_M8_N16_TILE), 1, 1),
+                    gu_ptr, b, out, m, n, k, lda, n,
                 )
-                launch_s16p = driver.prepare_launch(
-                    functions["bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda"],
-                    (_cdiv(n, TC_M8_N16_TILE), 1, 1),
-                    (TC_M8_THREADS, 1, 1),
-                    0,
-                    [gu_ptr, b_pre, out, m, n, k, lda, n],
-                    stream,
+                launch_s16p = prepare_launch(
+                    "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda", (_cdiv(n, TC_M8_N16_TILE), 1, 1),
+                    gu_ptr, b_pre, out, m, n, k, lda, n,
                 )
                 g_view = gu[:, 512 : 512 + k] if lda == 1800 else gu[:, :k]
                 u_view = gu[:, 512 + k : 512 + 2 * k] if lda == 1800 else gu[:, k : 2 * k]
@@ -761,13 +553,9 @@ def execute_device_checks(kernels_dir: Path, *, bench: bool = False) -> dict[str
                 a = torch.randn((m, k), dtype=torch.bfloat16, device=device, generator=gen)
                 out_sk = torch.empty((m, n), dtype=torch.bfloat16, device=device)
                 out_cublas = torch.empty((m, n), dtype=torch.bfloat16, device=device)
-                launch_sk = driver.prepare_launch(
-                    functions["bf16_gemm_tc_m8_small_n_sk_cuda"],
-                    (_cdiv(n, TC_M8_N8_TILE), sk, 1),
-                    (TC_M8_THREADS, 1, 1),
-                    0,
-                    [a, b, out_sk, sk_partials, sk_locks, m, n, k, n, sk],
-                    stream,
+                launch_sk = prepare_launch(
+                    "bf16_gemm_tc_m8_small_n_sk_cuda", (_cdiv(n, TC_M8_N8_TILE), sk, 1),
+                    a, b, out_sk, sk_partials, sk_locks, m, n, k, n, sk,
                 )
 
                 def launch_cublas_sk(a_t=a, bt_t=bt, out_t=out_cublas) -> None:

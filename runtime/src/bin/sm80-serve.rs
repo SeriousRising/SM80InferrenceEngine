@@ -1,4 +1,4 @@
-//! Serves the native two-rank engine over the OpenAI-compatible HTTP API
+//! Serves the native engine over the OpenAI-compatible HTTP API
 //! (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`) so
 //! `sm80-frontend` and `tools/bench_suite.py` can drive it exactly like
 //! vLLM. Design and GPU commands: docs/native-serve.md.
@@ -13,22 +13,19 @@
 
 use std::error::Error;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use sm80_runtime::executor::sample::{Sampling, TOP_K_MAX};
 use sm80_runtime::serve::engine::{
-    ENGINE_USAGE, EngineConfig, MockEngine, SingleRankNativeEngine, ThinkingBudget, eos_ids,
-    load_single_gpu_dflash2_engine, load_single_gpu_engine, load_single_gpu_engine_batched,
-    native_single_gpu_batched_engine, native_single_gpu_dflash2_engine,
+    ENGINE_USAGE, EngineConfig, MockEngine, SingleRankNativeEngine, eos_ids,
+    load_single_gpu_dflash2_engine, load_single_gpu_engine,
 };
-use sm80_runtime::serve::http::{spawn_worker_batched_with_contexts, spawn_worker_with_contexts};
 use sm80_runtime::serve::thinking::close_id;
 use sm80_runtime::serve::tokenizer::{MOCK_EOS, MockTokenizer};
 use sm80_runtime::serve::tool_calls::HeaderIds;
 use sm80_runtime::serve::{
-    BatchedScheduler, DpRouter, FakeBatchBackend, MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING,
-    PersistentTokenizer, ServeConfig, Server, WorkerHandle, spawn_worker,
-    spawn_worker_batched_with_fast_ipc,
+    BatchBackend, BatchedScheduler, BatchedWorker, DpRouter, FakeBatchBackend,
+    MODEL_CARD_NON_THINKING, MODEL_CARD_THINKING, PersistentTokenizer, ServeConfig, Server,
+    Tokenizer, WorkerHandle, spawn_worker, spawn_worker_batched,
 };
 
 struct Arguments {
@@ -37,7 +34,6 @@ struct Arguments {
     mock_engine: bool,
     dry_run: bool,
     dp: usize,
-    max_batch: usize,
     batched_prefill: bool,
     prefix_cache: usize,
     engine: EngineConfig,
@@ -49,7 +45,6 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     let mut mock_engine = false;
     let mut dry_run = false;
     let mut dp: usize = 1;
-    let mut max_batch: usize = 1;
     let mut batched_prefill = false;
     let mut prefix_cache: usize = 0;
     let mut engine = EngineConfig::default();
@@ -63,6 +58,10 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
         ) {
             own_defaults.get_or_insert_with(|| argument.clone());
         }
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for {argument}"))
+        };
         match argument.as_str() {
             "--help" => {
                 println!(
@@ -87,14 +86,10 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                      --thinking-budget N          force </think> after N thinking tokens (N >= 1; needs --max-batch > 1 or --dflash2-package)\n\
                      --thinking-answer-reserve N  force </think> with at least N answer tokens left before max_tokens/context (N >= 1; needs --max-batch > 1 or --dflash2-package)\n\
                      --allow-nongreedy-as-greedy  accept sampling fields unchecked and decode greedily\n\
-                     --fast-startup-parallel      overlap parallel PLE shard hashing with single-pass upload+SHA-256\n\
-                     --fast-startup-single-pass   single-pass hash-during-upload with 8-wide AVX2 batched upload\n\
                      --fast-tokenizer-ipc         enable tokenizer prefix+exact cache and TCP_NODELAY\n\
                      --fast-host-stage            reuse decode host staging and pack GDN metadata\n\
-                     --fast-packed-lookahead      gather prefill lookahead into reusable packed pinned buffers\n\
+                     --fast-packed-lookahead      kept for old commands; only allows --router-cuda-kernels when nothing uses them\n\
                      --prefix-cache-fine-cut      retain and learn prefix cuts on a 64-token grid\n\
-                     --fast-native-tokenizer      encode prompts in-process in Rust\n\
-                     --fast-native-detokenizer    decode tokens in-process in Rust\n\
                      --dry-run                    validate arguments and print the resolved launch configuration without loading GPUs or binding a socket\n\
                      --mock-engine                in-process mock engine+tokenizer, no GPU/checkpoint (CPU smoke tests)\n\
                      Engine flags:\n{ENGINE_USAGE}"
@@ -102,20 +97,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
                 return Ok(None);
             }
             "--allow-nongreedy-as-greedy" => serve.allow_nongreedy_as_greedy = true,
-            "--fast-startup-parallel" => {
-                engine.fast_startup_parallel = true;
-                engine.options.fast_startup_single_pass = true;
-            }
-            "--fast-startup-single-pass" => engine.options.fast_startup_single_pass = true,
-            "--fast-tokenizer-ipc" => {
-                serve.fast_tokenizer_ipc = true;
-                engine.fast_tokenizer_ipc = true;
-            }
-            "--fast-native-tokenizer" => engine.fast_native_tokenizer = true,
-            "--prefix-cache-fine-cut" => engine.prefix_cache_fine_cut = true,
-            "--fast-packed-lookahead" => engine.options.fast_packed_lookahead = true,
-            "--fast-host-stage" => engine.options.fast_host_stage = true,
-            "--fast-native-detokenizer" => engine.fast_native_detokenizer = true,
+            "--fast-tokenizer-ipc" => engine.fast_tokenizer_ipc = true,
             "--model-card-sampling" => serve.model_card_sampling = true,
             "--check-topk" => engine.check_topk = true,
             "--lookup-shadow" => engine.lookup_shadow = true,
@@ -124,122 +106,97 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             "--dry-run" => dry_run = true,
             "--batched-prefill" => batched_prefill = true,
             "--group-prefix-cache" => engine.group_prefix_cache = true,
-            "--listen"
-            | "--model"
-            | "--dp"
-            | "--default-max-tokens"
-            | "--max-queued"
-            | "--max-batch"
-            | "--thinking"
-            | "--temperature"
-            | "--top-p"
-            | "--top-k"
-            | "--thinking-budget"
-            | "--thinking-answer-reserve"
-            | "--prefix-cache" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("missing value for {argument}"))?;
-                match argument.as_str() {
-                    "--listen" => {
-                        listen = value
-                            .parse()
-                            .map_err(|_| "--listen must be an IP:port address".to_owned())?
-                    }
-                    "--model" => serve.model = value,
-                    "--dp" => {
-                        dp = value
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|n| (1..=2).contains(n))
-                            .ok_or_else(|| "--dp must be 1 or 2".to_owned())?
-                    }
-                    "--thinking" => {
-                        serve.thinking = match value.as_str() {
-                            "on" => true,
-                            "off" => false,
-                            _ => return Err("--thinking must be on or off".into()),
-                        }
-                    }
-                    "--default-max-tokens" => {
-                        serve.default_max_tokens = value
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|count| *count > 0)
-                            .ok_or_else(|| {
-                                "--default-max-tokens must be a positive integer".to_owned()
-                            })?
-                    }
-                    "--max-queued" => {
-                        serve.max_queued = value
-                            .parse()
-                            .map_err(|_| "--max-queued must be a nonnegative integer".to_owned())?
-                    }
-                    "--max-batch" => {
-                        max_batch = value
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|count| {
-                                (1..=sm80_runtime::executor::MAX_REQUESTS).contains(count)
-                            })
-                            .ok_or_else(|| {
-                                format!(
-                                    "--max-batch must be in 1..={}",
-                                    sm80_runtime::executor::MAX_REQUESTS
-                                )
-                            })?
-                    }
-                    "--temperature" => {
-                        serve.sampling.temperature = value
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|t| t.is_finite() && *t >= 0.0)
-                            .ok_or_else(|| "--temperature must be 0 or more".to_owned())?
-                    }
-                    "--top-p" => {
-                        serve.sampling.top_p = value
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|p| *p > 0.0 && *p <= 1.0)
-                            .ok_or_else(|| "--top-p must be above 0 and at most 1".to_owned())?
-                    }
-                    "--top-k" => {
-                        serve.sampling.top_k = value
-                            .parse::<u32>()
-                            .ok()
-                            .filter(|k| (1..=TOP_K_MAX as u32).contains(k))
-                            .ok_or_else(|| format!("--top-k must be in 1..={TOP_K_MAX}"))?
-                    }
-                    "--thinking-budget" => {
-                        engine.thinking_budget = Some(
-                            value
-                                .parse::<usize>()
-                                .ok()
-                                .filter(|tokens| *tokens >= 1)
-                                .ok_or_else(|| {
-                                    "--thinking-budget must be an integer of 1 or more".to_owned()
-                                })?,
-                        )
-                    }
-                    "--thinking-answer-reserve" => {
-                        engine.thinking_answer_reserve = Some(
-                            value
-                                .parse::<usize>()
-                                .ok()
-                                .filter(|tokens| *tokens >= 1)
-                                .ok_or_else(|| {
-                                    "--thinking-answer-reserve must be an integer of 1 or more"
-                                        .to_owned()
-                                })?,
-                        )
-                    }
-                    "--prefix-cache" => {
-                        prefix_cache = value.parse().map_err(|_| {
-                            "--prefix-cache must be a nonnegative integer".to_owned()
-                        })?
-                    }
-                    _ => unreachable!(),
+            "--listen" => {
+                listen = value()?
+                    .parse()
+                    .map_err(|_| "--listen must be an IP:port address".to_owned())?
+            }
+            "--model" => serve.model = value()?,
+            "--dp" => {
+                dp = value()?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=2).contains(n))
+                    .ok_or_else(|| "--dp must be 1 or 2".to_owned())?
+            }
+            "--thinking" => {
+                serve.thinking = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--thinking must be on or off".into()),
                 }
+            }
+            "--default-max-tokens" => {
+                serve.default_max_tokens = value()?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| *count > 0)
+                    .ok_or_else(|| "--default-max-tokens must be a positive integer".to_owned())?
+            }
+            "--max-queued" => {
+                serve.max_queued = value()?
+                    .parse()
+                    .map_err(|_| "--max-queued must be a nonnegative integer".to_owned())?
+            }
+            "--max-batch" => {
+                serve.max_batch = value()?
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|count| (1..=sm80_runtime::executor::MAX_REQUESTS).contains(count))
+                    .ok_or_else(|| {
+                        format!(
+                            "--max-batch must be in 1..={}",
+                            sm80_runtime::executor::MAX_REQUESTS
+                        )
+                    })?
+            }
+            "--temperature" => {
+                serve.sampling.temperature = value()?
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|t| t.is_finite() && *t >= 0.0)
+                    .ok_or_else(|| "--temperature must be 0 or more".to_owned())?
+            }
+            "--top-p" => {
+                serve.sampling.top_p = value()?
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|p| *p > 0.0 && *p <= 1.0)
+                    .ok_or_else(|| "--top-p must be above 0 and at most 1".to_owned())?
+            }
+            "--top-k" => {
+                serve.sampling.top_k = value()?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|k| (1..=TOP_K_MAX as u32).contains(k))
+                    .ok_or_else(|| format!("--top-k must be in 1..={TOP_K_MAX}"))?
+            }
+            "--thinking-budget" => {
+                engine.thinking_budget = Some(
+                    value()?
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|tokens| *tokens >= 1)
+                        .ok_or_else(|| {
+                            "--thinking-budget must be an integer of 1 or more".to_owned()
+                        })?,
+                )
+            }
+            "--thinking-answer-reserve" => {
+                engine.thinking_answer_reserve = Some(
+                    value()?
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|tokens| *tokens >= 1)
+                        .ok_or_else(|| {
+                            "--thinking-answer-reserve must be an integer of 1 or more".to_owned()
+                        })?,
+                )
+            }
+            "--prefix-cache" => {
+                prefix_cache = value()?
+                    .parse()
+                    .map_err(|_| "--prefix-cache must be a nonnegative integer".to_owned())?
             }
             _ => {
                 if !engine.apply(&argument, &mut args)? {
@@ -257,6 +214,7 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
     if !mock_engine {
         engine.require_single_gpu_package()?;
     }
+    let max_batch = serve.max_batch;
     let slots = engine.slots();
     if max_batch > slots {
         return Err(format!(
@@ -319,14 +277,12 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
             );
         }
     }
-    serve.max_batch = max_batch;
     Ok(Some(Arguments {
         listen,
         serve,
         mock_engine,
         dry_run,
         dp,
-        max_batch,
         batched_prefill,
         prefix_cache,
         engine,
@@ -335,41 +291,17 @@ fn arguments_from(raw_args: impl IntoIterator<Item = String>) -> Result<Option<A
 
 fn format_dry_run_summary(arguments: &Arguments) -> String {
     let single_gpu = arguments.engine.is_single_gpu();
-    let mode = if arguments.mock_engine {
-        if arguments.max_batch > 1 {
-            if arguments.dp > 1 {
-                format!("mock-batched-dp{}", arguments.dp)
-            } else {
-                "mock-batched".to_owned()
-            }
-        } else if arguments.dp > 1 {
-            format!("mock-dp{}", arguments.dp)
-        } else {
-            "mock".to_owned()
-        }
-    } else if single_gpu {
-        if arguments.max_batch > 1 {
-            if arguments.dp > 1 {
-                format!("native-single-gpu-batched-dp{}", arguments.dp)
-            } else {
-                "native-single-gpu-batched".to_owned()
-            }
-        } else if arguments.dp > 1 {
-            format!("native-single-gpu-dp{}", arguments.dp)
-        } else {
-            "native-single-gpu".to_owned()
-        }
-    } else if arguments.max_batch > 1 {
-        "native-batched".to_owned()
-    } else {
-        "native".to_owned()
-    };
-    let devices = if single_gpu {
-        if arguments.dp > 1 {
-            format!("[{}, {}]", arguments.engine.device0, arguments.engine.device1)
-        } else {
-            format!("[{}]", arguments.engine.device0)
-        }
+    let mode = mode_name(
+        match (arguments.mock_engine, arguments.serve.max_batch > 1) {
+            (true, true) => "mock-batched",
+            (true, false) => "mock",
+            (false, true) => "native-single-gpu-batched",
+            (false, false) => "native-single-gpu",
+        },
+        arguments.dp,
+    );
+    let devices = if single_gpu && arguments.dp == 1 {
+        format!("[{}]", arguments.engine.device0)
     } else {
         format!("[{}, {}]", arguments.engine.device0, arguments.engine.device1)
     };
@@ -424,12 +356,21 @@ fn format_dry_run_summary(arguments: &Arguments) -> String {
         arguments.dp,
         arguments.listen,
         arguments.serve.model,
-        arguments.max_batch,
+        arguments.serve.max_batch,
         arguments.engine.slots(),
         arguments.engine.max_context(),
         arguments.engine.prefill_chunk,
         arguments.prefix_cache,
     )
+}
+
+/// The mode name in the start-up line and the dry run.
+fn mode_name(mode: &str, dp: usize) -> String {
+    if dp > 1 {
+        format!("{mode}-dp{dp}")
+    } else {
+        mode.to_owned()
+    }
 }
 
 fn describe(error: &dyn Error) -> String {
@@ -444,7 +385,7 @@ fn describe(error: &dyn Error) -> String {
 
 /// `--tool-call-header-newline`: the header's token ids as `tokenizer`
 /// has them, or None, and one line saying which.
-fn header_ids(tokenizer: &mut dyn sm80_runtime::serve::Tokenizer) -> Option<HeaderIds> {
+fn header_ids(tokenizer: &mut dyn Tokenizer) -> Option<HeaderIds> {
     match HeaderIds::read(tokenizer) {
         Ok(ids) => {
             eprintln!(
@@ -460,37 +401,35 @@ fn header_ids(tokenizer: &mut dyn sm80_runtime::serve::Tokenizer) -> Option<Head
     }
 }
 
-/// Resolves `--thinking-budget N`, `--thinking-answer-reserve R`, and the
-/// tokenizer's `</think>` id for per-request overrides. When either CLI flag is
+/// The tokenizer's `</think>` id for `--thinking-budget N`,
+/// `--thinking-answer-reserve R` and per-request overrides. When either CLI flag is
 /// set, a missing `</think>` token aborts startup so a run that asked for a
 /// guard cannot serve unguarded. When neither CLI flag is set, the `</think>`
 /// id is resolved best-effort so per-request API overrides work out of the box.
-fn resolve_thinking_controls(
-    tokens: Option<usize>,
-    reserve: Option<usize>,
-    tokenizer: &mut dyn sm80_runtime::serve::Tokenizer,
-) -> Result<(Option<ThinkingBudget>, Option<i32>), String> {
-    if tokens.is_none() && reserve.is_none() {
-        return Ok((None, close_id(tokenizer).ok()));
+fn think_close_id(
+    config: &EngineConfig,
+    tokenizer: &mut dyn Tokenizer,
+) -> Result<Option<i32>, String> {
+    if config.thinking_budget.is_none() && config.thinking_answer_reserve.is_none() {
+        return Ok(close_id(tokenizer).ok());
     }
     let close = close_id(tokenizer).map_err(|reason| {
-        let flag = if tokens.is_some() {
+        let flag = if config.thinking_budget.is_some() {
             "--thinking-budget"
         } else {
             "--thinking-answer-reserve"
         };
         format!("{flag} cannot be applied: {reason}")
     })?;
-    let budget = tokens.map(|limit| {
-        eprintln!("thinking budget: on; {limit} reply tokens, close token id {close}");
-        ThinkingBudget::qwen(limit, close)
-    });
-    if let Some(reserve) = reserve {
+    if let Some(tokens) = config.thinking_budget {
+        eprintln!("thinking budget: on; {tokens} reply tokens, close token id {close}");
+    }
+    if let Some(reserve) = config.thinking_answer_reserve {
         eprintln!(
             "thinking answer reserve: on; {reserve} answer tokens reserved, close token id {close}"
         );
     }
-    Ok((budget, Some(close)))
+    Ok(Some(close))
 }
 
 /// Starts both persistent tokenizer helpers concurrently with `load_engine`
@@ -526,6 +465,60 @@ where
     Ok((loaded, tokenizer, detok_tokenizer))
 }
 
+/// The token ids the header and thinking rules force, as `tokenizer` has them.
+fn forced_token_ids(
+    config: &EngineConfig,
+    tokenizer: &mut dyn Tokenizer,
+) -> Result<(Option<HeaderIds>, Option<i32>), String> {
+    let header = config
+        .tool_call_header_newline
+        .then(|| header_ids(tokenizer))
+        .flatten();
+    Ok((header, think_close_id(config, tokenizer)?))
+}
+
+/// What a worker factory does for every native engine: `load` runs on the
+/// calling thread while both tokenizer helpers start.
+fn load_with_tokenizers<E>(
+    config: &EngineConfig,
+    load: impl FnOnce() -> Result<E, Box<dyn Error>>,
+) -> Result<(E, PersistentTokenizer, PersistentTokenizer), String> {
+    let (start_tokenizer, start_detok) =
+        PersistentTokenizer::worker_startup(config.tokenizer_command()?);
+    load_parallel_startup(
+        || load().map_err(|error| describe(&*error)),
+        start_tokenizer,
+        start_detok,
+    )
+}
+
+fn batched_worker<'ctx, B: BatchBackend + 'ctx>(
+    config: &EngineConfig,
+    max_batch: usize,
+    batched_prefill: bool,
+    prefix_cache: usize,
+    eos: Vec<i64>,
+    load: impl FnOnce() -> Result<B, Box<dyn Error>>,
+) -> Result<BatchedWorker<'ctx>, String> {
+    let (backend, mut tokenizer, detok_tokenizer) = load_with_tokenizers(config, load)?;
+    let (header, think_close) = forced_token_ids(config, &mut tokenizer)?;
+    let engine = BatchedScheduler::from_config(
+        backend,
+        config,
+        max_batch,
+        batched_prefill,
+        prefix_cache,
+        eos,
+        header,
+        think_close,
+    );
+    Ok((
+        Box::new(engine),
+        Box::new(tokenizer),
+        Box::new(detok_tokenizer),
+    ))
+}
+
 async fn run() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1);
     let Some(arguments) =
@@ -542,12 +535,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let max_context = arguments.serve.max_context;
-    let batched = arguments.max_batch > 1;
+    let max_batch = arguments.serve.max_batch;
+    let batched = max_batch > 1;
     let batched_prefill = arguments.batched_prefill && batched;
     if arguments.batched_prefill && !batched {
         eprintln!("--batched-prefill ignored without --max-batch > 1");
     }
-    let lookup_shadow = arguments.engine.lookup_shadow && batched;
     if arguments.serve.model_card_sampling {
         let set = |s: Sampling| {
             format!(
@@ -562,301 +555,141 @@ async fn run() -> Result<(), Box<dyn Error>> {
         );
     }
     let prefix_cache = if batched { arguments.prefix_cache } else { 0 };
-    let group_prefix_cache = arguments.engine.group_prefix_cache;
-    let prefix_cache_fine_cut = arguments.engine.prefix_cache_fine_cut;
     if arguments.prefix_cache > 0 && !batched {
         eprintln!("--prefix-cache ignored without --max-batch > 1");
     }
-    if group_prefix_cache {
+    if arguments.engine.group_prefix_cache {
         eprintln!("group prefix cache: on (docs/prefix-cache.md)");
     }
-    if arguments.engine.fast_ple_stage {
+    if arguments.engine.options.fast_ple_stage {
         eprintln!(
             "fast PLE stage: on (parallel PLE+embed staging pool, async prefetcher, parallel prefill madvise)"
         );
     }
     let dp = arguments.dp;
-    let (workers, mode): (Vec<WorkerHandle>, String) = if arguments.mock_engine {
+    let mut workers: Vec<WorkerHandle> = Vec::with_capacity(dp);
+    let mode = if arguments.mock_engine {
         eprintln!("mock engine: no GPU or checkpoint in use (CPU smoke mode, dp={dp})");
-        let eos = arguments.engine.eos_id.unwrap_or(i64::from(MOCK_EOS));
+        let eos = vec![arguments.engine.eos_id.unwrap_or(i64::from(MOCK_EOS))];
         if batched {
-            let max_batch = arguments.max_batch;
-            let prefill_chunk = arguments.engine.prefill_chunk;
-            let slots = arguments.engine.slots();
             eprintln!(
                 "batched serving: dp {dp}, up to {max_batch} concurrent requests/replica, prefix cache {prefix_cache}"
             );
-            let header = arguments
-                .engine
-                .tool_call_header_newline
-                .then(|| header_ids(&mut MockTokenizer::default()))
-                .flatten();
-            let (budget, think_close) = resolve_thinking_controls(
-                arguments.engine.thinking_budget,
-                arguments.engine.thinking_answer_reserve,
-                &mut MockTokenizer::default(),
-            )?;
-            let answer_reserve = arguments.engine.thinking_answer_reserve;
-            let mut handles = Vec::with_capacity(dp);
+            let (header, think_close) =
+                forced_token_ids(&arguments.engine, &mut MockTokenizer::default())?;
             for _ in 0..dp {
+                let config = arguments.engine.clone();
+                let eos = eos.clone();
                 let header = header.clone();
-                let handle = spawn_worker_batched_with_fast_ipc(
-                    arguments.serve.fast_tokenizer_ipc,
-                    move || {
-                        Ok((
-                            Box::new(
-                                BatchedScheduler::new(
-                                    FakeBatchBackend {
-                                        slot_limit: slots,
-                                        ..FakeBatchBackend::default()
-                                    },
-                                    max_batch,
-                                    prefill_chunk,
-                                    max_context,
-                                    vec![eos],
-                                )
-                                .with_batched_prefill(batched_prefill)
-                                .with_prefix_cache_options(
-                                    prefix_cache,
-                                    group_prefix_cache,
-                                    prefix_cache_fine_cut,
-                                )
-                                .with_lookup_shadow(lookup_shadow)
-                                .with_tool_call_header_newline(header)
-                                .with_think_close_id(think_close)
-                                .with_thinking_budget(budget)
-                                .with_thinking_answer_reserve(answer_reserve),
-                            )
-                                as Box<dyn sm80_runtime::serve::BatchedEngine>,
-                            Box::new(MockTokenizer::default())
-                                as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                            Box::new(MockTokenizer::default())
-                                as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                        ))
-                    },
-                )
-                .map_err(Box::<dyn Error>::from)?;
-                handles.push(handle);
+                let worker = spawn_worker_batched(config.fast_tokenizer_ipc, move |_| {
+                    let backend = FakeBatchBackend {
+                        slot_limit: config.slots(),
+                        ..FakeBatchBackend::default()
+                    };
+                    let engine = BatchedScheduler::from_config(
+                        backend,
+                        &config,
+                        max_batch,
+                        batched_prefill,
+                        prefix_cache,
+                        eos,
+                        header,
+                        think_close,
+                    );
+                    Ok((
+                        Box::new(engine),
+                        Box::new(MockTokenizer::default()),
+                        Box::new(MockTokenizer::default()),
+                    ))
+                });
+                workers.push(worker?);
             }
-            let mode = if dp > 1 {
-                format!("mock-batched-dp{dp}")
-            } else {
-                "mock-batched".to_owned()
-            };
-            (handles, mode)
+            "mock-batched"
         } else {
-            let mut handles = Vec::with_capacity(dp);
             for _ in 0..dp {
-                let handle = spawn_worker(vec![eos], move || {
+                let worker = spawn_worker(eos.clone(), move |_| {
                     Ok((
                         Box::new(MockEngine {
                             max_context,
                             ..MockEngine::default()
-                        }) as Box<dyn sm80_runtime::serve::Engine>,
-                        Box::new(MockTokenizer::default())
-                            as Box<dyn sm80_runtime::serve::Tokenizer>,
-                        Box::new(MockTokenizer::default())
-                            as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
+                        }),
+                        Box::new(MockTokenizer::default()),
+                        Box::new(MockTokenizer::default()),
+                    ))
+                });
+                workers.push(worker?);
+            }
+            "mock"
+        }
+    } else {
+        let eos = eos_ids(&arguments.engine)?;
+        eprintln!("eos token ids: {eos:?}");
+        let config = &arguments.engine;
+        let device_ordinals = &[config.device0, config.device1][..dp];
+        let dflash2 = config.dflash2_enabled();
+        let mode = if dflash2 {
+            eprintln!(
+                "single-GPU Qwen4 DFlash2 serving: dp {dp}, devices {device_ordinals:?}, up to {max_batch} concurrent requests/replica, prefill chunk {}, batched prefill {batched_prefill}, dflash2_steps {}, prefix cache {prefix_cache}",
+                config.prefill_chunk,
+                config.dflash2_draft_steps(),
+            );
+            "native-single-gpu-dflash2"
+        } else if batched {
+            eprintln!(
+                "single-GPU batched serving: dp {dp}, devices {device_ordinals:?}, up to {max_batch} concurrent requests/replica, prefill chunk {}, batched prefill {batched_prefill}, prefix cache {prefix_cache}",
+                config.prefill_chunk,
+            );
+            "native-single-gpu-batched"
+        } else {
+            "native-single-gpu"
+        };
+        for &device in device_ordinals {
+            let config = config.clone();
+            let eos = eos.clone();
+            let worker = if dflash2 {
+                spawn_worker_batched(config.fast_tokenizer_ipc, move |contexts| {
+                    batched_worker(
+                        &config,
+                        max_batch,
+                        batched_prefill,
+                        prefix_cache,
+                        eos,
+                        || load_single_gpu_dflash2_engine(contexts, &config, device),
+                    )
+                })
+            } else if batched {
+                spawn_worker_batched(config.fast_tokenizer_ipc, move |contexts| {
+                    batched_worker(
+                        &config,
+                        max_batch,
+                        batched_prefill,
+                        prefix_cache,
+                        eos,
+                        || load_single_gpu_engine(contexts, &config, device),
+                    )
+                })
+            } else {
+                spawn_worker(eos, move |contexts| {
+                    let (generator, tokenizer, detok_tokenizer) =
+                        load_with_tokenizers(&config, || {
+                            load_single_gpu_engine(contexts, &config, device)
+                        })?;
+                    Ok((
+                        Box::new(SingleRankNativeEngine::new(generator, &config)),
+                        Box::new(tokenizer),
+                        Box::new(detok_tokenizer),
                     ))
                 })
-                .map_err(Box::<dyn Error>::from)?;
-                handles.push(handle);
-            }
-            let mode = if dp > 1 {
-                format!("mock-dp{dp}")
-            } else {
-                "mock".to_owned()
             };
-            (handles, mode)
+            workers.push(worker?);
         }
-    } else if arguments.engine.dflash2_enabled() {
-        let eos = eos_ids(&arguments.engine)?;
-        eprintln!("eos token ids: {eos:?}");
-        let config = arguments.engine.clone();
-        let max_batch = arguments.max_batch;
-        let device_ordinals: Vec<i32> = if dp == 2 {
-            vec![config.device0, config.device1]
-        } else {
-            vec![config.device0]
-        };
-        eprintln!(
-            "single-GPU Qwen4 DFlash2 serving: dp {dp}, devices {device_ordinals:?}, up to {max_batch} concurrent requests/replica, prefill chunk {}, batched prefill {batched_prefill}, dflash2_steps {}, prefix cache {prefix_cache}",
-            config.prefill_chunk,
-            config.dflash2_draft_steps(),
-        );
-        let mut handles = Vec::with_capacity(dp);
-        for device_ordinal in device_ordinals {
-            let config = config.clone();
-            let eos = eos.clone();
-            let handle = spawn_worker_batched_with_contexts(
-                arguments.serve.fast_tokenizer_ipc,
-                move |contexts| {
-                    let (start_tokenizer, start_detok) =
-                        PersistentTokenizer::worker_startup(config.tokenizer_command()?);
-                    let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
-                        || {
-                            load_single_gpu_dflash2_engine(contexts, &config, device_ordinal, false)
-                                .map_err(|error| describe(&*error))
-                        },
-                        start_tokenizer,
-                        start_detok,
-                    )?;
-                    let header = config
-                        .tool_call_header_newline
-                        .then(|| header_ids(&mut tokenizer))
-                        .flatten();
-                    let (budget, think_close) = resolve_thinking_controls(
-                        config.thinking_budget,
-                        config.thinking_answer_reserve,
-                        &mut tokenizer,
-                    )?;
-                    let engine = native_single_gpu_dflash2_engine(
-                        loaded,
-                        &config,
-                        max_batch,
-                        batched_prefill,
-                        prefix_cache,
-                        eos,
-                        header,
-                        budget,
-                        think_close,
-                    )?;
-                    Ok((
-                        engine,
-                        Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                        Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                    ))
-                },
-            )
-            .map_err(Box::<dyn Error>::from)?;
-            handles.push(handle);
-        }
-        let mode = if dp > 1 {
-            format!("native-single-gpu-dflash2-dp{dp}")
-        } else {
-            "native-single-gpu-dflash2".to_owned()
-        };
-        (handles, mode)
-    } else if batched {
-        let eos = eos_ids(&arguments.engine)?;
-        eprintln!("eos token ids: {eos:?}");
-        let config = arguments.engine.clone();
-        let max_batch = arguments.max_batch;
-        let device_ordinals: Vec<i32> = if dp == 2 {
-            vec![config.device0, config.device1]
-        } else {
-            vec![config.device0]
-        };
-        eprintln!(
-            "single-GPU batched serving: dp {dp}, devices {device_ordinals:?}, up to {max_batch} concurrent requests/replica, prefill chunk {}, batched prefill {batched_prefill}, prefix cache {prefix_cache}",
-            config.prefill_chunk,
-        );
-        let mut handles = Vec::with_capacity(dp);
-        for device_ordinal in device_ordinals {
-            let config = config.clone();
-            let eos = eos.clone();
-            let handle = spawn_worker_batched_with_contexts(
-                arguments.serve.fast_tokenizer_ipc,
-                move |contexts| {
-                    let (start_tokenizer, start_detok) =
-                        PersistentTokenizer::worker_startup(config.tokenizer_command()?);
-                    let (loaded, mut tokenizer, detok_tokenizer) = load_parallel_startup(
-                        || {
-                            load_single_gpu_engine_batched(contexts, &config, device_ordinal, false)
-                                .map_err(|error| describe(&*error))
-                        },
-                        start_tokenizer,
-                        start_detok,
-                    )?;
-                    let header = config
-                        .tool_call_header_newline
-                        .then(|| header_ids(&mut tokenizer))
-                        .flatten();
-                    let (budget, think_close) = resolve_thinking_controls(
-                        config.thinking_budget,
-                        config.thinking_answer_reserve,
-                        &mut tokenizer,
-                    )?;
-                    let engine = native_single_gpu_batched_engine(
-                        loaded,
-                        &config,
-                        max_batch,
-                        batched_prefill,
-                        prefix_cache,
-                        eos,
-                        header,
-                        budget,
-                        think_close,
-                    )?;
-                    Ok((
-                        engine,
-                        Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                        Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                    ))
-                },
-            )
-            .map_err(Box::<dyn Error>::from)?;
-            handles.push(handle);
-        }
-        let mode = if dp > 1 {
-            format!("native-single-gpu-batched-dp{dp}")
-        } else {
-            "native-single-gpu-batched".to_owned()
-        };
-        (handles, mode)
-    } else {
-        let eos = eos_ids(&arguments.engine)?;
-        eprintln!("eos token ids: {eos:?}");
-        let config = arguments.engine.clone();
-        let device_ordinals: Vec<i32> = if dp == 2 {
-            vec![config.device0, config.device1]
-        } else {
-            vec![config.device0]
-        };
-        let mut handles = Vec::with_capacity(dp);
-        for device_ordinal in device_ordinals {
-            let config = config.clone();
-            let eos = eos.clone();
-            let handle = spawn_worker_with_contexts(eos, move |contexts| {
-                let (start_tokenizer, start_detok) =
-                    PersistentTokenizer::worker_startup(config.tokenizer_command()?);
-                let (loaded, tokenizer, detok_tokenizer) = load_parallel_startup(
-                    || {
-                        load_single_gpu_engine(contexts, &config, device_ordinal, false)
-                            .map_err(|error| describe(&*error))
-                    },
-                    start_tokenizer,
-                    start_detok,
-                )?;
-                let engine = SingleRankNativeEngine::new(loaded, &config);
-                Ok((
-                    Box::new(engine) as Box<dyn sm80_runtime::serve::Engine>,
-                    Box::new(tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer>,
-                    Box::new(detok_tokenizer) as Box<dyn sm80_runtime::serve::Tokenizer + Send>,
-                ))
-            })
-            .map_err(Box::<dyn Error>::from)?;
-            handles.push(handle);
-        }
-        let mode = if dp > 1 {
-            format!("native-single-gpu-dp{dp}")
-        } else {
-            "native-single-gpu".to_owned()
-        };
-        (handles, mode)
+        mode
     };
-    let server = if workers.len() == 1 {
-        Server::start(arguments.listen, arguments.serve.clone(), &workers[0])
-            .map_err(|error| describe(&*error))?
-    } else {
-        let router = Arc::new(
-            DpRouter::new(&workers, arguments.max_batch, arguments.serve.max_queued)
-                .map_err(Box::<dyn Error>::from)?
-                .with_prefix_cache(prefix_cache),
-        );
-        Server::start_dp(arguments.listen, arguments.serve.clone(), router)
-            .map_err(|error| describe(&*error))?
-    };
+    let mode = mode_name(mode, dp);
+    let router = DpRouter::new(&workers, max_batch, arguments.serve.max_queued)?
+        .with_prefix_cache(prefix_cache);
+    let server = Server::start(arguments.listen, arguments.serve.clone(), router)
+        .map_err(|error| describe(&*error))?;
     println!(
         "sm80-serve ({mode}) serving {} on http://{}",
         arguments.serve.model, server.address
@@ -885,6 +718,18 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::arguments_from;
+
+    const NATIVE: [&str; 9] = [
+        "--package",
+        "qwen4-35b.qep",
+        "--kernels",
+        "kernels",
+        "--qsa-kernels",
+        "qsa",
+        "--checkpoint-dir",
+        "checkpoint",
+        "--dry-run",
+    ];
 
     fn parse(args: &[&str]) -> Result<Option<super::Arguments>, String> {
         arguments_from(args.iter().map(|arg| (*arg).to_owned()))
@@ -977,22 +822,12 @@ mod tests {
 
     #[test]
     fn single_gpu_package_cli_dry_run_and_dp2() {
-        let base = [
-            "--package",
-            "qwen4-35b.qep",
-            "--kernels",
-            "kernels",
-            "--qsa-kernels",
-            "qsa",
-            "--checkpoint-dir",
-            "checkpoint",
-            "--dry-run",
-        ];
+        let base = NATIVE;
         let args = parse(&base).unwrap().unwrap();
         assert!(args.dry_run);
         assert!(args.engine.is_single_gpu());
         assert_eq!(args.dp, 1);
-        assert_eq!(args.max_batch, 1);
+        assert_eq!(args.serve.max_batch, 1);
         let summary = super::format_dry_run_summary(&args);
         assert!(summary.contains("mode=native-single-gpu "), "{summary}");
         assert!(summary.contains("single_gpu=true"), "{summary}");
@@ -1017,7 +852,7 @@ mod tests {
         let args = parse(&batched_dp2).unwrap().unwrap();
         assert!(args.dry_run);
         assert_eq!(args.dp, 2);
-        assert_eq!(args.max_batch, 4);
+        assert_eq!(args.serve.max_batch, 4);
         let summary = super::format_dry_run_summary(&args);
         assert!(
             summary.contains("mode=native-single-gpu-batched-dp2 "),
@@ -1122,23 +957,15 @@ mod tests {
 
     #[test]
     fn dflash2_cli_dry_run_and_flag_validation() {
-        let base = [
-            "--package",
-            "qwen4-35b.qep",
-            "--kernels",
-            "kernels",
-            "--qsa-kernels",
-            "qsa",
-            "--checkpoint-dir",
-            "checkpoint",
+        let mut base = NATIVE.to_vec();
+        base.extend_from_slice(&[
             "--dflash2-package",
             "dflash2/manifest.json",
             "--dflash2-checkpoint-dir",
             "dflash2",
             "--dflash2-kernels",
             "kernels_dflash2",
-            "--dry-run",
-        ];
+        ]);
         // 1. Default --dflash2-draft-steps is 7 and enables max_decode_tokens=8.
         let args = parse(&base).unwrap().unwrap();
         assert!(args.dry_run);
@@ -1176,17 +1003,7 @@ mod tests {
             vec!["--dflash2-draft-steps", "5"],
             vec!["--dflash2-qsa-min-ctx", "4096"],
         ] {
-            let mut argv = vec![
-                "--package",
-                "qwen4-35b.qep",
-                "--kernels",
-                "kernels",
-                "--qsa-kernels",
-                "qsa",
-                "--checkpoint-dir",
-                "checkpoint",
-                "--dry-run",
-            ];
+            let mut argv = NATIVE.to_vec();
             argv.extend(orphan.iter().copied());
             assert!(parse(&argv).is_err(), "expected error for {orphan:?}");
         }
@@ -1209,7 +1026,7 @@ mod tests {
             "512",
         ]);
         let args = parse(&dflash2_guarded).unwrap().unwrap();
-        assert_eq!(args.max_batch, 1);
+        assert_eq!(args.serve.max_batch, 1);
         assert_eq!(args.engine.thinking_budget, Some(4096));
         assert_eq!(args.engine.thinking_answer_reserve, Some(512));
         let summary = super::format_dry_run_summary(&args);

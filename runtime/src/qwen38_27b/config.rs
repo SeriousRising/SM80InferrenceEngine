@@ -4,12 +4,13 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::engine_util::{json_bool, json_f32, json_usize, open_safetensors, parse_eos_ids};
 
 pub const DEFAULT_VOCAB_SIZE: usize = 248_320;
 pub const DEFAULT_HIDDEN_SIZE: usize = 5_120;
@@ -63,33 +64,6 @@ pub struct Qwen38Config {
     pub full_attention_interval: usize,
     pub layer_types: Vec<LayerKind>,
     pub eos_token_ids: Vec<i32>,
-}
-
-fn json_usize(obj: &Value, key: &str) -> Option<usize> {
-    obj.get(key).and_then(|v| v.as_u64()).map(|n| n as usize)
-}
-
-fn json_f32(obj: &Value, key: &str) -> Option<f32> {
-    obj.get(key).and_then(|v| v.as_f64()).map(|n| n as f32)
-}
-
-fn json_bool(obj: &Value, key: &str) -> Option<bool> {
-    obj.get(key).and_then(|v| v.as_bool())
-}
-
-fn parse_eos_ids(val: Option<&Value>) -> Vec<i32> {
-    match val {
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .and_then(|v| i32::try_from(v).ok())
-            .into_iter()
-            .collect(),
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 fn derive_layer_types(num_layers: usize, interval: usize) -> Vec<LayerKind> {
@@ -704,14 +678,7 @@ pub struct TensorMeta {
     pub byte_len: usize,
 }
 
-impl TensorMeta {
-    pub fn numel(&self) -> usize {
-        self.shape.iter().copied().product()
-    }
-}
-
 pub struct ShardedSafetensors {
-    pub shard_paths: Vec<PathBuf>,
     pub tensors: HashMap<String, TensorMeta>,
     shard_files: Vec<File>,
 }
@@ -743,28 +710,18 @@ impl ShardedSafetensors {
                 let mut found: Vec<PathBuf> = std::fs::read_dir(model_dir)
                     .map_err(|e| format!("read_dir {}: {e}", model_dir.display()))?
                     .filter_map(|e| e.ok().map(|x| x.path()))
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| {
-                                (n.starts_with("model-") || n.starts_with("consolidated-"))
-                                    && n.ends_with(".safetensors")
-                            })
-                    })
+                    .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
                     .collect();
-                if found.is_empty() {
-                    // Fallback: any `.safetensors` file in the directory
-                    found = std::fs::read_dir(model_dir)
-                        .map_err(|e| format!("read_dir {}: {e}", model_dir.display()))?
-                        .filter_map(|e| e.ok().map(|x| x.path()))
-                        .filter(|p| {
-                            p.extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e == "safetensors")
-                        })
-                        .collect();
-                }
                 found.sort();
+                let is_shard = |p: &PathBuf| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with("model-") || n.starts_with("consolidated-")
+                    })
+                };
+                // Fallback: any `.safetensors` file in the directory
+                if found.iter().any(is_shard) {
+                    found.retain(is_shard);
+                }
                 shard_paths = found;
             }
         }
@@ -775,89 +732,29 @@ impl ShardedSafetensors {
             ));
         }
 
-        let mut tensors = HashMap::new();
-        let mut shard_files = Vec::with_capacity(shard_paths.len());
-        for (shard_idx, path) in shard_paths.iter().enumerate() {
-            let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-            let mut len_buf = [0u8; 8];
-            f.read_exact(&mut len_buf)
-                .map_err(|e| format!("read header len {}: {e}", path.display()))?;
-            let hdr_len = u64::from_le_bytes(len_buf);
-            let mut hdr_bytes = vec![0u8; hdr_len as usize];
-            f.read_exact(&mut hdr_bytes)
-                .map_err(|e| format!("read header {}: {e}", path.display()))?;
-            let root: Value = serde_json::from_slice(&hdr_bytes)
-                .map_err(|e| format!("parse header {}: {e}", path.display()))?;
-            let obj = root
-                .as_object()
-                .ok_or_else(|| format!("safetensors header not object in {}", path.display()))?;
-            let base = 8 + hdr_len;
-            for (name, val) in obj {
-                if name == "__metadata__" {
-                    continue;
-                }
-                let dtype = val
-                    .get("dtype")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("missing dtype for {name}"))?
-                    .to_owned();
-                let shape: Vec<usize> = val
-                    .get("shape")
-                    .and_then(|v| v.as_array())
-                    .ok_or_else(|| format!("missing shape for {name}"))?
-                    .iter()
-                    .map(|v| v.as_u64().unwrap_or(0) as usize)
-                    .collect();
-                let offs = val
-                    .get("data_offsets")
-                    .and_then(|v| v.as_array())
-                    .ok_or_else(|| format!("missing data_offsets for {name}"))?;
-                if offs.len() != 2 {
-                    return Err(format!("invalid data_offsets for {name}"));
-                }
-                let o0 = offs[0].as_u64().unwrap_or(0);
-                let o1 = offs[1].as_u64().unwrap_or(0);
-                if o1 < o0 {
-                    return Err(format!("negative data_offsets range for {name}"));
-                }
-                tensors.insert(
-                    name.clone(),
-                    TensorMeta {
-                        shard_idx,
-                        dtype,
-                        shape,
-                        data_offset: base + o0,
-                        byte_len: (o1 - o0) as usize,
-                    },
-                );
-            }
-            shard_files.push(f);
+        let mut out = Self {
+            tensors: HashMap::new(),
+            shard_files: Vec::with_capacity(shard_paths.len()),
+        };
+        for path in &shard_paths {
+            out.add_shard(path)?;
         }
-
-        Ok(Self {
-            shard_paths,
-            tensors,
-            shard_files,
-        })
+        Ok(out)
     }
 
     pub fn open_file(path: &Path) -> Result<Self, String> {
-        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let mut len_buf = [0u8; 8];
-        f.read_exact(&mut len_buf)
-            .map_err(|e| format!("read header len {}: {e}", path.display()))?;
-        let hdr_len = u64::from_le_bytes(len_buf);
-        let mut hdr_bytes = vec![0u8; hdr_len as usize];
-        f.read_exact(&mut hdr_bytes)
-            .map_err(|e| format!("read header {}: {e}", path.display()))?;
-        let root: Value = serde_json::from_slice(&hdr_bytes)
-            .map_err(|e| format!("parse header {}: {e}", path.display()))?;
-        let obj = root
-            .as_object()
-            .ok_or_else(|| format!("safetensors header not object in {}", path.display()))?;
-        let base = 8 + hdr_len;
-        let mut tensors = HashMap::new();
-        for (name, val) in obj {
+        let mut out = Self {
+            tensors: HashMap::new(),
+            shard_files: Vec::with_capacity(1),
+        };
+        out.add_shard(path)?;
+        Ok(out)
+    }
+
+    fn add_shard(&mut self, path: &Path) -> Result<(), String> {
+        let (file, header, base) = open_safetensors(path)?;
+        let shard_idx = self.shard_files.len();
+        for (name, val) in &header {
             if name == "__metadata__" {
                 continue;
             }
@@ -885,10 +782,10 @@ impl ShardedSafetensors {
             if o1 < o0 {
                 return Err(format!("negative data_offsets range for {name}"));
             }
-            tensors.insert(
+            self.tensors.insert(
                 name.clone(),
                 TensorMeta {
-                    shard_idx: 0,
+                    shard_idx,
                     dtype,
                     shape,
                     data_offset: base + o0,
@@ -896,11 +793,8 @@ impl ShardedSafetensors {
                 },
             );
         }
-        Ok(Self {
-            shard_paths: vec![path.to_path_buf()],
-            tensors,
-            shard_files: vec![f],
-        })
+        self.shard_files.push(file);
+        Ok(())
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -924,34 +818,6 @@ impl ShardedSafetensors {
         ))
     }
 
-    pub fn read_raw_into(
-        &self,
-        name: &str,
-        expected_dtypes: Option<&[&str]>,
-        dst: &mut [u8],
-    ) -> Result<TensorMeta, String> {
-        let meta = self.meta(name)?.clone();
-        if let Some(allowed) = expected_dtypes
-            && !allowed.iter().any(|&dt| dt == meta.dtype)
-        {
-            return Err(format!(
-                "expected dtype in {allowed:?} for {name}, got {}",
-                meta.dtype
-            ));
-        }
-        if dst.len() != meta.byte_len {
-            return Err(format!(
-                "buffer len {} != tensor byte_len {} for {name}",
-                dst.len(),
-                meta.byte_len
-            ));
-        }
-        self.shard_files[meta.shard_idx]
-            .read_exact_at(dst, meta.data_offset)
-            .map_err(|e| format!("pread {name}: {e}"))?;
-        Ok(meta)
-    }
-
     pub fn read_raw(&self, name: &str) -> Result<(TensorMeta, Vec<u8>), String> {
         let meta = self.meta(name)?.clone();
         let mut buf = vec![0u8; meta.byte_len];
@@ -972,10 +838,10 @@ impl ShardedSafetensors {
         Ok((meta, bytes))
     }
 
-    pub fn read_bf16_u16(&self, name: &str) -> Result<(TensorMeta, Vec<u16>), String> {
+    fn read_u16(&self, name: &str, dtype: &str) -> Result<(TensorMeta, Vec<u16>), String> {
         let (meta, bytes) = self.read_raw(name)?;
-        if meta.dtype != "BF16" {
-            return Err(format!("expected BF16 for {name}, got {}", meta.dtype));
+        if meta.dtype != dtype {
+            return Err(format!("expected {dtype} for {name}, got {}", meta.dtype));
         }
         let mut out = vec![0u16; bytes.len() / 2];
         for (i, ch) in bytes.chunks_exact(2).enumerate() {
@@ -984,16 +850,12 @@ impl ShardedSafetensors {
         Ok((meta, out))
     }
 
+    pub fn read_bf16_u16(&self, name: &str) -> Result<(TensorMeta, Vec<u16>), String> {
+        self.read_u16(name, "BF16")
+    }
+
     pub fn read_f16_u16(&self, name: &str) -> Result<(TensorMeta, Vec<u16>), String> {
-        let (meta, bytes) = self.read_raw(name)?;
-        if meta.dtype != "F16" {
-            return Err(format!("expected F16 for {name}, got {}", meta.dtype));
-        }
-        let mut out = vec![0u16; bytes.len() / 2];
-        for (i, ch) in bytes.chunks_exact(2).enumerate() {
-            out[i] = u16::from_le_bytes([ch[0], ch[1]]);
-        }
-        Ok((meta, out))
+        self.read_u16(name, "F16")
     }
 
     /// Reads a BF16 tensor directly or converts an F32 tensor into BF16 `Vec<u16>`.
@@ -1195,7 +1057,7 @@ mod tests {
         );
 
         let reader = ShardedSafetensors::open(&dir).unwrap();
-        assert_eq!(reader.shard_paths.len(), 2);
+        assert_eq!(reader.shard_files.len(), 2);
         let (_, r_fp8) = reader.read_u8_or_fp8("w_fp8").unwrap();
         assert_eq!(r_fp8, fp8_bytes);
         let (_, r_u8) = reader.read_u8_or_fp8("w_u8").unwrap();

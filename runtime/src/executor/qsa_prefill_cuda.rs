@@ -10,13 +10,16 @@
 //! - `qsa_prefill_attn_merge_cuda`: vectorized split-K reduction with fused
 //!   BF16-round + sigmoid(gate), grid `(M, 6, 1)`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 
-use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
+use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, Stream};
 
-use super::grid::{Grid, GridVariables};
-use super::manifest::{KernelManifest, KernelSpec};
+use super::cuda_pack::{
+    check_abi, check_constexprs, check_entry_symbol, constexpr_map, launch_checked, load_functions,
+    read_native_manifest, require_kernels,
+};
+use super::manifest::{KernelSpec, verify_cubins};
 use super::{ExecutorError, QwenModelSpec, qsa};
 
 pub(crate) const DIRECT_KERNEL: &str = "qsa_prefill_attn_direct_cuda";
@@ -89,19 +92,6 @@ impl QsaDecodeCudaSplits {
             "32" => Ok(Self::Fixed(32)),
             _ => Err("--qsa-decode-cuda-splits must be auto, 1, 2, 4, 8, 16 or 32".to_owned()),
         }
-    }
-
-    pub(crate) fn validate(self) -> Result<(), ExecutorError> {
-        match self {
-            Self::Auto | Self::Fixed(1 | 2 | 4 | 8 | 16 | 32) => Ok(()),
-            Self::Fixed(_) => Err(ExecutorError::Manifest(
-                "--qsa-decode-cuda-splits must be auto, 1, 2, 4, 8, 16 or 32".to_owned(),
-            )),
-        }
-    }
-
-    pub fn resolve(self, tokens: u32, sm_count: u32) -> u32 {
-        self.resolve_with_v2(tokens, sm_count, false, CUDA_MAX_SPLITS)
     }
 
     pub fn resolve_with_v2(self, tokens: u32, sm_count: u32, v2: bool, max_splits: u32) -> u32 {
@@ -248,28 +238,12 @@ pub(crate) struct QsaPrefillCudaBackend<'ctx> {
 }
 
 impl<'ctx> QsaPrefillCudaBackend<'ctx> {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
-        Self::load_with_spec(ctx, directory, QwenModelSpec::QWEN38_FLASH_NEXT)
-    }
-
     pub fn load_with_spec(
         ctx: &'ctx Context,
         directory: &Path,
         model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
-        let path = directory.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let manifest = KernelManifest::parse_any(&text)?;
-        manifest.validate_device(&ctx.device_info())?;
-        if !manifest.is_native_cuda() {
-            return Err(ExecutorError::Manifest(
-                "qsa_prefill_cuda kernel set must use format sm80-cuda-kernels/v1".to_owned(),
-            ));
-        }
+        let manifest = read_native_manifest(ctx, directory, "qsa_prefill_cuda")?;
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
             if matches!(
@@ -281,23 +255,9 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
             validate_abi(&spec, &model)?;
             specs.insert(spec.name.clone(), spec);
         }
-        for name in KERNEL_NAMES {
-            if !specs.contains_key(name) {
-                return Err(ExecutorError::Manifest(format!(
-                    "qsa_prefill_cuda kernel set is missing {name}"
-                )));
-            }
-        }
-        let images = super::manifest::verify_cubins(directory, specs.values())?;
-        let mut modules = HashMap::new();
-        let mut functions = HashMap::new();
-        for spec in specs.values() {
-            if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
-            }
-            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-            functions.insert(spec.name.clone(), function);
-        }
+        require_kernels(&specs, "qsa_prefill_cuda", &KERNEL_NAMES)?;
+        let images = verify_cubins(directory, specs.values())?;
+        let functions = load_functions(ctx, &images, specs.values())?;
 
         let sm_count = ctx.multi_processor_count()?.max(1) as u32;
         let max_splits = specs[MERGE_KERNEL]
@@ -325,7 +285,6 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
         mode.resolve_with_v2(tokens, self.sm_count, v2, self.max_splits)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn launch_direct(
         &self,
         stream: &Stream<'ctx>,
@@ -378,21 +337,14 @@ impl<'ctx> QsaPrefillCudaBackend<'ctx> {
         splits: u32,
         arguments: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
-        let spec = &self.specs[name];
-        if arguments.len() != spec.arguments.len() {
-            return Err(ExecutorError::KernelArgumentMismatch(name.to_owned()));
-        }
-        let grid = spec.grid.evaluate(GridVariables {
-            m: tokens,
-            b: tokens,
-            n: splits,
-        })?;
-        stream.launch(
+        launch_checked(
+            stream,
+            &self.specs[name],
             &self.functions[name],
-            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
+            tokens,
+            splits,
             arguments,
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -407,22 +359,13 @@ fn validate_abi(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executor
         &str,
         Vec<(&str, u32)>,
     ) = match spec.name.as_str() {
-        DIRECT_KERNEL => (
+        DIRECT_KERNEL | SPLIT_KERNEL => (
             ATTN_ARGS,
-            "(M, 2, 1)",
-            vec![
-                ("HEADS", heads),
-                ("KV_HEADS", kv_heads),
-                ("D", head_dim),
-                ("BN", BN),
-                ("PAGE", qsa::PAGE as u32),
-                ("SEL_STRIDE", qsa::SELECTION_STRIDE as u32),
-                ("QKV_STRIDE", qkv_stride),
-            ],
-        ),
-        SPLIT_KERNEL => (
-            ATTN_ARGS,
-            "(M, N, 2)",
+            if spec.name == DIRECT_KERNEL {
+                "(M, 2, 1)"
+            } else {
+                "(M, N, 2)"
+            },
             vec![
                 ("HEADS", heads),
                 ("KV_HEADS", kv_heads),
@@ -450,37 +393,15 @@ fn validate_abi(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executor
             )));
         }
     };
-    if spec.entry_symbol != spec.name {
-        return Err(ExecutorError::Manifest(format!(
-            "{}: entry_symbol must match kernel name",
-            spec.name
-        )));
-    }
-    let actual: Vec<_> = spec
-        .arguments
-        .iter()
-        .map(|arg| (arg.name.as_str(), arg.argument_type.as_str()))
-        .collect();
-    if actual != expected_args {
-        return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
-    }
-    if spec.num_warps != 4 || spec.shared_memory_bytes != 0 {
-        return Err(ExecutorError::Manifest(format!(
-            "invalid qsa_prefill_cuda launch config for {} (warps={}, shared={})",
-            spec.name, spec.num_warps, spec.shared_memory_bytes
-        )));
-    }
-    let expected_grid = Grid::parse(expected_grid_str)?;
-    if spec.grid != expected_grid {
-        return Err(ExecutorError::Manifest(format!(
-            "invalid qsa_prefill_cuda grid for {}: expected {expected_grid_str}",
-            spec.name
-        )));
-    }
-    let mut expected_constexprs: BTreeMap<String, u32> = expected_consts
-        .iter()
-        .map(|&(name, value)| (name.to_owned(), value))
-        .collect();
+    check_entry_symbol(spec)?;
+    check_abi(
+        spec,
+        "qsa_prefill_cuda",
+        expected_args,
+        4,
+        expected_grid_str,
+    )?;
+    let mut expected_constexprs = constexpr_map(&expected_consts);
     if spec.name == MERGE_KERNEL
         && matches!(
             spec.constexprs.get("MAX_SPLITS").copied(),
@@ -489,13 +410,7 @@ fn validate_abi(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executor
     {
         expected_constexprs.insert("MAX_SPLITS".to_owned(), spec.constexprs["MAX_SPLITS"]);
     }
-    if spec.constexprs != expected_constexprs {
-        return Err(ExecutorError::Manifest(format!(
-            "invalid qsa_prefill_cuda constexprs for {}: expected {expected_constexprs:?}, got {:?}",
-            spec.name, spec.constexprs
-        )));
-    }
-    Ok(())
+    check_constexprs(spec, "qsa_prefill_cuda", &expected_constexprs)
 }
 
 #[cfg(test)]
@@ -561,6 +476,8 @@ mod tests {
     use crate::executor::cuda_pack_test::{TempDir, argument, edit_manifest, kernel};
     use serde_json::json;
 
+    const MODEL: QwenModelSpec = QwenModelSpec::QWEN38_FLASH_NEXT;
+
     #[test]
     fn decode_cuda_threshold_gates_below_4096() {
         assert_eq!(DECODE_CUDA_MIN_POS, 4096);
@@ -599,6 +516,9 @@ mod tests {
 
     #[test]
     fn decode_splits_override_parses_resolves_and_rejects_invalid() {
+        let resolve = |splits: QsaDecodeCudaSplits, tokens| {
+            splits.resolve_with_v2(tokens, 74, false, CUDA_MAX_SPLITS)
+        };
         assert_eq!(QsaDecodeCudaSplits::default(), QsaDecodeCudaSplits::Auto);
         assert_eq!(
             QsaDecodeCudaSplits::parse("auto").unwrap(),
@@ -614,13 +534,12 @@ mod tests {
         ] {
             let parsed = QsaDecodeCudaSplits::parse(raw).unwrap();
             assert_eq!(parsed, QsaDecodeCudaSplits::Fixed(expected));
-            assert!(parsed.validate().is_ok());
-            assert_eq!(parsed.resolve(40, 74), expected);
-            assert_eq!(parsed.resolve(5, 74), expected);
+            assert_eq!(resolve(parsed, 40), expected);
+            assert_eq!(resolve(parsed, 5), expected);
         }
-        assert_eq!(QsaDecodeCudaSplits::Auto.resolve(5, 74), 8);
-        assert_eq!(QsaDecodeCudaSplits::Auto.resolve(40, 74), 8);
-        assert_eq!(QsaDecodeCudaSplits::Auto.resolve(80, 74), 4);
+        assert_eq!(resolve(QsaDecodeCudaSplits::Auto, 5), 8);
+        assert_eq!(resolve(QsaDecodeCudaSplits::Auto, 40), 8);
+        assert_eq!(resolve(QsaDecodeCudaSplits::Auto, 80), 4);
         // Wave D3: v2 balanced decode splits (M=1 -> 32, M=2..=8 -> 16, M>8 -> v1) and legacy clamp.
         assert_eq!(decode_splits_v2(1, 74, CUDA_MAX_SPLITS), 32);
         assert_eq!(decode_splits_v2(1, 74, qsa::MAX_SPLITS), 16);
@@ -635,9 +554,6 @@ mod tests {
         for bad in ["", "0", "3", "5", "6", "12", "64", "default"] {
             assert!(QsaDecodeCudaSplits::parse(bad).is_err(), "bad={bad}");
         }
-        assert!(QsaDecodeCudaSplits::Fixed(0).validate().is_err());
-        assert!(QsaDecodeCudaSplits::Fixed(3).validate().is_err());
-        assert!(QsaDecodeCudaSplits::Fixed(64).validate().is_err());
     }
 
     #[test]
@@ -689,13 +605,15 @@ mod tests {
 
         // Missing directory/manifest fails with Io error.
         let missing = TempDir::new("missing");
-        let err = QsaPrefillCudaBackend::load(&ctx, &missing.0).err().unwrap();
+        let err = QsaPrefillCudaBackend::load_with_spec(&ctx, &missing.0, MODEL)
+            .err()
+            .unwrap();
         assert!(matches!(err, ExecutorError::Io { .. }), "{err}");
 
         // Valid pack loads with MAX_SPLITS=32 and dispatches direct, split, and merge kernels.
         let valid = TempDir::new("valid");
         write_mock_pack(&valid.0);
-        let backend = QsaPrefillCudaBackend::load(&ctx, &valid.0).unwrap();
+        let backend = QsaPrefillCudaBackend::load_with_spec(&ctx, &valid.0, MODEL).unwrap();
         assert_eq!(backend.max_splits(), CUDA_MAX_SPLITS);
         assert_eq!(
             backend.decode_splits_with_v2(1, QsaDecodeCudaSplits::Auto, true),
@@ -709,7 +627,8 @@ mod tests {
         // Legacy MAX_SPLITS=16 pack loads cleanly and clamps v2 M=1 to 16.
         let legacy16 = TempDir::new("legacy16");
         write_mock_pack_legacy_16(&legacy16.0);
-        let legacy_backend = QsaPrefillCudaBackend::load(&ctx, &legacy16.0).unwrap();
+        let legacy_backend =
+            QsaPrefillCudaBackend::load_with_spec(&ctx, &legacy16.0, MODEL).unwrap();
         assert_eq!(legacy_backend.max_splits(), qsa::MAX_SPLITS);
         assert_eq!(
             legacy_backend.decode_splits_with_v2(1, QsaDecodeCudaSplits::Auto, true),
@@ -771,14 +690,16 @@ mod tests {
         let corrupt = TempDir::new("corrupt");
         write_mock_pack(&corrupt.0);
         std::fs::write(corrupt.0.join("qsa_prefill_attn.cubin"), b"corrupted").unwrap();
-        let err = QsaPrefillCudaBackend::load(&ctx, &corrupt.0).err().unwrap();
+        let err = QsaPrefillCudaBackend::load_with_spec(&ctx, &corrupt.0, MODEL)
+            .err()
+            .unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
 
         // Missing cubin fails with Io.
         let no_cubin = TempDir::new("nocubin");
         write_mock_pack(&no_cubin.0);
         std::fs::remove_file(no_cubin.0.join("qsa_prefill_attn.cubin")).unwrap();
-        let err = QsaPrefillCudaBackend::load(&ctx, &no_cubin.0)
+        let err = QsaPrefillCudaBackend::load_with_spec(&ctx, &no_cubin.0, MODEL)
             .err()
             .unwrap();
         assert!(matches!(err, ExecutorError::Io { .. }), "{err}");
@@ -807,7 +728,9 @@ mod tests {
             let pack = TempDir::new("invalid");
             write_mock_pack(&pack.0);
             edit_manifest(&pack.0, mutate);
-            let error = QsaPrefillCudaBackend::load(&ctx, &pack.0).err().unwrap();
+            let error = QsaPrefillCudaBackend::load_with_spec(&ctx, &pack.0, MODEL)
+                .err()
+                .unwrap();
             match failure {
                 "ABI" => assert!(
                     matches!(&error, ExecutorError::KernelArgumentMismatch(_)),
@@ -826,7 +749,7 @@ mod tests {
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let legacy = TempDir::new("legacy-optional");
         write_mock_pack(&legacy.0);
-        let backend = QsaPrefillCudaBackend::load(&ctx, &legacy.0).unwrap();
+        let backend = QsaPrefillCudaBackend::load_with_spec(&ctx, &legacy.0, MODEL).unwrap();
         assert_eq!(backend.specs.len(), KERNEL_NAMES.len());
         assert!(
             KERNEL_NAMES
@@ -851,7 +774,7 @@ mod tests {
             assert_eq!(decode_splits_v2(5, sms, CUDA_MAX_SPLITS), 16);
             assert_eq!(super::super::qsa_cuda::split_count_for_sms(1, sms), 64);
             assert_eq!(super::super::qsa_cuda::split_count_for_sms(2, sms), sms / 2);
-            // At tokens=16 (32 programs < 108..126 SMs), stable_splits stays > 1 instead of 25% underfill.
+            // At tokens=16 (32 programs < 108..126 SMs), the splits stay > 1 instead of 25% underfill.
             assert!(super::super::qsa::stable_splits_for_sms(16, sms) >= 7);
             assert!(super::super::qsa::default_splits_for_sms(16, 8192, sms) >= 7);
         }

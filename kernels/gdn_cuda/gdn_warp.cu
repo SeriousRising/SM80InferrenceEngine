@@ -63,10 +63,6 @@
 #define GDN_HV 48
 #endif
 
-#ifndef PLE_CHANNELS
-#define PLE_CHANNELS 10240
-#endif
-
 namespace {
 
 constexpr int GDN_H = 16;
@@ -154,6 +150,82 @@ __device__ __forceinline__ void subwarp_reduce_sum_rows(float (&vals)[R_V]) {
     }
 }
 
+// One value row of the FP32 state is GDN_K floats, spread over the lanes of a sub-warp as
+// VEC_COUNT float4s per lane. The row helpers below act on one lane's share of a row.
+template <int VEC_COUNT>
+__device__ __forceinline__ void load_row(float4 (&row)[VEC_COUNT], const float* ptr) {
+    #pragma unroll
+    for (int c = 0; c < VEC_COUNT; ++c) {
+        row[c] = *reinterpret_cast<const float4*>(ptr + c * (GDN_K / VEC_COUNT));
+    }
+}
+
+// row *= decay, then row . x
+template <int VEC_COUNT>
+__device__ __forceinline__ float decay_dot_row(
+    float4 (&row)[VEC_COUNT], float decay, const float4 (&x)[VEC_COUNT]) {
+    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < VEC_COUNT; ++c) {
+        row[c].x *= decay;
+        row[c].y *= decay;
+        row[c].z *= decay;
+        row[c].w *= decay;
+        acc = fmaf(row[c].x, x[c].x,
+              fmaf(row[c].y, x[c].y,
+              fmaf(row[c].z, x[c].z,
+              fmaf(row[c].w, x[c].w, acc))));
+    }
+    return acc;
+}
+
+// row += s * x
+template <int VEC_COUNT>
+__device__ __forceinline__ void add_scaled_row(
+    float4 (&row)[VEC_COUNT], float s, const float4 (&x)[VEC_COUNT]) {
+    #pragma unroll
+    for (int c = 0; c < VEC_COUNT; ++c) {
+        row[c].x = fmaf(s, x[c].x, row[c].x);
+        row[c].y = fmaf(s, x[c].y, row[c].y);
+        row[c].z = fmaf(s, x[c].z, row[c].z);
+        row[c].w = fmaf(s, x[c].w, row[c].w);
+    }
+}
+
+template <int VEC_COUNT>
+__device__ __forceinline__ float dot_row(
+    const float4 (&row)[VEC_COUNT], const float4 (&x)[VEC_COUNT]) {
+    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < VEC_COUNT; ++c) {
+        acc = fmaf(row[c].x, x[c].x,
+              fmaf(row[c].y, x[c].y,
+              fmaf(row[c].z, x[c].z,
+              fmaf(row[c].w, x[c].w, acc))));
+    }
+    return acc;
+}
+
+template <int R_V, int VEC_COUNT>
+__device__ __forceinline__ void load_state(float4 (&h)[R_V][VEC_COUNT], const float* base) {
+    #pragma unroll
+    for (int r = 0; r < R_V; ++r) {
+        load_row(h[r], base + static_cast<int64_t>(r) * GDN_K);
+    }
+}
+
+template <bool STREAMING, int R_V, int VEC_COUNT>
+__device__ __forceinline__ void store_state(float* base, const float4 (&h)[R_V][VEC_COUNT]) {
+    #pragma unroll
+    for (int r = 0; r < R_V; ++r) {
+        #pragma unroll
+        for (int c = 0; c < VEC_COUNT; ++c) {
+            store_f32x4<STREAMING>(
+                base + static_cast<int64_t>(r) * GDN_K + c * (GDN_K / VEC_COUNT), h[r][c]);
+        }
+    }
+}
+
 template <
     int L,
     int R_V,
@@ -161,7 +233,7 @@ template <
     bool FINAL_STATE_ONLY,
     bool OVERLAP_QK,
     bool STREAMING,
-    int INDICES_SEQ_STRIDE = GDN_INDICES_SEQ_STRIDE>
+    int INDICES_SEQ_STRIDE>
 __device__ __forceinline__ void gdn_recurrent_prepared_impl(
     const float* __restrict__ decay,
     const float* __restrict__ beta,
@@ -174,9 +246,7 @@ __device__ __forceinline__ void gdn_recurrent_prepared_impl(
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ ssm_state_indices,
     const int32_t* __restrict__ num_accepted_tokens,
-    const int64_t N,
-    const int64_t T) {
-    (void)T;
+    const int64_t N) {
     static_assert(L == 4 || L == 8 || L == 16 || L == 32, "L must be 4, 8, 16, or 32");
     constexpr int GROUPS_PER_WARP = 32 / L;
     constexpr int VEC_COUNT = GDN_K / (L * 4);
@@ -206,9 +276,8 @@ __device__ __forceinline__ void gdn_recurrent_prepared_impl(
     }
 
     const int64_t init_tok = static_cast<int64_t>(num_accepted_tokens[i_n]) - 1;
-    const int64_t state_idx = static_cast<int64_t>(
-        ssm_state_indices[static_cast<int64_t>(i_n) * static_cast<int64_t>(INDICES_SEQ_STRIDE) +
-                          init_tok]);
+    const int64_t req_idx_base = static_cast<int64_t>(i_n) * static_cast<int64_t>(INDICES_SEQ_STRIDE);
+    const int64_t state_idx = static_cast<int64_t>(ssm_state_indices[req_idx_base + init_tok]);
     if (state_idx <= 0) {
         return;
     }
@@ -220,14 +289,7 @@ __device__ __forceinline__ void gdn_recurrent_prepared_impl(
     const float* h0_base = h0 + state_idx * GDN_STATE_STRIDE + head_v_k_off;
 
     float4 h[R_V][VEC_COUNT];
-    #pragma unroll
-    for (int r = 0; r < R_V; ++r) {
-        #pragma unroll
-        for (int c = 0; c < VEC_COUNT; ++c) {
-            h[r][c] = *reinterpret_cast<const float4*>(
-                h0_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE);
-        }
-    }
+    load_state(h, h0_base);
 
     const float* p_q = q + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
     const float* p_k = k + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
@@ -256,96 +318,41 @@ __device__ __forceinline__ void gdn_recurrent_prepared_impl(
             float kv_dot[R_V];
             #pragma unroll
             for (int r = 0; r < R_V; ++r) {
-                float acc = 0.0f;
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    h[r][c].x *= decay_val;
-                    h[r][c].y *= decay_val;
-                    h[r][c].z *= decay_val;
-                    h[r][c].w *= decay_val;
-                    acc = fmaf(h[r][c].x, k_vec[c].x,
-                          fmaf(h[r][c].y, k_vec[c].y,
-                          fmaf(h[r][c].z, k_vec[c].z,
-                          fmaf(h[r][c].w, k_vec[c].w, acc))));
-                }
-                kv_dot[r] = acc;
+                kv_dot[r] = decay_dot_row(h[r], decay_val, k_vec);
             }
             subwarp_reduce_sum_rows<L, R_V>(kv_dot);
 
             #pragma unroll
             for (int r = 0; r < R_V; ++r) {
-                const float dv = (v_vals[r] - kv_dot[r]) * beta_val;
-                float acc = 0.0f;
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    h[r][c].x = fmaf(dv, k_vec[c].x, h[r][c].x);
-                    h[r][c].y = fmaf(dv, k_vec[c].y, h[r][c].y);
-                    h[r][c].z = fmaf(dv, k_vec[c].z, h[r][c].z);
-                    h[r][c].w = fmaf(dv, k_vec[c].w, h[r][c].w);
-                    acc = fmaf(h[r][c].x, q_vec[c].x,
-                          fmaf(h[r][c].y, q_vec[c].y,
-                          fmaf(h[r][c].z, q_vec[c].z,
-                          fmaf(h[r][c].w, q_vec[c].w, acc))));
-                }
-                o_acc[r] = acc;
+                add_scaled_row(h[r], (v_vals[r] - kv_dot[r]) * beta_val, k_vec);
+                o_acc[r] = dot_row(h[r], q_vec);
             }
             subwarp_reduce_sum_rows<L, R_V>(o_acc);
         } else {
             // Decode: reuse one vector register bank for k then q to maximize HBM-bound occupancy.
             float4 vec[VEC_COUNT];
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                vec[c] = *reinterpret_cast<const float4*>(p_k + c * VEC_STRIDE);
-            }
+            load_row(vec, p_k);
             load_v_rows<R_V>(p_v, v_vals);
 
             float kv_dot[R_V];
             #pragma unroll
             for (int r = 0; r < R_V; ++r) {
-                float acc = 0.0f;
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    h[r][c].x *= decay_val;
-                    h[r][c].y *= decay_val;
-                    h[r][c].z *= decay_val;
-                    h[r][c].w *= decay_val;
-                    acc = fmaf(h[r][c].x, vec[c].x,
-                          fmaf(h[r][c].y, vec[c].y,
-                          fmaf(h[r][c].z, vec[c].z,
-                          fmaf(h[r][c].w, vec[c].w, acc))));
-                }
-                kv_dot[r] = acc;
+                kv_dot[r] = decay_dot_row(h[r], decay_val, vec);
             }
             subwarp_reduce_sum_rows<L, R_V>(kv_dot);
 
+            float dv_vals[R_V];
             #pragma unroll
             for (int r = 0; r < R_V; ++r) {
-                const float dv = (v_vals[r] - kv_dot[r]) * beta_val;
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    h[r][c].x = fmaf(dv, vec[c].x, h[r][c].x);
-                    h[r][c].y = fmaf(dv, vec[c].y, h[r][c].y);
-                    h[r][c].z = fmaf(dv, vec[c].z, h[r][c].z);
-                    h[r][c].w = fmaf(dv, vec[c].w, h[r][c].w);
-                }
+                dv_vals[r] = (v_vals[r] - kv_dot[r]) * beta_val;
+                add_scaled_row(h[r], dv_vals[r], vec);
             }
 
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                vec[c] = *reinterpret_cast<const float4*>(p_q + c * VEC_STRIDE);
-            }
+            load_row(vec, p_q);
 
             #pragma unroll
             for (int r = 0; r < R_V; ++r) {
-                float acc = 0.0f;
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    acc = fmaf(h[r][c].x, vec[c].x,
-                          fmaf(h[r][c].y, vec[c].y,
-                          fmaf(h[r][c].z, vec[c].z,
-                          fmaf(h[r][c].w, vec[c].w, acc))));
-                }
-                o_acc[r] = acc;
+                o_acc[r] = dot_row(h[r], vec);
             }
             subwarp_reduce_sum_rows<L, R_V>(o_acc);
         }
@@ -355,20 +362,11 @@ __device__ __forceinline__ void gdn_recurrent_prepared_impl(
         }
 
         if constexpr (!FINAL_STATE_ONLY) {
-            const int64_t final_state_idx = static_cast<int64_t>(
-                ssm_state_indices[static_cast<int64_t>(i_n) *
-                                      static_cast<int64_t>(INDICES_SEQ_STRIDE) +
-                                  i_t]);
+            const int64_t final_state_idx =
+                static_cast<int64_t>(ssm_state_indices[req_idx_base + i_t]);
             if (final_state_idx > 0) {
                 float* ht_base = ht + final_state_idx * GDN_STATE_STRIDE + head_v_k_off;
-                #pragma unroll
-                for (int r = 0; r < R_V; ++r) {
-                    #pragma unroll
-                    for (int c = 0; c < VEC_COUNT; ++c) {
-                        store_f32x4<STREAMING>(
-                            ht_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE, h[r][c]);
-                    }
-                }
+                store_state<STREAMING>(ht_base, h);
             }
         }
 
@@ -381,19 +379,10 @@ __device__ __forceinline__ void gdn_recurrent_prepared_impl(
     }
 
     if constexpr (FINAL_STATE_ONLY) {
-        const int64_t final_state_idx = static_cast<int64_t>(
-            ssm_state_indices[static_cast<int64_t>(i_n) *
-                              static_cast<int64_t>(INDICES_SEQ_STRIDE)]);
+        const int64_t final_state_idx = static_cast<int64_t>(ssm_state_indices[req_idx_base]);
         if (final_state_idx > 0) {
             float* ht_base = ht + final_state_idx * GDN_STATE_STRIDE + head_v_k_off;
-            #pragma unroll
-            for (int r = 0; r < R_V; ++r) {
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    store_f32x4<STREAMING>(
-                        ht_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE, h[r][c]);
-                }
-            }
+            store_state<STREAMING>(ht_base, h);
         }
     }
 }
@@ -466,47 +455,29 @@ void gdn_prefill_prepare(
     }
 }
 
+// Arguments of the three recurrence kernels.
+#define RECURRENT_PARAMS \
+    const float* decay, const float* beta, const float* q, const float* k, \
+    const __nv_bfloat16* v, __nv_bfloat16* o, const float* h0, float* ht, \
+    const int32_t* cu_seqlens, const int32_t* ssm_state_indices, \
+    const int32_t* num_accepted_tokens, int64_t N, int64_t T
+
 extern "C" __global__ __launch_bounds__(GDN_PREFILL_WARPS_PER_BLOCK * 32)
-void gdn_prefill_warp(
-    const float* decay,
-    const float* beta,
-    const float* q,
-    const float* k,
-    const __nv_bfloat16* v,
-    __nv_bfloat16* o,
-    const float* h0,
-    float* ht,
-    const int32_t* cu_seqlens,
-    const int32_t* ssm_state_indices,
-    const int32_t* num_accepted_tokens,
-    int64_t N,
-    int64_t T) {
+void gdn_prefill_warp(RECURRENT_PARAMS) {
     gdn_recurrent_prepared_impl<
         GDN_PREFILL_LANES_PER_ROW,
         GDN_PREFILL_R_V,
         GDN_PREFILL_WARPS_PER_BLOCK,
         true,
         true,
-        false>(
+        false,
+        GDN_INDICES_SEQ_STRIDE>(
         decay, beta, q, k, v, o, h0, ht,
-        cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T);
+        cu_seqlens, ssm_state_indices, num_accepted_tokens, N);
 }
 
 extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
-void gdn_recurrent_warp(
-    const float* decay,
-    const float* beta,
-    const float* q,
-    const float* k,
-    const __nv_bfloat16* v,
-    __nv_bfloat16* o,
-    const float* h0,
-    float* ht,
-    const int32_t* cu_seqlens,
-    const int32_t* ssm_state_indices,
-    const int32_t* num_accepted_tokens,
-    int64_t N,
-    int64_t T) {
+void gdn_recurrent_warp(RECURRENT_PARAMS) {
     gdn_recurrent_prepared_impl<
         GDN_DECODE_LANES_PER_ROW,
         GDN_DECODE_R_V,
@@ -516,24 +487,11 @@ void gdn_recurrent_warp(
         GDN_STREAMING_STORE != 0,
         GDN_INDICES_SEQ_STRIDE>(
         decay, beta, q, k, v, o, h0, ht,
-        cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T);
+        cu_seqlens, ssm_state_indices, num_accepted_tokens, N);
 }
 
 extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
-void gdn_recurrent_warp_k8(
-    const float* decay,
-    const float* beta,
-    const float* q,
-    const float* k,
-    const __nv_bfloat16* v,
-    __nv_bfloat16* o,
-    const float* h0,
-    float* ht,
-    const int32_t* cu_seqlens,
-    const int32_t* ssm_state_indices,
-    const int32_t* num_accepted_tokens,
-    int64_t N,
-    int64_t T) {
+void gdn_recurrent_warp_k8(RECURRENT_PARAMS) {
     gdn_recurrent_prepared_impl<
         GDN_DECODE_LANES_PER_ROW,
         GDN_DECODE_R_V,
@@ -543,36 +501,31 @@ void gdn_recurrent_warp_k8(
         GDN_STREAMING_STORE != 0,
         8>(
         decay, beta, q, k, v, o, h0, ht,
-        cu_seqlens, ssm_state_indices, num_accepted_tokens, N, T);
+        cu_seqlens, ssm_state_indices, num_accepted_tokens, N);
 }
 
 namespace {
 
+// Arguments of every conv+prepare kernel.
+#define CONV_PREPARE_PARAMS \
+    const __nv_bfloat16* __restrict__ x_ptr, const __nv_bfloat16* __restrict__ w_ptr, \
+    __nv_bfloat16* __restrict__ conv_state_ptr, const int32_t* __restrict__ conv_state_indices_ptr, \
+    const int32_t* __restrict__ num_accepted_tokens_ptr, \
+    const int32_t* __restrict__ query_start_loc_ptr, __nv_bfloat16* __restrict__ snapshot_ptr, \
+    __nv_bfloat16* __restrict__ o_ptr, float* __restrict__ q_ptr, float* __restrict__ k_ptr, \
+    __nv_bfloat16* __restrict__ v_ptr, const float* __restrict__ A_log_ptr, \
+    const __nv_bfloat16* __restrict__ ba_ptr, const __nv_bfloat16* __restrict__ dt_bias_ptr, \
+    float* __restrict__ decay_ptr, float* __restrict__ beta_ptr, float scale, float softplus_beta, \
+    float softplus_threshold, int32_t batch, int32_t num_cache_lines, int64_t stride_x_token, \
+    int64_t stride_o_token
+#define CONV_PREPARE_ARGS \
+    x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr, \
+    query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr, ba_ptr, \
+    dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta, softplus_threshold, batch, \
+    num_cache_lines, stride_x_token, stride_o_token
+
 template <int MAX_TOK, bool WRITE_SNAPSHOT = true>
-__device__ __forceinline__ void gdn_conv_prepare_ba_impl(
-    const __nv_bfloat16* __restrict__ x_ptr,
-    const __nv_bfloat16* __restrict__ w_ptr,
-    __nv_bfloat16* __restrict__ conv_state_ptr,
-    const int32_t* __restrict__ conv_state_indices_ptr,
-    const int32_t* __restrict__ num_accepted_tokens_ptr,
-    const int32_t* __restrict__ query_start_loc_ptr,
-    __nv_bfloat16* __restrict__ snapshot_ptr,
-    __nv_bfloat16* __restrict__ o_ptr,
-    float* __restrict__ q_ptr,
-    float* __restrict__ k_ptr,
-    __nv_bfloat16* __restrict__ v_ptr,
-    const float* __restrict__ A_log_ptr,
-    const __nv_bfloat16* __restrict__ ba_ptr,
-    const __nv_bfloat16* __restrict__ dt_bias_ptr,
-    float* __restrict__ decay_ptr,
-    float* __restrict__ beta_ptr,
-    float scale,
-    float softplus_beta,
-    float softplus_threshold,
-    int32_t batch,
-    int32_t num_cache_lines,
-    int64_t stride_x_token,
-    int64_t stride_o_token) {
+__device__ __forceinline__ void gdn_conv_prepare_ba_impl(CONV_PREPARE_PARAMS) {
     const int idx_seq = static_cast<int>(blockIdx.x);
     const int chunk = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -740,158 +693,46 @@ __device__ __forceinline__ void gdn_conv_prepare_ba_impl(
 // 1 feature channel per thread (128 threads = 128 channels).
 // Alignment: w_ptr must be 8-byte aligned (4 BF16 taps per channel).
 extern "C" __global__ __launch_bounds__(128)
-void gdn_conv_prepare_ba_cuda(
-    const __nv_bfloat16* __restrict__ x_ptr,
-    const __nv_bfloat16* __restrict__ w_ptr,
-    __nv_bfloat16* __restrict__ conv_state_ptr,
-    const int32_t* __restrict__ conv_state_indices_ptr,
-    const int32_t* __restrict__ num_accepted_tokens_ptr,
-    const int32_t* __restrict__ query_start_loc_ptr,
-    __nv_bfloat16* __restrict__ snapshot_ptr,
-    __nv_bfloat16* __restrict__ o_ptr,
-    float* __restrict__ q_ptr,
-    float* __restrict__ k_ptr,
-    __nv_bfloat16* __restrict__ v_ptr,
-    const float* __restrict__ A_log_ptr,
-    const __nv_bfloat16* __restrict__ ba_ptr,
-    const __nv_bfloat16* __restrict__ dt_bias_ptr,
-    float* __restrict__ decay_ptr,
-    float* __restrict__ beta_ptr,
-    float scale,
-    float softplus_beta,
-    float softplus_threshold,
-    int32_t batch,
-    int32_t num_cache_lines,
-    int64_t stride_x_token,
-    int64_t stride_o_token) {
-    gdn_conv_prepare_ba_impl<GDN_SNAPSHOT_TOKENS>(
-        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
-        query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr,
-        ba_ptr, dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta,
-        softplus_threshold, batch, num_cache_lines, stride_x_token, stride_o_token);
+void gdn_conv_prepare_ba_cuda(CONV_PREPARE_PARAMS) {
+    gdn_conv_prepare_ba_impl<GDN_SNAPSHOT_TOKENS>(CONV_PREPARE_ARGS);
 }
 
 // Wave Q27: Extended k8 fused decode/MTP conv+prepare (stride/snapshot = 8, up to 7 drafts).
 extern "C" __global__ __launch_bounds__(128)
-void gdn_conv_prepare_ba_k8_cuda(
-    const __nv_bfloat16* __restrict__ x_ptr,
-    const __nv_bfloat16* __restrict__ w_ptr,
-    __nv_bfloat16* __restrict__ conv_state_ptr,
-    const int32_t* __restrict__ conv_state_indices_ptr,
-    const int32_t* __restrict__ num_accepted_tokens_ptr,
-    const int32_t* __restrict__ query_start_loc_ptr,
-    __nv_bfloat16* __restrict__ snapshot_ptr,
-    __nv_bfloat16* __restrict__ o_ptr,
-    float* __restrict__ q_ptr,
-    float* __restrict__ k_ptr,
-    __nv_bfloat16* __restrict__ v_ptr,
-    const float* __restrict__ A_log_ptr,
-    const __nv_bfloat16* __restrict__ ba_ptr,
-    const __nv_bfloat16* __restrict__ dt_bias_ptr,
-    float* __restrict__ decay_ptr,
-    float* __restrict__ beta_ptr,
-    float scale,
-    float softplus_beta,
-    float softplus_threshold,
-    int32_t batch,
-    int32_t num_cache_lines,
-    int64_t stride_x_token,
-    int64_t stride_o_token) {
-    gdn_conv_prepare_ba_impl<8, true>(
-        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
-        query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr,
-        ba_ptr, dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta,
-        softplus_threshold, batch, num_cache_lines, stride_x_token, stride_o_token);
+void gdn_conv_prepare_ba_k8_cuda(CONV_PREPARE_PARAMS) {
+    gdn_conv_prepare_ba_impl<8, true>(CONV_PREPARE_ARGS);
 }
 
 // Wave V2A: Distinct window-commit entry points (WRITE_SNAPSHOT=false, snapshot_ptr unused)
 // so older hash-verified gdn_cuda packs without these symbols are rejected at startup when
 // --gdn-linear-conv-window-commit is enabled instead of dereferencing a null snapshot_ptr.
 extern "C" __global__ __launch_bounds__(128)
-void gdn_conv_prepare_ba_window_cuda(
-    const __nv_bfloat16* __restrict__ x_ptr,
-    const __nv_bfloat16* __restrict__ w_ptr,
-    __nv_bfloat16* __restrict__ conv_state_ptr,
-    const int32_t* __restrict__ conv_state_indices_ptr,
-    const int32_t* __restrict__ num_accepted_tokens_ptr,
-    const int32_t* __restrict__ query_start_loc_ptr,
-    __nv_bfloat16* __restrict__ snapshot_ptr,
-    __nv_bfloat16* __restrict__ o_ptr,
-    float* __restrict__ q_ptr,
-    float* __restrict__ k_ptr,
-    __nv_bfloat16* __restrict__ v_ptr,
-    const float* __restrict__ A_log_ptr,
-    const __nv_bfloat16* __restrict__ ba_ptr,
-    const __nv_bfloat16* __restrict__ dt_bias_ptr,
-    float* __restrict__ decay_ptr,
-    float* __restrict__ beta_ptr,
-    float scale,
-    float softplus_beta,
-    float softplus_threshold,
-    int32_t batch,
-    int32_t num_cache_lines,
-    int64_t stride_x_token,
-    int64_t stride_o_token) {
-    gdn_conv_prepare_ba_impl<GDN_SNAPSHOT_TOKENS, false>(
-        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
-        query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr,
-        ba_ptr, dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta,
-        softplus_threshold, batch, num_cache_lines, stride_x_token, stride_o_token);
+void gdn_conv_prepare_ba_window_cuda(CONV_PREPARE_PARAMS) {
+    gdn_conv_prepare_ba_impl<GDN_SNAPSHOT_TOKENS, false>(CONV_PREPARE_ARGS);
 }
 
 extern "C" __global__ __launch_bounds__(128)
-void gdn_conv_prepare_ba_k8_window_cuda(
-    const __nv_bfloat16* __restrict__ x_ptr,
-    const __nv_bfloat16* __restrict__ w_ptr,
-    __nv_bfloat16* __restrict__ conv_state_ptr,
-    const int32_t* __restrict__ conv_state_indices_ptr,
-    const int32_t* __restrict__ num_accepted_tokens_ptr,
-    const int32_t* __restrict__ query_start_loc_ptr,
-    __nv_bfloat16* __restrict__ snapshot_ptr,
-    __nv_bfloat16* __restrict__ o_ptr,
-    float* __restrict__ q_ptr,
-    float* __restrict__ k_ptr,
-    __nv_bfloat16* __restrict__ v_ptr,
-    const float* __restrict__ A_log_ptr,
-    const __nv_bfloat16* __restrict__ ba_ptr,
-    const __nv_bfloat16* __restrict__ dt_bias_ptr,
-    float* __restrict__ decay_ptr,
-    float* __restrict__ beta_ptr,
-    float scale,
-    float softplus_beta,
-    float softplus_threshold,
-    int32_t batch,
-    int32_t num_cache_lines,
-    int64_t stride_x_token,
-    int64_t stride_o_token) {
-    gdn_conv_prepare_ba_impl<8, false>(
-        x_ptr, w_ptr, conv_state_ptr, conv_state_indices_ptr, num_accepted_tokens_ptr,
-        query_start_loc_ptr, snapshot_ptr, o_ptr, q_ptr, k_ptr, v_ptr, A_log_ptr,
-        ba_ptr, dt_bias_ptr, decay_ptr, beta_ptr, scale, softplus_beta,
-        softplus_threshold, batch, num_cache_lines, stride_x_token, stride_o_token);
+void gdn_conv_prepare_ba_k8_window_cuda(CONV_PREPARE_PARAMS) {
+    gdn_conv_prepare_ba_impl<8, false>(CONV_PREPARE_ARGS);
 }
 
-// Wave Q21-v2: Vectorized 1-warp-per-(token, head) gated RMSNorm (zero smem, zero barriers).
-// Replaces Triton gdn_gated_rms_norm_kernel for both decode and prefill.
-//
-// Grid: (tokens, 48, 1), Block: (32, 1, 1) — 240 CTAs at M=5 saturating all 74 SM80 SMs
-// (32 lanes * 4 BF16 = 128).
-// Alignment: core_ptr, z_ptr, weight_ptr, out_ptr must be 8-byte aligned and qkvz_stride % 4 == 0.
-extern "C" __global__ __launch_bounds__(32)
-void gdn_gated_rms_norm_cuda(
+namespace {
+
+// Gated RMSNorm of one head by one warp: 32 lanes of 4 columns, no shared memory.
+__device__ __forceinline__ void gdn_gated_rms_norm_head(
     const __nv_bfloat16* __restrict__ core_ptr,
     const __nv_bfloat16* __restrict__ z_ptr,
     const __nv_bfloat16* __restrict__ weight_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
     float eps,
     int32_t tokens,
-    int32_t qkvz_stride) {
+    int32_t qkvz_stride,
+    int head,
+    int lane) {
     const int64_t token = static_cast<int64_t>(blockIdx.x);
-    const int head = static_cast<int>(blockIdx.y);
     if (tokens <= 0 || token >= static_cast<int64_t>(tokens) || head >= GDN_HV) {
         return;
     }
-    const int lane = static_cast<int>(threadIdx.x);
     const int col = lane * 4;
 
     const float4 c = load_bf16x4_as_f32(
@@ -917,6 +758,28 @@ void gdn_gated_rms_norm_cuda(
     store_o_rows<4>(
         out_ptr + token * GDN_VALUE_DIM + static_cast<int64_t>(head) * GDN_V + col,
         out_vals);
+}
+
+}  // namespace
+
+// Wave Q21-v2: Vectorized 1-warp-per-(token, head) gated RMSNorm (zero smem, zero barriers).
+// Replaces Triton gdn_gated_rms_norm_kernel for both decode and prefill.
+//
+// Grid: (tokens, 48, 1), Block: (32, 1, 1) — 240 CTAs at M=5 saturating all 74 SM80 SMs
+// (32 lanes * 4 BF16 = 128).
+// Alignment: core_ptr, z_ptr, weight_ptr, out_ptr must be 8-byte aligned and qkvz_stride % 4 == 0.
+extern "C" __global__ __launch_bounds__(32)
+void gdn_gated_rms_norm_cuda(
+    const __nv_bfloat16* __restrict__ core_ptr,
+    const __nv_bfloat16* __restrict__ z_ptr,
+    const __nv_bfloat16* __restrict__ weight_ptr,
+    __nv_bfloat16* __restrict__ out_ptr,
+    float eps,
+    int32_t tokens,
+    int32_t qkvz_stride) {
+    gdn_gated_rms_norm_head(
+        core_ptr, z_ptr, weight_ptr, out_ptr, eps, tokens, qkvz_stride,
+        static_cast<int>(blockIdx.y), static_cast<int>(threadIdx.x));
 }
 
 // Wave D4 (Q44): Single-launch batched multi-layer commit restore.
@@ -1021,508 +884,6 @@ void gdn_batch_commit_restore_cuda(
 }
 
 // ============================================================================
-// MTP Tree Speculation (M <= 8, DFS preorder) — strictly opt-in additive entries
-// ============================================================================
-
-namespace {
-
-constexpr int PLE_STATE_LEN = 9;
-constexpr int PLE_KERNEL_SIZE = 4;
-
-template <int L, int R_V, int WARPS_PER_BLOCK, int INDICES_SEQ_STRIDE>
-__device__ __forceinline__ void gdn_recurrent_tree_impl(
-    const float* __restrict__ decay,
-    const float* __restrict__ beta,
-    const float* __restrict__ q,
-    const float* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    __nv_bfloat16* __restrict__ o,
-    const float* h0,  // May alias ht (states.recurrent); do not __restrict__.
-    float* ht,
-    const int32_t* __restrict__ cu_seqlens,
-    const int32_t* __restrict__ ssm_state_indices,
-    const int32_t* __restrict__ num_accepted_tokens,
-    const int64_t N,
-    const int64_t T,
-    const int32_t* __restrict__ tree_parent) {
-    (void)T;
-    static_assert(L == 4 || L == 8 || L == 16 || L == 32, "L must be 4, 8, 16, or 32");
-    constexpr int GROUPS_PER_WARP = 32 / L;
-    constexpr int VEC_COUNT = GDN_K / (L * 4);
-    constexpr int VEC_STRIDE = L * 4;
-
-    const int lane = static_cast<int>(threadIdx.x & 31u);
-    const int warp_id = static_cast<int>(threadIdx.x >> 5);
-    const int lane_in_row = lane & (L - 1);
-    const int group_in_warp = lane / L;
-    const int v_base =
-        ((static_cast<int>(blockIdx.x) * WARPS_PER_BLOCK + warp_id) * GROUPS_PER_WARP +
-         group_in_warp) * R_V;
-    const int i_nh = static_cast<int>(blockIdx.y);
-    const int i_n = i_nh / GDN_HV;
-    const int i_hv = i_nh % GDN_HV;
-    const int i_h = i_hv / GDN_GROUP;
-
-    if (static_cast<int64_t>(i_n) >= N || v_base >= GDN_V) {
-        return;
-    }
-
-    const int64_t bos = static_cast<int64_t>(cu_seqlens[i_n]);
-    const int64_t eos = static_cast<int64_t>(cu_seqlens[i_n + 1]);
-    const int64_t seq_len = eos - bos;
-    if (seq_len <= 0 || seq_len > INDICES_SEQ_STRIDE) {
-        return;
-    }
-
-    const int64_t init_tok = static_cast<int64_t>(num_accepted_tokens[i_n]) - 1;
-    if (init_tok < 0 || init_tok >= INDICES_SEQ_STRIDE) {
-        return;
-    }
-    const int64_t req_idx_base = static_cast<int64_t>(i_n) * static_cast<int64_t>(INDICES_SEQ_STRIDE);
-    const int64_t init_state_idx = static_cast<int64_t>(ssm_state_indices[req_idx_base + init_tok]);
-    if (init_state_idx <= 0) {
-        return;
-    }
-
-    const int64_t lane_k_off = static_cast<int64_t>(lane_in_row) * 4;
-    const int64_t head_v_k_off =
-        static_cast<int64_t>(i_hv) * GDN_HEAD_STATE_STRIDE +
-        static_cast<int64_t>(v_base) * GDN_K + lane_k_off;
-    const float* h0_base = h0 + init_state_idx * GDN_STATE_STRIDE + head_v_k_off;
-
-    float4 h[R_V][VEC_COUNT];
-    #pragma unroll
-    for (int r = 0; r < R_V; ++r) {
-        #pragma unroll
-        for (int c = 0; c < VEC_COUNT; ++c) {
-            h[r][c] = *reinterpret_cast<const float4*>(
-                h0_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE);
-        }
-    }
-
-    const float* p_q = q + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
-    const float* p_k = k + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
-    const __nv_bfloat16* p_v = v + (bos * GDN_HV + i_hv) * GDN_V + v_base;
-    __nv_bfloat16* p_o = o + (bos * GDN_HV + i_hv) * GDN_V + v_base;
-    const float* p_decay = decay + bos * GDN_HV + i_hv;
-    const float* p_beta = beta + bos * GDN_HV + i_hv;
-
-    for (int64_t i_t = 0; i_t < seq_len; ++i_t) {
-        if (i_t > 0) {
-            const int64_t p_node = static_cast<int64_t>(tree_parent[bos + i_t]);
-            if (p_node != i_t - 1) {
-                // DFS preorder branch revisit: reload parent state written earlier by this
-                // exact same CTA (strictly intra-CTA program-order coherent, L2-resident).
-                const float* reload_base = h0_base;
-                if (p_node >= 0 && p_node < i_t) {
-                    const int64_t p_state_idx =
-                        static_cast<int64_t>(ssm_state_indices[req_idx_base + p_node]);
-                    if (p_state_idx > 0) {
-                        reload_base = ht + p_state_idx * GDN_STATE_STRIDE + head_v_k_off;
-                    }
-                }
-                #pragma unroll
-                for (int r = 0; r < R_V; ++r) {
-                    #pragma unroll
-                    for (int c = 0; c < VEC_COUNT; ++c) {
-                        h[r][c] = *reinterpret_cast<const float4*>(
-                            reload_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE);
-                    }
-                }
-            }
-        }
-
-        const float decay_val = *p_decay;
-        const float beta_val = *p_beta;
-        float v_vals[R_V];
-        float o_acc[R_V];
-        float4 vec[VEC_COUNT];
-
-        #pragma unroll
-        for (int c = 0; c < VEC_COUNT; ++c) {
-            vec[c] = *reinterpret_cast<const float4*>(p_k + c * VEC_STRIDE);
-        }
-        load_v_rows<R_V>(p_v, v_vals);
-
-        float kv_dot[R_V];
-        #pragma unroll
-        for (int r = 0; r < R_V; ++r) {
-            float acc = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                h[r][c].x *= decay_val;
-                h[r][c].y *= decay_val;
-                h[r][c].z *= decay_val;
-                h[r][c].w *= decay_val;
-                acc = fmaf(h[r][c].x, vec[c].x,
-                      fmaf(h[r][c].y, vec[c].y,
-                      fmaf(h[r][c].z, vec[c].z,
-                      fmaf(h[r][c].w, vec[c].w, acc))));
-            }
-            kv_dot[r] = acc;
-        }
-        subwarp_reduce_sum_rows<L, R_V>(kv_dot);
-
-        #pragma unroll
-        for (int r = 0; r < R_V; ++r) {
-            const float dv = (v_vals[r] - kv_dot[r]) * beta_val;
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                h[r][c].x = fmaf(dv, vec[c].x, h[r][c].x);
-                h[r][c].y = fmaf(dv, vec[c].y, h[r][c].y);
-                h[r][c].z = fmaf(dv, vec[c].z, h[r][c].z);
-                h[r][c].w = fmaf(dv, vec[c].w, h[r][c].w);
-            }
-        }
-
-        #pragma unroll
-        for (int c = 0; c < VEC_COUNT; ++c) {
-            vec[c] = *reinterpret_cast<const float4*>(p_q + c * VEC_STRIDE);
-        }
-
-        #pragma unroll
-        for (int r = 0; r < R_V; ++r) {
-            float acc = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                acc = fmaf(h[r][c].x, vec[c].x,
-                      fmaf(h[r][c].y, vec[c].y,
-                      fmaf(h[r][c].z, vec[c].z,
-                      fmaf(h[r][c].w, vec[c].w, acc))));
-            }
-            o_acc[r] = acc;
-        }
-        subwarp_reduce_sum_rows<L, R_V>(o_acc);
-
-        if (lane_in_row == 0) {
-            store_o_rows<R_V>(p_o, o_acc);
-        }
-
-        // Always use normal cached stores (STREAMING=false) so revisited parent states stay L2-hot.
-        const int64_t final_state_idx =
-            static_cast<int64_t>(ssm_state_indices[req_idx_base + i_t]);
-        if (final_state_idx > 0) {
-            float* ht_base = ht + final_state_idx * GDN_STATE_STRIDE + head_v_k_off;
-            #pragma unroll
-            for (int r = 0; r < R_V; ++r) {
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    store_f32x4<false>(
-                        ht_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE, h[r][c]);
-                }
-            }
-        }
-
-        p_q += GDN_H * GDN_K;
-        p_k += GDN_H * GDN_K;
-        p_v += GDN_HV * GDN_V;
-        p_o += GDN_HV * GDN_V;
-        p_decay += GDN_HV;
-        p_beta += GDN_HV;
-    }
-}
-
-__device__ __forceinline__ __nv_bfloat16 load_tree_conv_tap(
-    int32_t anc,
-    __nv_bfloat16 prior0,
-    __nv_bfloat16 prior1,
-    __nv_bfloat16 prior2,
-    const __nv_bfloat16* __restrict__ x_ptr,
-    int64_t query_start,
-    int64_t stride_x_token,
-    int64_t feat) {
-    if (anc >= 0) {
-        return x_ptr[(query_start + static_cast<int64_t>(anc)) * stride_x_token + feat];
-    }
-    if (anc == -1) {
-        return prior2;
-    }
-    if (anc == -2) {
-        return prior1;
-    }
-    return prior0;
-}
-
-}  // namespace
-
-// Tree-aware k8 GDN recurrence (DFS preorder, M <= 8).
-// Grid: (V_TILES, B * 48, 1), Block: (WARPS_PER_BLOCK * 32, 1, 1).
-extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
-void gdn_recurrent_warp_tree_k8(
-    const float* __restrict__ decay,
-    const float* __restrict__ beta,
-    const float* __restrict__ q,
-    const float* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    __nv_bfloat16* __restrict__ o,
-    const float* h0,
-    float* ht,
-    const int32_t* __restrict__ cu_seqlens,
-    const int32_t* __restrict__ ssm_state_indices,
-    const int32_t* __restrict__ num_accepted_tokens,
-    const int64_t N,
-    const int64_t T,
-    const int32_t* __restrict__ tree_parent) {
-    gdn_recurrent_tree_impl<
-        GDN_DECODE_LANES_PER_ROW,
-        GDN_DECODE_R_V,
-        GDN_DECODE_WARPS_PER_BLOCK,
-        8>(
-        decay, beta, q, k, v, o, h0, ht, cu_seqlens, ssm_state_indices, num_accepted_tokens,
-        N, T, tree_parent);
-}
-
-// Tree-aware k8 GDN conv+prepare (read-only conv_state; ancestor taps via tree_conv_anc_ptr[T, 3]).
-// Grid: (B, 80, 1), Block: (128, 1, 1).
-extern "C" __global__ __launch_bounds__(128)
-void gdn_conv_prepare_ba_tree_k8_cuda(
-    const __nv_bfloat16* __restrict__ x_ptr,
-    const __nv_bfloat16* __restrict__ w_ptr,
-    const __nv_bfloat16* __restrict__ conv_state_ptr,
-    const int32_t* __restrict__ conv_state_indices_ptr,
-    const int32_t* __restrict__ num_accepted_tokens_ptr,
-    const int32_t* __restrict__ query_start_loc_ptr,
-    __nv_bfloat16* __restrict__ snapshot_ptr,
-    __nv_bfloat16* __restrict__ o_ptr,
-    float* __restrict__ q_ptr,
-    float* __restrict__ k_ptr,
-    __nv_bfloat16* __restrict__ v_ptr,
-    const float* __restrict__ A_log_ptr,
-    const __nv_bfloat16* __restrict__ ba_ptr,
-    const __nv_bfloat16* __restrict__ dt_bias_ptr,
-    float* __restrict__ decay_ptr,
-    float* __restrict__ beta_ptr,
-    float scale,
-    float softplus_beta,
-    float softplus_threshold,
-    int32_t batch,
-    int32_t num_cache_lines,
-    int64_t stride_x_token,
-    int64_t stride_o_token,
-    const int32_t* __restrict__ tree_conv_anc_ptr) {
-    constexpr int MAX_TOK = 8;
-    const int idx_seq = static_cast<int>(blockIdx.x);
-    const int chunk = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp_id = tid >> 5;
-    const int lane = tid & 31;
-    if (idx_seq >= batch || chunk >= (GDN_CONV_DIM / GDN_K)) {
-        return;
-    }
-
-    const int64_t conv_state_idx = static_cast<int64_t>(
-        conv_state_indices_ptr[static_cast<int64_t>(idx_seq) * static_cast<int64_t>(MAX_TOK)]);
-    if (conv_state_idx <= 0 || conv_state_idx >= static_cast<int64_t>(num_cache_lines)) {
-        return;
-    }
-
-    const int64_t query_start = static_cast<int64_t>(query_start_loc_ptr[idx_seq]);
-    const int64_t query_end = static_cast<int64_t>(query_start_loc_ptr[idx_seq + 1]);
-    const int64_t req_seqlen = query_end - query_start;
-    if (req_seqlen <= 0 || req_seqlen > MAX_TOK) {
-        return;
-    }
-
-    const int64_t accepted_offset =
-        static_cast<int64_t>(num_accepted_tokens_ptr[idx_seq]) - 1;
-    if (accepted_offset < 0 || accepted_offset + 2 >= GDN_CONV_STATE_STRIDE) {
-        return;
-    }
-
-    __shared__ float warp_sq[4];
-
-    const int64_t feat = static_cast<int64_t>(chunk) * GDN_K + tid;
-    const __nv_bfloat16* conv_base =
-        conv_state_ptr + conv_state_idx * GDN_CONV_STATE_SEQ_STRIDE +
-        feat * GDN_CONV_STATE_STRIDE;
-
-    // Read committed 3-tap history into registers; NEVER mutate conv_state_ptr during tree verify.
-    const __nv_bfloat16* prior = conv_base + accepted_offset;
-    const __nv_bfloat16 prior0 = prior[0];
-    const __nv_bfloat16 prior1 = prior[1];
-    const __nv_bfloat16 prior2 = prior[2];
-
-    const float4 w = load_bf16x4_as_f32(w_ptr + feat * 4);
-
-    float dt_bias_val = 0.0f;
-    float neg_exp_a_log = 0.0f;
-    if (chunk >= 2 * GDN_H && tid == 0) {
-        const int head = chunk - 2 * GDN_H;
-        dt_bias_val = __bfloat162float(dt_bias_ptr[head]);
-        neg_exp_a_log = -expf(A_log_ptr[head]);
-    }
-
-    __nv_bfloat16* snap_base =
-        snapshot_ptr +
-        (conv_state_idx - 1) * static_cast<int64_t>(MAX_TOK) *
-            (static_cast<int64_t>(GDN_CONV_DIM) * 3) +
-        feat * 3;
-
-    for (int64_t idx_token = 0; idx_token < req_seqlen; ++idx_token) {
-        const int64_t token = query_start + idx_token;
-        const int32_t anc0 = tree_conv_anc_ptr[token * 3 + 0];  // dist 3
-        const int32_t anc1 = tree_conv_anc_ptr[token * 3 + 1];  // dist 2
-        const int32_t anc2 = tree_conv_anc_ptr[token * 3 + 2];  // dist 1
-
-        const __nv_bfloat16 tap0 = load_tree_conv_tap(
-            anc0, prior0, prior1, prior2, x_ptr, query_start, stride_x_token, feat);
-        const __nv_bfloat16 tap1 = load_tree_conv_tap(
-            anc1, prior0, prior1, prior2, x_ptr, query_start, stride_x_token, feat);
-        const __nv_bfloat16 tap2 = load_tree_conv_tap(
-            anc2, prior0, prior1, prior2, x_ptr, query_start, stride_x_token, feat);
-        const __nv_bfloat16 x_bf16 = x_ptr[token * stride_x_token + feat];
-
-        __nv_bfloat16* snap_tok =
-            snap_base + idx_token * (static_cast<int64_t>(GDN_CONV_DIM) * 3);
-        snap_tok[0] = tap1;
-        snap_tok[1] = tap2;
-        snap_tok[2] = x_bf16;
-
-        const float sum = fmaf(
-            __bfloat162float(tap0),
-            w.x,
-            fmaf(
-                __bfloat162float(tap1),
-                w.y,
-                fmaf(
-                    __bfloat162float(tap2),
-                    w.z,
-                    __bfloat162float(x_bf16) * w.w)));
-        const float silu_val = sum / (1.0f + expf(-sum));
-        const __nv_bfloat16 out_bf16 = __float2bfloat16_rn(silu_val);
-        const float rounded = __bfloat162float(out_bf16);
-
-        if (o_ptr != nullptr) {
-            o_ptr[token * stride_o_token + feat] = out_bf16;
-        }
-
-        if (chunk < 2 * GDN_H) {
-            float sq = rounded * rounded;
-            #pragma unroll
-            for (int offset = 16; offset >= 1; offset >>= 1) {
-                sq += __shfl_xor_sync(0xffffffffu, sq, offset);
-            }
-            if (lane == 0) {
-                warp_sq[warp_id] = sq;
-            }
-            __syncthreads();
-            const float total_sq =
-                warp_sq[0] + warp_sq[1] + warp_sq[2] + warp_sq[3];
-            const float inv = rsqrtf(total_sq + 1e-6f);
-            if (chunk < GDN_H) {
-                q_ptr[token * GDN_KEY_DIM + static_cast<int64_t>(chunk) * GDN_K + tid] =
-                    (rounded * inv) * scale;
-            } else {
-                const int head = chunk - GDN_H;
-                k_ptr[token * GDN_KEY_DIM + static_cast<int64_t>(head) * GDN_K + tid] =
-                    rounded * inv;
-            }
-            if (idx_token + 1 < req_seqlen) {
-                __syncthreads();
-            }
-        } else {
-            const int head = chunk - 2 * GDN_H;
-            v_ptr[token * GDN_VALUE_DIM + static_cast<int64_t>(head) * GDN_V + tid] =
-                out_bf16;
-            if (tid == 0) {
-                const int64_t gate_offset = token * GDN_HV + head;
-                const int64_t ba_row = token * GDN_BA_STRIDE;
-                const float b_val = __bfloat162float(ba_ptr[ba_row + head]);
-                const float a_val = __bfloat162float(ba_ptr[ba_row + GDN_HV + head]);
-                const float x_gate = a_val + dt_bias_val;
-                const float bx = softplus_beta * x_gate;
-                const float softplus_x =
-                    (bx <= softplus_threshold)
-                        ? ((1.0f / softplus_beta) * logf(1.0f + expf(bx)))
-                        : x_gate;
-                const float g = neg_exp_a_log * softplus_x;
-                decay_ptr[gate_offset] = expf(g);
-                beta_ptr[gate_offset] = 1.0f / (1.0f + expf(-b_val));
-            }
-        }
-    }
-}
-
-// Tree-aware Layer 1 PLE dilated short-conv (C = 10240, K = 4, D = 3, STATE_LEN = 9, MAX_TOK = 8).
-// Bit-exact BF16 rounding matching kernels/layer0/ple.py:ple_short_conv_kernel.
-// tree_ple_anc_ptr[t * 10 + d] gives ancestor at distance d in 0..=9:
-//   anc >= 0  -> x_ptr[(q_start + anc) * C + c]
-//   anc in -9..-1 -> state_ptr[sid * C * 9 + c * 9 + (9 + anc)]
-// Grid: (M, 80, 1), Block: (128, 1, 1).
-extern "C" __global__ __launch_bounds__(128)
-void ple_short_conv_tree_k8_cuda(
-    const __nv_bfloat16* __restrict__ x_ptr,
-    const __nv_bfloat16* __restrict__ state_ptr,
-    const __nv_bfloat16* __restrict__ w_ptr,
-    const __nv_bfloat16* __restrict__ residual_ptr,
-    const __nv_bfloat16* outer_residual_ptr,
-    __nv_bfloat16* out_ptr,
-    __nv_bfloat16* __restrict__ history_ptr,
-    const int32_t* __restrict__ state_indices_ptr,
-    const int32_t* __restrict__ token_request_ptr,
-    const int32_t* __restrict__ query_start_ptr,
-    const int32_t* __restrict__ tree_ple_anc_ptr,
-    int32_t tokens) {
-    constexpr int MAX_TOK = 8;
-    const int t = static_cast<int>(blockIdx.x);
-    const int c = static_cast<int>(blockIdx.y) * 128 + static_cast<int>(threadIdx.x);
-    if (t >= tokens || c >= PLE_CHANNELS) {
-        return;
-    }
-
-    const int32_t r = token_request_ptr[t];
-    const int64_t q_start = static_cast<int64_t>(query_start_ptr[r]);
-    const int64_t j = static_cast<int64_t>(t) - q_start;
-    const int64_t sid = static_cast<int64_t>(state_indices_ptr[r]);
-    if (sid <= 0 || j < 0 || j >= MAX_TOK) {
-        return;
-    }
-
-    const __nv_bfloat16* base_state =
-        state_ptr + (sid * PLE_CHANNELS + c) * PLE_STATE_LEN;
-    const int32_t* anc = tree_ple_anc_ptr + static_cast<int64_t>(t) * 10;
-
-    // Conv taps k = 0, 1, 2, 3 correspond to distances d = 9, 6, 3, 0.
-    const float4 w = load_bf16x4_as_f32(w_ptr + static_cast<int64_t>(c) * PLE_KERNEL_SIZE);
-    const auto load_anc = [&](int d) -> __nv_bfloat16 {
-        const int32_t a = anc[d];
-        if (a >= 0) {
-            return x_ptr[(q_start + static_cast<int64_t>(a)) * PLE_CHANNELS + c];
-        }
-        const int idx = PLE_STATE_LEN + a;
-        return (idx >= 0 && idx < PLE_STATE_LEN) ? base_state[idx] : __float2bfloat16_rn(0.0f);
-    };
-
-    const float tap0 = __bfloat162float(load_anc(9));
-    const float tap1 = __bfloat162float(load_anc(6));
-    const float tap2 = __bfloat162float(load_anc(3));
-    const float tap3 = __bfloat162float(load_anc(0));
-
-    // Match ple_short_conv_kernel ascending tap order: (((w0*tap0 + w1*tap1) + w2*tap2) + w3*tap3).
-    const float acc = fmaf(w.w, tap3, fmaf(w.z, tap2, fmaf(w.y, tap1, w.x * tap0)));
-    // Match ple_short_conv_kernel exact BF16 materialization order:
-    const float conv = __bfloat162float(__float2bfloat16_rn(acc));
-    const float silu_val = conv / (1.0f + expf(-conv));
-    const __nv_bfloat16 conv_output = __float2bfloat16_rn(silu_val);
-    const __nv_bfloat16 residual = residual_ptr[static_cast<int64_t>(t) * PLE_CHANNELS + c];
-    const __nv_bfloat16 ple_output =
-        __float2bfloat16_rn(__bfloat162float(residual) + __bfloat162float(conv_output));
-    const __nv_bfloat16 outer_residual =
-        outer_residual_ptr[static_cast<int64_t>(t) * PLE_CHANNELS + c];
-    const __nv_bfloat16 final_out =
-        __float2bfloat16_rn(__bfloat162float(outer_residual) + __bfloat162float(ple_output));
-    out_ptr[static_cast<int64_t>(t) * PLE_CHANNELS + c] = final_out;
-
-    // Post-token 9-tap snapshot: window slots i = 0..8 store distances d = 8..0.
-    __nv_bfloat16* snap =
-        history_ptr + (((sid - 1) * MAX_TOK + j) * PLE_CHANNELS + c) * PLE_STATE_LEN;
-    #pragma unroll
-    for (int i = 0; i < PLE_STATE_LEN; ++i) {
-        snap[i] = load_anc(PLE_STATE_LEN - 1 - i);
-    }
-}
-
-// ============================================================================
 // Wave v16 (Neon A5): 4-warp GDN gated RMSNorm (128 threads = 4 heads/CTA)
 // ============================================================================
 // Grid: (tokens, 12, 1), Block: (128, 1, 1) — 0 B smem, 0 B spills, 0 ULP vs v1.
@@ -1535,56 +896,27 @@ void gdn_gated_rms_norm_v2_cuda(
     float eps,
     int32_t tokens,
     int32_t qkvz_stride) {
-    const int64_t token = static_cast<int64_t>(blockIdx.x);
-    const int warp_id = static_cast<int>(threadIdx.x >> 5);
-    const int lane = static_cast<int>(threadIdx.x & 31u);
-    const int head = static_cast<int>(blockIdx.y) * 4 + warp_id;
-    if (tokens <= 0 || token >= static_cast<int64_t>(tokens) || head >= GDN_HV) {
-        return;
-    }
-    const int col = lane * 4;
-
-    const float4 c = load_bf16x4_as_f32(
-        core_ptr + (token * GDN_HV + head) * GDN_V + col);
-    const float4 z = load_bf16x4_as_f32(
-        z_ptr + token * static_cast<int64_t>(qkvz_stride) +
-        static_cast<int64_t>(head) * GDN_V + col);
-    const float4 w = load_bf16x4_as_f32(weight_ptr + col);
-
-    float sq = fmaf(c.x, c.x, fmaf(c.y, c.y, fmaf(c.z, c.z, c.w * c.w)));
-    #pragma unroll
-    for (int offset = 16; offset >= 1; offset >>= 1) {
-        sq += __shfl_xor_sync(0xffffffffu, sq, offset);
-    }
-    const float inv_rms = rsqrtf(sq * (1.0f / static_cast<float>(GDN_V)) + eps);
-
-    float out_vals[4];
-    out_vals[0] = (c.x * inv_rms * w.x) * (1.0f / (1.0f + expf(-z.x)));
-    out_vals[1] = (c.y * inv_rms * w.y) * (1.0f / (1.0f + expf(-z.y)));
-    out_vals[2] = (c.z * inv_rms * w.z) * (1.0f / (1.0f + expf(-z.z)));
-    out_vals[3] = (c.w * inv_rms * w.w) * (1.0f / (1.0f + expf(-z.w)));
-
-    store_o_rows<4>(
-        out_ptr + token * GDN_VALUE_DIM + static_cast<int64_t>(head) * GDN_V + col,
-        out_vals);
+    gdn_gated_rms_norm_head(
+        core_ptr, z_ptr, weight_ptr, out_ptr, eps, tokens, qkvz_stride,
+        static_cast<int>(blockIdx.y) * 4 + static_cast<int>(threadIdx.x >> 5),
+        static_cast<int>(threadIdx.x & 31u));
 }
 
 // ============================================================================
-// Wave v16 (Neon A1): GDN Rank-1 Delta Replay + Ping-Pong State + Smem Tree
+// Wave v16 (Neon A1): GDN Rank-1 Delta Replay + Ping-Pong State
 // ============================================================================
 // Replaces per-token 3 MiB FP32 state writes during decode/MTP verify with
 // compact 33 KiB rank-1 deltas (decay, k, dv) in ping-pong banks (read_bank !=
 // write_bank -> strictly race-free with zero global barriers). On the next
 // round, Phase A replays only the accepted deltas onto h_base in exact FP32
 // (0 ULP bit-identical), writes the single committed state to dst_row (other
-// ping-pong buffer), and runs Phase B entirely in registers (plus 12 KiB
-// thread-private smem branch points for arbitrary M <= 8 trees).
+// ping-pong buffer), and runs Phase B entirely in registers.
 
 namespace {
 
 constexpr int GDN_DELTA_MAX_STEPS = 8;
 
-template <int L, int R_V, int VEC_COUNT, int VEC_STRIDE, bool STREAMING>
+template <int R_V, int VEC_COUNT, bool STREAMING>
 __device__ __forceinline__ void gdn_delta_replay_phase_a(
     float4 (&h)[R_V][VEC_COUNT],
     const float* h0,
@@ -1604,14 +936,7 @@ __device__ __forceinline__ void gdn_delta_replay_phase_a(
     int64_t lane_k_off,
     int64_t head_v_k_off) {
     const float* h0_base = h0 + base_row * GDN_STATE_STRIDE + head_v_k_off;
-    #pragma unroll
-    for (int r = 0; r < R_V; ++r) {
-        #pragma unroll
-        for (int c = 0; c < VEC_COUNT; ++c) {
-            h[r][c] = *reinterpret_cast<const float4*>(
-                h0_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE);
-        }
-    }
+    load_state(h, h0_base);
 
     if (prev_acc > 0) {
         const int64_t rb_base = (slot_id * 2 + static_cast<int64_t>(read_bank)) * GDN_DELTA_MAX_STEPS;
@@ -1622,10 +947,7 @@ __device__ __forceinline__ void gdn_delta_replay_phase_a(
             const float* dk = delta_k + (entry * GDN_H + i_h) * GDN_K + lane_k_off;
             const float* ddv = delta_dv + (entry * GDN_HV + i_hv) * GDN_V + v_base;
             float4 k_vec[VEC_COUNT];
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                k_vec[c] = *reinterpret_cast<const float4*>(dk + c * VEC_STRIDE);
-            }
+            load_row(k_vec, dk);
             #pragma unroll
             for (int r = 0; r < R_V; ++r) {
                 const float dv = ddv[r];
@@ -1644,20 +966,17 @@ __device__ __forceinline__ void gdn_delta_replay_phase_a(
         }
         if (dst_row > 0) {
             float* ht_base = ht + dst_row * GDN_STATE_STRIDE + head_v_k_off;
-            #pragma unroll
-            for (int r = 0; r < R_V; ++r) {
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    store_f32x4<STREAMING>(
-                        ht_base + static_cast<int64_t>(r) * GDN_K + c * VEC_STRIDE, h[r][c]);
-                }
-            }
+            store_state<STREAMING>(ht_base, h);
         }
     }
 }
 
-template <int L, int R_V, int WARPS_PER_BLOCK, bool STREAMING>
-__device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
+}  // namespace
+
+// Decode/MTP delta-replay recurrence (M <= 8 per request, 0 B smem).
+// Grid: (V_TILES, B * 48, 1), Block: (WARPS_PER_BLOCK * 32, 1, 1).
+extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
+void gdn_recurrent_delta_replay_k8(
     const float* __restrict__ decay,
     const float* __restrict__ beta,
     const float* __restrict__ q,
@@ -1676,7 +995,9 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
     const int32_t* __restrict__ delta_base_rows,
     const int32_t* __restrict__ delta_dst_rows,
     const uint64_t* __restrict__ delta_meta_packed) {
-    (void)T;
+    constexpr int L = GDN_DECODE_LANES_PER_ROW;
+    constexpr int R_V = GDN_DECODE_R_V;
+    constexpr int WARPS_PER_BLOCK = GDN_DECODE_WARPS_PER_BLOCK;
     constexpr int GROUPS_PER_WARP = 32 / L;
     constexpr int SUBWARPS_PER_BLOCK = WARPS_PER_BLOCK * GROUPS_PER_WARP;
     constexpr int ROWS_PER_BLOCK = SUBWARPS_PER_BLOCK * R_V;
@@ -1726,11 +1047,10 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
         static_cast<int64_t>(v_base) * GDN_K + lane_k_off;
 
     float4 h[R_V][VEC_COUNT];
-    gdn_delta_replay_phase_a<L, R_V, VEC_COUNT, VEC_STRIDE, STREAMING>(
+    gdn_delta_replay_phase_a<R_V, VEC_COUNT, GDN_STREAMING_STORE != 0>(
         h, h0, ht, delta_decay, delta_k, delta_dv,
         base_row, dst_row, slot_id, prev_acc, read_bank, path_packed,
         i_hv, i_h, v_base, lane_k_off, head_v_k_off);
-
 
     const int64_t wb_base = (slot_id * 2 + static_cast<int64_t>(write_bank)) * GDN_DELTA_MAX_STEPS;
     const float* p_q = q + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
@@ -1748,10 +1068,7 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
         float dv_vals[R_V];
         float4 vec[VEC_COUNT];
 
-        #pragma unroll
-        for (int c = 0; c < VEC_COUNT; ++c) {
-            vec[c] = *reinterpret_cast<const float4*>(p_k + c * VEC_STRIDE);
-        }
+        load_row(vec, p_k);
         load_v_rows<R_V>(p_v, v_vals);
 
         const int64_t w_entry = wb_base + i_t;
@@ -1771,33 +1088,14 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
         float kv_dot[R_V];
         #pragma unroll
         for (int r = 0; r < R_V; ++r) {
-            float acc = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                h[r][c].x *= decay_val;
-                h[r][c].y *= decay_val;
-                h[r][c].z *= decay_val;
-                h[r][c].w *= decay_val;
-                acc = fmaf(h[r][c].x, vec[c].x,
-                      fmaf(h[r][c].y, vec[c].y,
-                      fmaf(h[r][c].z, vec[c].z,
-                      fmaf(h[r][c].w, vec[c].w, acc))));
-            }
-            kv_dot[r] = acc;
+            kv_dot[r] = decay_dot_row(h[r], decay_val, vec);
         }
         subwarp_reduce_sum_rows<L, R_V>(kv_dot);
 
         #pragma unroll
         for (int r = 0; r < R_V; ++r) {
-            const float dv = (v_vals[r] - kv_dot[r]) * beta_val;
-            dv_vals[r] = dv;
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                h[r][c].x = fmaf(dv, vec[c].x, h[r][c].x);
-                h[r][c].y = fmaf(dv, vec[c].y, h[r][c].y);
-                h[r][c].z = fmaf(dv, vec[c].z, h[r][c].z);
-                h[r][c].w = fmaf(dv, vec[c].w, h[r][c].w);
-            }
+            dv_vals[r] = (v_vals[r] - kv_dot[r]) * beta_val;
+            add_scaled_row(h[r], dv_vals[r], vec);
         }
 
         if (lane_in_row == 0) {
@@ -1808,317 +1106,11 @@ __device__ __forceinline__ void gdn_recurrent_delta_replay_linear_impl(
             }
         }
 
-        #pragma unroll
-        for (int c = 0; c < VEC_COUNT; ++c) {
-            vec[c] = *reinterpret_cast<const float4*>(p_q + c * VEC_STRIDE);
-        }
+        load_row(vec, p_q);
 
         #pragma unroll
         for (int r = 0; r < R_V; ++r) {
-            float acc = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                acc = fmaf(h[r][c].x, vec[c].x,
-                      fmaf(h[r][c].y, vec[c].y,
-                      fmaf(h[r][c].z, vec[c].z,
-                      fmaf(h[r][c].w, vec[c].w, acc))));
-            }
-            o_acc[r] = acc;
-        }
-        subwarp_reduce_sum_rows<L, R_V>(o_acc);
-        if (lane_in_row == 0) {
-            store_o_rows<R_V>(p_o, o_acc);
-        }
-
-        p_q += GDN_H * GDN_K;
-        p_k += GDN_H * GDN_K;
-        p_v += GDN_HV * GDN_V;
-        p_o += GDN_HV * GDN_V;
-        p_decay += GDN_HV;
-        p_beta += GDN_HV;
-    }
-}
-
-}  // namespace
-
-// Linear decode/MTP delta-replay recurrence (M <= 8 per request, 0 B smem).
-// Grid: (V_TILES, B * 48, 1), Block: (WARPS_PER_BLOCK * 32, 1, 1).
-extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
-void gdn_recurrent_delta_replay_k8(
-    const float* __restrict__ decay,
-    const float* __restrict__ beta,
-    const float* __restrict__ q,
-    const float* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    __nv_bfloat16* __restrict__ o,
-    const float* h0,
-    float* ht,
-    const int32_t* __restrict__ cu_seqlens,
-    int64_t N,
-    int64_t T,
-    float* __restrict__ delta_decay,
-    float* __restrict__ delta_k,
-    float* __restrict__ delta_dv,
-    const int32_t* __restrict__ delta_slot_ids,
-    const int32_t* __restrict__ delta_base_rows,
-    const int32_t* __restrict__ delta_dst_rows,
-    const uint64_t* __restrict__ delta_meta_packed) {
-    gdn_recurrent_delta_replay_linear_impl<
-        GDN_DECODE_LANES_PER_ROW,
-        GDN_DECODE_R_V,
-        GDN_DECODE_WARPS_PER_BLOCK,
-        GDN_STREAMING_STORE != 0>(
-        decay, beta, q, k, v, o, h0, ht, cu_seqlens, N, T,
-        delta_decay, delta_k, delta_dv, delta_slot_ids, delta_base_rows, delta_dst_rows,
-        delta_meta_packed);
-}
-
-// Tree-aware MTP delta-replay recurrence (DFS preorder, M <= 8).
-// Uses 4 thread-private shared-memory branch slots (16 KiB total, 0 HBM branch
-// reloads/writes, 0 B local spills). Slot 3 saves h_init if a forest ever jumps
-// to parent == -1; slots 0..2 cover all <= floor((8-1)/2) = 3 branch points of
-// any M <= 8 tree.
-// Grid: (V_TILES, B * 48, 1), Block: (WARPS_PER_BLOCK * 32, 1, 1).
-extern "C" __global__ __launch_bounds__(GDN_DECODE_WARPS_PER_BLOCK * 32)
-void gdn_recurrent_delta_replay_tree_k8(
-    const float* __restrict__ decay,
-    const float* __restrict__ beta,
-    const float* __restrict__ q,
-    const float* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    __nv_bfloat16* __restrict__ o,
-    const float* h0,
-    float* ht,
-    const int32_t* __restrict__ cu_seqlens,
-    int64_t N,
-    int64_t T,
-    float* __restrict__ delta_decay,
-    float* __restrict__ delta_k,
-    float* __restrict__ delta_dv,
-    const int32_t* __restrict__ delta_slot_ids,
-    const int32_t* __restrict__ delta_base_rows,
-    const int32_t* __restrict__ delta_dst_rows,
-    const uint64_t* __restrict__ delta_meta_packed,
-    const int32_t* __restrict__ tree_parent) {
-    (void)T;
-    constexpr int L = GDN_DECODE_LANES_PER_ROW;
-    constexpr int R_V = GDN_DECODE_R_V;
-    constexpr int WARPS_PER_BLOCK = GDN_DECODE_WARPS_PER_BLOCK;
-    constexpr int GROUPS_PER_WARP = 32 / L;
-    constexpr int SUBWARPS_PER_BLOCK = WARPS_PER_BLOCK * GROUPS_PER_WARP;
-    constexpr int ROWS_PER_BLOCK = SUBWARPS_PER_BLOCK * R_V;
-    constexpr int V_TILES = GDN_V / ROWS_PER_BLOCK;
-    constexpr int VEC_COUNT = GDN_K / (L * 4);
-    constexpr int VEC_STRIDE = L * 4;
-
-    const int lane = static_cast<int>(threadIdx.x & 31u);
-    const int warp_id = static_cast<int>(threadIdx.x >> 5);
-    const int lane_in_row = lane & (L - 1);
-    const int group_in_warp = lane / L;
-    const int v_tile = static_cast<int>(blockIdx.x);
-    const int row_in_cta_base = (warp_id * GROUPS_PER_WARP + group_in_warp) * R_V;
-    const int v_base = v_tile * ROWS_PER_BLOCK + row_in_cta_base;
-    const int i_nh = static_cast<int>(blockIdx.y);
-    const int i_n = i_nh / GDN_HV;
-    const int i_hv = i_nh % GDN_HV;
-    const int i_h = i_hv / GDN_GROUP;
-
-    if (static_cast<int64_t>(i_n) >= N || v_tile >= V_TILES) {
-        return;
-    }
-
-    const int64_t bos = static_cast<int64_t>(cu_seqlens[i_n]);
-    const int64_t eos = static_cast<int64_t>(cu_seqlens[i_n + 1]);
-    const int64_t seq_len = eos - bos;
-    if (seq_len <= 0 || seq_len > GDN_DELTA_MAX_STEPS) {
-        return;
-    }
-
-    const int64_t base_row = static_cast<int64_t>(delta_base_rows[i_n]);
-    const int64_t dst_row = static_cast<int64_t>(delta_dst_rows[i_n]);
-    const int64_t slot_id = static_cast<int64_t>(delta_slot_ids[i_n]);
-    if (base_row <= 0 || slot_id < 0) {
-        return;
-    }
-
-    __shared__ float4 s_branch[4][ROWS_PER_BLOCK][GDN_K / 4];
-    __shared__ int8_t s_child_cnt[GDN_DELTA_MAX_STEPS];
-    __shared__ int8_t s_node_slot[GDN_DELTA_MAX_STEPS];
-    __shared__ int8_t s_need_init_slot;
-
-    if (threadIdx.x == 0) {
-        #pragma unroll
-        for (int t = 0; t < GDN_DELTA_MAX_STEPS; ++t) {
-            s_child_cnt[t] = 0;
-            s_node_slot[t] = -1;
-        }
-        int8_t need_init = 0;
-        for (int t = 1; t < static_cast<int>(seq_len); ++t) {
-            const int p = tree_parent[bos + t];
-            if (p < 0) {
-                need_init = 1;
-            } else if (p < static_cast<int>(seq_len)) {
-                ++s_child_cnt[p];
-            }
-        }
-        int next_slot = 0;
-        for (int t = 0; t < static_cast<int>(seq_len); ++t) {
-            if (s_child_cnt[t] >= 2 && next_slot < 3) {
-                s_node_slot[t] = static_cast<int8_t>(next_slot++);
-            }
-        }
-        s_need_init_slot = need_init;
-    }
-    __syncthreads();
-
-    const uint64_t meta = delta_meta_packed[i_n];
-    const int prev_acc = static_cast<int>(meta & 0xFu);
-    const int read_bank = static_cast<int>((meta >> 4) & 1u);
-    const int write_bank = static_cast<int>((meta >> 5) & 1u);
-    const uint32_t path_packed = static_cast<uint32_t>(meta >> 32);
-
-    const int64_t lane_k_off = static_cast<int64_t>(lane_in_row) * 4;
-    const int64_t head_v_k_off =
-        static_cast<int64_t>(i_hv) * GDN_HEAD_STATE_STRIDE +
-        static_cast<int64_t>(v_base) * GDN_K + lane_k_off;
-
-    float4 h[R_V][VEC_COUNT];
-    gdn_delta_replay_phase_a<L, R_V, VEC_COUNT, VEC_STRIDE, false>(
-        h, h0, ht, delta_decay, delta_k, delta_dv,
-        base_row, dst_row, slot_id, prev_acc, read_bank, path_packed,
-        i_hv, i_h, v_base, lane_k_off, head_v_k_off);
-
-    if (s_need_init_slot != 0) {
-        #pragma unroll
-        for (int r = 0; r < R_V; ++r) {
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                s_branch[3][row_in_cta_base + r][c * L + lane_in_row] = h[r][c];
-            }
-        }
-    }
-
-    const int64_t wb_base = (slot_id * 2 + static_cast<int64_t>(write_bank)) * GDN_DELTA_MAX_STEPS;
-    const float* p_q = q + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
-    const float* p_k = k + (bos * GDN_H + i_h) * GDN_K + lane_k_off;
-    const __nv_bfloat16* p_v = v + (bos * GDN_HV + i_hv) * GDN_V + v_base;
-    __nv_bfloat16* p_o = o + (bos * GDN_HV + i_hv) * GDN_V + v_base;
-    const float* p_decay = decay + bos * GDN_HV + i_hv;
-    const float* p_beta = beta + bos * GDN_HV + i_hv;
-
-    for (int64_t i_t = 0; i_t < seq_len; ++i_t) {
-        if (i_t > 0) {
-            const int p_node = tree_parent[bos + i_t];
-            if (p_node != static_cast<int>(i_t) - 1) {
-                const int bslot = (p_node >= 0 && p_node < static_cast<int>(i_t))
-                                      ? static_cast<int>(s_node_slot[p_node])
-                                      : 3;
-                if (bslot >= 0) {
-                    #pragma unroll
-                    for (int r = 0; r < R_V; ++r) {
-                        #pragma unroll
-                        for (int c = 0; c < VEC_COUNT; ++c) {
-                            h[r][c] = s_branch[bslot][row_in_cta_base + r][c * L + lane_in_row];
-                        }
-                    }
-                }
-            }
-        }
-
-        const float decay_val = *p_decay;
-        const float beta_val = *p_beta;
-        float v_vals[R_V];
-        float o_acc[R_V];
-        float dv_vals[R_V];
-        float4 vec[VEC_COUNT];
-
-        #pragma unroll
-        for (int c = 0; c < VEC_COUNT; ++c) {
-            vec[c] = *reinterpret_cast<const float4*>(p_k + c * VEC_STRIDE);
-        }
-        load_v_rows<R_V>(p_v, v_vals);
-
-        const int64_t w_entry = wb_base + i_t;
-        if (v_tile == 0) {
-            if (threadIdx.x == 0) {
-                delta_decay[w_entry * GDN_HV + i_hv] = decay_val;
-            }
-            if ((i_hv % GDN_GROUP) == 0 && warp_id == 0 && group_in_warp == 0) {
-                float* dk_out = delta_k + (w_entry * GDN_H + i_h) * GDN_K + lane_k_off;
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    *reinterpret_cast<float4*>(dk_out + c * VEC_STRIDE) = vec[c];
-                }
-            }
-        }
-
-        float kv_dot[R_V];
-        #pragma unroll
-        for (int r = 0; r < R_V; ++r) {
-            float acc = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                h[r][c].x *= decay_val;
-                h[r][c].y *= decay_val;
-                h[r][c].z *= decay_val;
-                h[r][c].w *= decay_val;
-                acc = fmaf(h[r][c].x, vec[c].x,
-                      fmaf(h[r][c].y, vec[c].y,
-                      fmaf(h[r][c].z, vec[c].z,
-                      fmaf(h[r][c].w, vec[c].w, acc))));
-            }
-            kv_dot[r] = acc;
-        }
-        subwarp_reduce_sum_rows<L, R_V>(kv_dot);
-
-        #pragma unroll
-        for (int r = 0; r < R_V; ++r) {
-            const float dv = (v_vals[r] - kv_dot[r]) * beta_val;
-            dv_vals[r] = dv;
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                h[r][c].x = fmaf(dv, vec[c].x, h[r][c].x);
-                h[r][c].y = fmaf(dv, vec[c].y, h[r][c].y);
-                h[r][c].z = fmaf(dv, vec[c].z, h[r][c].z);
-                h[r][c].w = fmaf(dv, vec[c].w, h[r][c].w);
-            }
-        }
-
-        if (lane_in_row == 0) {
-            float* ddv_out = delta_dv + (w_entry * GDN_HV + i_hv) * GDN_V + v_base;
-            #pragma unroll
-            for (int r = 0; r < R_V; ++r) {
-                ddv_out[r] = dv_vals[r];
-            }
-        }
-
-        const int save_slot = static_cast<int>(s_node_slot[i_t]);
-        if (save_slot >= 0) {
-            #pragma unroll
-            for (int r = 0; r < R_V; ++r) {
-                #pragma unroll
-                for (int c = 0; c < VEC_COUNT; ++c) {
-                    s_branch[save_slot][row_in_cta_base + r][c * L + lane_in_row] = h[r][c];
-                }
-            }
-        }
-
-        #pragma unroll
-        for (int c = 0; c < VEC_COUNT; ++c) {
-            vec[c] = *reinterpret_cast<const float4*>(p_q + c * VEC_STRIDE);
-        }
-
-        #pragma unroll
-        for (int r = 0; r < R_V; ++r) {
-            float acc = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < VEC_COUNT; ++c) {
-                acc = fmaf(h[r][c].x, vec[c].x,
-                      fmaf(h[r][c].y, vec[c].y,
-                      fmaf(h[r][c].z, vec[c].z,
-                      fmaf(h[r][c].w, vec[c].w, acc))));
-            }
-            o_acc[r] = acc;
+            o_acc[r] = dot_row(h[r], vec);
         }
         subwarp_reduce_sum_rows<L, R_V>(o_acc);
 
@@ -2158,7 +1150,6 @@ void gdn_flush_delta_replay_cuda(
     constexpr int ROWS_PER_BLOCK = SUBWARPS_PER_BLOCK * R_V;
     constexpr int V_TILES = GDN_V / ROWS_PER_BLOCK;
     constexpr int VEC_COUNT = GDN_K / (L * 4);
-    constexpr int VEC_STRIDE = L * 4;
 
     const int lane = static_cast<int>(threadIdx.x & 31u);
     const int warp_id = static_cast<int>(threadIdx.x >> 5);
@@ -2197,10 +1188,8 @@ void gdn_flush_delta_replay_cuda(
         static_cast<int64_t>(v_base) * GDN_K + lane_k_off;
 
     float4 h[R_V][VEC_COUNT];
-    gdn_delta_replay_phase_a<L, R_V, VEC_COUNT, VEC_STRIDE, false>(
+    gdn_delta_replay_phase_a<R_V, VEC_COUNT, false>(
         h, h0, ht, delta_decay, delta_k, delta_dv,
         base_row, dst_row, slot_id, prev_acc, read_bank, path_packed,
         i_hv, i_h, v_base, lane_k_off, head_v_k_off);
 }
-
-// ============================================================================

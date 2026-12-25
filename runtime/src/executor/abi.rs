@@ -57,6 +57,9 @@ pub(crate) const K8_GDN_KERNEL_NAMES: [&str; 2] = ["gdn_conv_history_k8", "gdn_r
 pub(crate) const K8_PLE_KERNEL_NAMES: [&str; 2] = ["ple_short_conv_k8", "ple_final_history_k8"];
 pub(crate) const K8_QSA_RING_KERNEL_NAMES: [&str; 1] = ["qsa_ring_snapshot_k8"];
 
+/// Older packs still hold this one; nothing launches it.
+pub(crate) const IGNORED_KERNELS: [&str; 1] = ["mtp_hidden_norm"];
+
 pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     const HC_COMBINE: &[(&str, &str)] = &[
         ("streams_ptr", "*bf16"),
@@ -355,16 +358,6 @@ pub(crate) fn expected_arguments(name: &str) -> Option<&'static [(&'static str, 
             ("conv_state_ptr", "*bf16"),
             ("slots", "u64"),
             ("accepted", "u64"),
-        ]),
-        "mtp_hidden_norm" => Some(&[
-            ("x_ptr", "*bf16"),
-            ("token_request_ptr", "*i32"),
-            ("query_starts_ptr", "*i32"),
-            ("weight_ptr", "*bf16"),
-            ("out_ptr", "*bf16"),
-            ("first_rows_lo", "u64"),
-            ("first_rows_hi", "u64"),
-            ("eps", "fp32"),
         ]),
         "gdn_unpack_qkv" => Some(UNPACK),
         "fused_sigmoid_gating_delta_rule_update" => Some(RECURRENT),

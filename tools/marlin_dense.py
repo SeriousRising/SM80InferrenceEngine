@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
-import shutil
 import subprocess
 from typing import Any
+
+if __package__:
+    from . import _cuda_pack as pack
+else:
+    import _cuda_pack as pack
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "marlin_dense"
@@ -37,13 +39,6 @@ GEMM_ARGUMENTS = [
 
 STAGES = 4
 FAST_DECODE_STAGES = 3
-SM_CHOICES = (80, 86)
-
-
-def _validate_sm(sm: int) -> int:
-    if isinstance(sm, bool) or sm not in SM_CHOICES:
-        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
-    return sm
 
 
 def kernel_cache_size(
@@ -122,8 +117,6 @@ BATCH_DECODE_GEMM_CONFIGS = [
     ("marlin_dense_u8_m16_k128_n64_t128_s3_sk4", 128, 64, 128, False, 1, FAST_DECODE_STAGES),
     ("marlin_dense_u8_m32_k128_n64_t128_s3_sk4", 128, 64, 128, False, 2, FAST_DECODE_STAGES),
     ("marlin_dense_u8_m48_k128_n64_t128_s3_sk4", 128, 64, 128, False, 3, FAST_DECODE_STAGES),
-    ("marlin_dense_u8_m64_k64_n128_t128_s3", 64, 128, 128, False, 4, FAST_DECODE_STAGES),
-    ("marlin_dense_u8_m64_k128_n64_t128_s3_sk4", 128, 64, 128, False, 4, FAST_DECODE_STAGES),
 ]
 
 U4_GEMM_CONFIGS = [
@@ -136,7 +129,6 @@ U4_GEMM_CONFIGS = [
 ]
 
 QUANTIZE_U4 = "marlin_dense_quantize_pack_bf16_u4_g128"
-QUANTIZE_GATHER_U4 = "marlin_dense_quantize_pack_gather_bf16_u4_g128"
 REPACK_U4 = "marlin_dense_repack_u4"
 DEQUANT_U4 = "marlin_dense_dequant_u4_g128_bf16_cuda"
 QUANTIZE_BF16_ROWS = "marlin_dense_quantize_bf16_rows"
@@ -169,9 +161,6 @@ PREPROCESS_CONFIGS = [
     (QUANTIZE_U4,
      [("x", "*bf16"), ("q_packed", "*u32"), ("scales_bf16", "*bf16"),
       ("rows", "i32"), ("cols", "i32")], 4, 0, "(1, 1, 1)"),
-    (QUANTIZE_GATHER_U4,
-     [("x", "*bf16"), ("q_packed", "*u32"), ("scales_bf16", "*bf16"),
-      ("ids", "*i32"), ("rows", "i32"), ("cols", "i32")], 4, 0, "(1, 1, 1)"),
     (REPACK_U4,
      [("input", "*u32"), ("output", "*u32"), ("size_k", "i32"),
       ("size_n", "i32")], 8, 4096, "(1, 1, 1)"),
@@ -198,38 +187,8 @@ PREPROCESS_CONFIGS = [
 ]
 
 
-def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
-    return [{"name": name, "type": kind} for name, kind in values]
-
-
-def kernel_entry(
-    name: str,
-    cubin: str,
-    args: list[tuple[str, str]],
-    warps: int,
-    shared: int,
-    constexprs: dict[str, int] | None = None,
-    *,
-    grid: str = "(1, 1, 1)",
-    num_stages: int = STAGES,
-) -> dict[str, Any]:
-    return {
-        "name": name,
-        "entry_symbol": name,
-        "arguments": arguments(args),
-        "hidden_arguments": [],
-        "constexprs": constexprs or {},
-        "num_warps": warps,
-        "num_stages": num_stages,
-        "shared_memory_bytes": shared,
-        "grid": grid,
-        "cubin": cubin,
-        "sha256": hashlib.sha256(cubin.encode()).hexdigest(),
-    }
-
-
 def compile_cubin(nvcc: str, source: Path, output: Path, *flags: str, sm: int = 80) -> None:
-    _validate_sm(sm)
+    pack.validate_sm(sm)
     subprocess.run(
         [
             nvcc,
@@ -248,7 +207,7 @@ def compile_cubin(nvcc: str, source: Path, output: Path, *flags: str, sm: int = 
 
 
 def manifest_for_digests(digests: dict[str, str], *, sm: int = 80) -> dict[str, Any]:
-    _validate_sm(sm)
+    pack.validate_sm(sm)
     kernels = []
     all_gemm_configs = (
         [
@@ -263,74 +222,48 @@ def manifest_for_digests(digests: dict[str, str], *, sm: int = 80) -> dict[str, 
     )
     for name, thread_k, thread_n, threads, m8, m_blocks, stages in all_gemm_configs:
         grouped = name.startswith("marlin_dense_u4_g128_")
-        cubin = "marlin_dense.cubin"
-        if grouped:
-            cubin = "marlin_dense_w4.cubin"
-        elif stages == 3 and m_blocks == 4:
-            cubin = "marlin_dense_m64.cubin"
-        entry = kernel_entry(
-            name,
-            cubin,
-            GEMM_ARGUMENTS,
-            threads // 32,
-            kernel_cache_size(thread_k, thread_n, m_blocks, stages, bits=4 if grouped else 8),
-            {
-                "M_BLOCK_8": 1 if m8 else 0,
-                "M_BLOCKS": m_blocks,
-                "THREAD_K": thread_k,
-                "THREAD_N": thread_n,
-                "THREADS": threads,
-                "STAGES": stages,
-                # group_blocks is -1 upstream; manifest constexprs are
-                # unsigned, so per-channel scales are a boolean flag.
-                "PER_CHANNEL": int(not grouped),
-                **({"GROUP_BLOCKS": 8} if grouped else {}),
-            },
-            num_stages=stages,
-        )
-        entry["sha256"] = digests[cubin]
-        kernels.append(entry)
+        cubin = "marlin_dense_w4.cubin" if grouped else "marlin_dense.cubin"
+        constexprs = {
+            "M_BLOCK_8": 1 if m8 else 0,
+            "M_BLOCKS": m_blocks,
+            "THREAD_K": thread_k,
+            "THREAD_N": thread_n,
+            "THREADS": threads,
+            "STAGES": stages,
+            # group_blocks is -1 upstream; manifest constexprs are
+            # unsigned, so per-channel scales are a boolean flag.
+            "PER_CHANNEL": int(not grouped),
+            **({"GROUP_BLOCKS": 8} if grouped else {}),
+        }
+        shared = kernel_cache_size(thread_k, thread_n, m_blocks, stages, bits=4 if grouped else 8)
+        kernels.append(pack.kernel_entry(
+            name, GEMM_ARGUMENTS, threads // 32, shared, "(1, 1, 1)", constexprs, cubin, digests[cubin], stages=stages,
+        ))
     for name, args, warps, shared, grid in PREPROCESS_CONFIGS:
-        cubin = "repack_w4.cubin" if name in (QUANTIZE_U4, QUANTIZE_GATHER_U4, REPACK_U4, DEQUANT_U4) else "repack.cubin"
-        entry = kernel_entry(name, cubin, args, warps, shared, grid=grid)
-        entry["sha256"] = digests[cubin]
-        kernels.append(entry)
-
+        cubin = "repack_w4.cubin" if name in (QUANTIZE_U4, REPACK_U4, DEQUANT_U4) else "repack.cubin"
+        kernels.append(pack.kernel_entry(name, args, warps, shared, grid, {}, cubin, digests[cubin], stages=STAGES))
     return {
-        "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
+        **pack.cuda_manifest(kernels, sm),
         "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472",
-        "kernels": kernels,
     }
 
 
 def build_marlin_dense(out: Path, nvcc: str | None = None, *, sm: int = 80) -> dict[str, Any]:
-    _validate_sm(sm)
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError(
-            "nvcc is required for --set marlin_dense (serving image: /usr/local/cuda/bin/nvcc)"
-        )
+    pack.validate_sm(sm)
+    nvcc = pack.find_nvcc(nvcc, "marlin_dense")
     out.mkdir(parents=True, exist_ok=True)
     digests = {}
     for stem, source, flags in (
         ("marlin_dense", "marlin_dense", ()), ("repack", "repack", ()),
-        ("marlin_dense_m64", "marlin_dense", ("-DMARLIN_BUILD_M64",)),
         ("marlin_dense_w4", "marlin_dense", ("-DMARLIN_BUILD_W4",)),
         ("repack_w4", "repack", ("-DMARLIN_BUILD_W4",)),
     ):
         cubin = out / f"{stem}.cubin"
-        if sm == 80:
-            compile_cubin(nvcc, SOURCE_DIR / f"{source}.cu", cubin, *flags)
-        else:
-            compile_cubin(nvcc, SOURCE_DIR / f"{source}.cu", cubin, *flags, sm=sm)
-        digests[cubin.name] = hashlib.sha256(cubin.read_bytes()).hexdigest()
+        compile_cubin(nvcc, SOURCE_DIR / f"{source}.cu", cubin, *flags, sm=sm)
+        digests[cubin.name] = pack.sha256_file(cubin)
 
     manifest = manifest_for_digests(digests, sm=sm)
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    pack.write_manifest(out, manifest)
     return manifest
 
 
@@ -338,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "marlin_dense")
     parser.add_argument("--nvcc", type=str, default=None)
-    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
+    parser.add_argument("--sm", type=int, choices=pack.SM_CHOICES, default=80)
     parser.add_argument("--execute", action="store_true", help="compile cubins and write manifest (default: dry-run)")
     args = parser.parse_args(argv)
     if not args.execute:
@@ -347,7 +280,6 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "marlin_dense.cubin": zero,
                 "repack.cubin": zero,
-                "marlin_dense_m64.cubin": zero,
                 "marlin_dense_w4.cubin": zero,
                 "repack_w4.cubin": zero,
             },

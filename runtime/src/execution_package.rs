@@ -5,6 +5,8 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::os::unix::fs::FileExt;
 
+use crate::sha256_mb::{equal_length_batches, first_hash_mismatch};
+
 pub const FORMAT_VERSION: &str = "sm80-exec/v2";
 pub const FORMAT_VERSION_V3: &str = "sm80-exec/v3";
 pub const TENSOR_ALIGNMENT: u64 = 256;
@@ -76,7 +78,7 @@ impl DType {
         }
     }
 
-    fn parse(value: &str, line: usize) -> Result<Self, PackageError> {
+    fn parse(value: &str) -> Result<Self, PackageError> {
         match value {
             "u8" => Ok(Self::U8),
             "i8" => Ok(Self::I8),
@@ -88,13 +90,6 @@ impl DType {
             "fp8e4m3" => Ok(Self::Fp8E4m3),
             _ => Err(PackageError::UnknownDType(value.to_owned())),
         }
-        .map_err(|error| match error {
-            PackageError::UnknownDType(_) => error,
-            _ => PackageError::MalformedLine {
-                line,
-                reason: "invalid dtype",
-            },
-        })
     }
 }
 
@@ -185,14 +180,10 @@ pub struct BatchBounds {
 
 impl BatchBounds {
     pub fn new(min: u16, max: u16) -> Result<Self, PackageError> {
-        Self::new_with_limit(min, max, 16)
-    }
-
-    pub fn new_with_limit(min: u16, max: u16, limit: u16) -> Result<Self, PackageError> {
-        if min == 0 || min > max || max > limit {
-            return Err(PackageError::InvalidExecutionShape(format!(
-                "batch must be within 1..={limit}"
-            )));
+        if min == 0 || min > max || max > 16 {
+            return Err(PackageError::InvalidExecutionShape(
+                "batch must be within 1..=16".to_owned(),
+            ));
         }
         Ok(Self { min, max })
     }
@@ -396,6 +387,25 @@ pub struct Manifest {
     pub declared_tensor_count: u64,
 }
 
+impl Manifest {
+    /// Tensor metadata without assembling a multi-range device tensor.
+    pub fn tensor_metadata_with_host<'a>(
+        &'a self,
+        name: &str,
+        host: Option<&'a crate::host_tensors::HostTensors>,
+    ) -> Option<(DType, &'a [NonZeroU64], Layout)> {
+        if let Some(descriptor) = self.tensors.iter().find(|tensor| tensor.name == name) {
+            return Some((descriptor.dtype, &descriptor.shape, descriptor.layout));
+        }
+        let host = host?;
+        if let Some((descriptor, _)) = host.get(name) {
+            return Some((descriptor.dtype, &descriptor.shape, descriptor.layout));
+        }
+        let (descriptor, _) = host.device(name)?;
+        Some((descriptor.dtype, &descriptor.shape, descriptor.layout))
+    }
+}
+
 pub struct ExecutionPackage<'a> {
     manifest: Manifest,
     bytes: &'a [u8],
@@ -424,16 +434,6 @@ pub type TensorWithHost<'a> = (DType, &'a [NonZeroU64], Layout, Cow<'a, [u8]>);
 
 impl<'a> ExecutionPackage<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, PackageError> {
-        Self::parse_inner(bytes, None)
-    }
-
-    /// Hash the exact manifest through `end\n` against an independently supplied digest.
-    /// Hy4 reference packages require this entry point.
-    pub fn parse_with_manifest_sha256(bytes: &'a [u8], digest: &str) -> Result<Self, PackageError> {
-        Self::parse_inner(bytes, Some(Sha256::parse(digest, 1)?))
-    }
-
-    fn parse_inner(bytes: &'a [u8], expected: Option<Sha256>) -> Result<Self, PackageError> {
         let marker = b"end\n";
         let header_bytes = bytes
             .windows(marker.len())
@@ -443,9 +443,6 @@ impl<'a> ExecutionPackage<'a> {
                     .then_some(position + marker.len())
             })
             .ok_or(PackageError::MissingEnd)?;
-        if expected.is_some_and(|digest| sha256(&bytes[..header_bytes]) != digest) {
-            return Err(PackageError::HashMismatch("manifest".to_owned()));
-        }
         let text = std::str::from_utf8(&bytes[..header_bytes])
             .map_err(|_| PackageError::NonUtf8Manifest)?;
         if !text.is_ascii() {
@@ -459,7 +456,7 @@ impl<'a> ExecutionPackage<'a> {
             None => return Err(PackageError::UnknownVersion(String::new())),
         };
         let parse_versioned_layout = |value: &str| -> Result<Layout, PackageError> {
-            let layout = parse_layout(value)?;
+            let layout = Layout::parse(value)?;
             if !is_v3
                 && matches!(
                     layout,
@@ -632,7 +629,7 @@ impl<'a> ExecutionPackage<'a> {
                     expect_fields(&fields, 5, line_number)?;
                     states.push(StateBuffer {
                         name: fields[1].to_owned(),
-                        dtype: DType::parse(fields[2], line_number)?,
+                        dtype: DType::parse(fields[2])?,
                         shape: parse_shape(fields[3], line_number)?,
                         layout: parse_versioned_layout(fields[4])?,
                     });
@@ -658,7 +655,7 @@ impl<'a> ExecutionPackage<'a> {
                     expect_fields(&fields, 8, line_number)?;
                     tensors.push(TensorDescriptor {
                         name: fields[1].to_owned(),
-                        dtype: DType::parse(fields[2], line_number)?,
+                        dtype: DType::parse(fields[2])?,
                         shape: parse_shape(fields[3], line_number)?,
                         layout: parse_versioned_layout(fields[4])?,
                         offset: parse_number(fields[5], line_number)?,
@@ -677,7 +674,7 @@ impl<'a> ExecutionPackage<'a> {
                     }
                     host_tensors.push(HostTensorDescriptor {
                         name: fields[1].to_owned(),
-                        dtype: DType::parse(fields[2], line_number)?,
+                        dtype: DType::parse(fields[2])?,
                         shape: parse_shape(fields[3], line_number)?,
                         layout: parse_versioned_layout(fields[4])?,
                         file: file.to_owned(),
@@ -690,7 +687,7 @@ impl<'a> ExecutionPackage<'a> {
                     expect_fields(&fields, 7, line_number)?;
                     device_tensors.push(DeviceTensorDescriptor {
                         name: fields[1].to_owned(),
-                        dtype: DType::parse(fields[2], line_number)?,
+                        dtype: DType::parse(fields[2])?,
                         shape: if fields[3] == "scalar" {
                             Vec::new()
                         } else {
@@ -794,15 +791,9 @@ impl<'a> ExecutionPackage<'a> {
     }
 
     pub fn validate(self) -> Result<ValidatedPackage<'a>, PackageError> {
-        self.validate_with_max_workers(usize::MAX)
-    }
-
-    pub fn validate_with_max_workers(
-        self,
-        max_workers: usize,
-    ) -> Result<ValidatedPackage<'a>, PackageError> {
-        self.validate_with_max_workers_impl(max_workers, None)
-            .expect("uncancellable validation cannot be cancelled")
+        let verified = vec![false; self.manifest.tensors.len()];
+        self.validate_structure_only()?
+            .verify_remaining_and_finalize(&verified, None, usize::MAX)
     }
 
     /// Validates manifest structure, sizes, alignment, and non-overlap without
@@ -815,121 +806,6 @@ impl<'a> ExecutionPackage<'a> {
             manifest: self.manifest,
             bytes: self.bytes,
         })
-    }
-
-    fn validate_with_max_workers_impl(
-        self,
-        max_workers: usize,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Option<Result<ValidatedPackage<'a>, PackageError>> {
-        if let Err(err) = self.validate_manifest_structure() {
-            return Some(Err(err));
-        }
-        // Hash in parallel, scheduling largest tensors first (LPT) and grouping equal-length
-        // inline tensors into batches of up to 8 for AVX2 multi-buffer SHA-256 while preserving
-        // deterministic lowest-index `HashMismatch` reporting across all workers.
-        let tensors = &self.manifest.tensors;
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let mismatch = if tensors.is_empty() {
-            None
-        } else {
-            let mut order: Vec<usize> = (0..tensors.len()).collect();
-            order.sort_by(|&left, &right| {
-                tensors[right]
-                    .byte_length
-                    .cmp(&tensors[left].byte_length)
-                    .then_with(|| left.cmp(&right))
-            });
-            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
-            let mut start = 0usize;
-            while start < order.len() {
-                let target_len = tensors[order[start]].byte_length;
-                let mut end = start + 1;
-                while end < order.len()
-                    && end - start < 8
-                    && tensors[order[end]].byte_length == target_len
-                {
-                    end += 1;
-                }
-                batches.push(start..end);
-                start = end;
-            }
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let earliest_mismatch = std::sync::atomic::AtomicUsize::new(usize::MAX);
-            let workers = std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .min(max_workers.max(1))
-                .min(batches.len().max(1));
-            let bytes = self.bytes;
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        let next = &next;
-                        let earliest_mismatch = &earliest_mismatch;
-                        let cancelled = &cancelled;
-                        let order = &order;
-                        let batches = &batches;
-                        scope.spawn(move || {
-                            let mut active_indices = Vec::with_capacity(8);
-                            let mut active_slices = Vec::with_capacity(8);
-                            let mut local_min: Option<usize> = None;
-                            while let Some(batch) =
-                                batches.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                            {
-                                if cancel.is_some_and(|flag| {
-                                    flag.load(std::sync::atomic::Ordering::Acquire)
-                                }) {
-                                    cancelled.store(true, std::sync::atomic::Ordering::Release);
-                                    break;
-                                }
-                                let bound =
-                                    earliest_mismatch.load(std::sync::atomic::Ordering::Acquire);
-                                active_indices.clear();
-                                active_slices.clear();
-                                for &index in &order[batch.clone()] {
-                                    if index >= bound {
-                                        break;
-                                    }
-                                    let tensor = &tensors[index];
-                                    let t_start = tensor.offset as usize;
-                                    let t_end = t_start + tensor.byte_length as usize;
-                                    active_indices.push(index);
-                                    active_slices.push(&bytes[t_start..t_end]);
-                                }
-                                if active_slices.is_empty() {
-                                    continue;
-                                }
-                                let digests = crate::sha256_mb::sha256_equal_batch(&active_slices);
-                                for (index, actual) in active_indices.iter().copied().zip(digests) {
-                                    if actual != tensors[index].sha256 {
-                                        earliest_mismatch
-                                            .fetch_min(index, std::sync::atomic::Ordering::AcqRel);
-                                        local_min =
-                                            Some(local_min.map_or(index, |prev| prev.min(index)));
-                                        break;
-                                    }
-                                }
-                            }
-                            local_min
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|handle| handle.join().expect("hash worker panicked"))
-                    .min()
-            })
-        };
-        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        if let Some(index) = mismatch {
-            return Some(Err(PackageError::HashMismatch(tensors[index].name.clone())));
-        }
-        Some(Ok(ValidatedPackage {
-            manifest: self.manifest,
-            bytes: self.bytes,
-        }))
     }
 
     fn validate_manifest_structure(&self) -> Result<(), PackageError> {
@@ -1175,32 +1051,6 @@ impl<'a> ValidatedPackage<'a> {
             })
     }
 
-    /// Tensor metadata without assembling a multi-range device tensor.
-    pub fn tensor_metadata_with_host<'b>(
-        &'b self,
-        name: &str,
-        host: Option<&'b crate::host_tensors::HostTensors>,
-    ) -> Option<(DType, &'b [NonZeroU64], Layout)> {
-        if let Some((descriptor, _)) = self.tensor(name) {
-            return Some((descriptor.dtype, &descriptor.shape, descriptor.layout));
-        }
-        let host = host?;
-        if let Some((descriptor, _)) = host.get(name) {
-            return Some((
-                descriptor.dtype,
-                descriptor.shape.as_slice(),
-                descriptor.layout,
-            ));
-        }
-        host.device(name).map(|(descriptor, _)| {
-            (
-                descriptor.dtype,
-                descriptor.shape.as_slice(),
-                descriptor.layout,
-            )
-        })
-    }
-
     /// An embedded or mapped checkpoint tensor, with the same validated metadata contract.
     /// Multi-range device tensors are assembled for CPU-side consumers.
     pub fn tensor_with_host<'b>(
@@ -1208,35 +1058,24 @@ impl<'a> ValidatedPackage<'a> {
         name: &str,
         host: Option<&'b crate::host_tensors::HostTensors>,
     ) -> Option<TensorWithHost<'b>> {
-        self.read_tensor_with_host(name, host).ok().flatten()
-    }
-
-    fn read_tensor_with_host<'b>(
-        &'b self,
-        name: &str,
-        host: Option<&'b crate::host_tensors::HostTensors>,
-    ) -> Result<Option<TensorWithHost<'b>>, crate::host_tensors::HostTensorError> {
-        use crate::host_tensors::HostTensorError;
         if let Some((descriptor, bytes)) = self.tensor(name) {
-            return Ok(Some((
+            return Some((
                 descriptor.dtype,
                 &descriptor.shape,
                 descriptor.layout,
                 Cow::Borrowed(bytes),
-            )));
+            ));
         }
-        let Some(host) = host else { return Ok(None) };
+        let host = host?;
         if let Some((descriptor, bytes)) = host.get(name) {
-            return Ok(Some((
+            return Some((
                 descriptor.dtype,
                 descriptor.shape.as_slice(),
                 descriptor.layout,
                 Cow::Borrowed(bytes),
-            )));
+            ));
         }
-        let Some((descriptor, ranges)) = host.device(name) else {
-            return Ok(None);
-        };
+        let (descriptor, ranges) = host.device(name)?;
         let mut bytes = Vec::with_capacity(
             ranges.iter().map(|range| range.byte_length).sum::<usize>()
                 + descriptor.zero_tail_bytes as usize,
@@ -1247,18 +1086,15 @@ impl<'a> ValidatedPackage<'a> {
             range
                 .file
                 .read_exact_at(&mut bytes[start..], range.offset)
-                .map_err(|source| HostTensorError::Io {
-                    path: range.path.to_owned(),
-                    source,
-                })?;
+                .ok()?;
         }
         bytes.resize(bytes.len() + descriptor.zero_tail_bytes as usize, 0);
-        Ok(Some((
+        Some((
             descriptor.dtype,
             descriptor.shape.as_slice(),
             descriptor.layout,
             Cow::Owned(bytes),
-        )))
+        ))
     }
 }
 
@@ -1272,36 +1108,6 @@ impl<'a> StructurallyValidatedPackage<'a> {
         let start = tensor.offset as usize;
         let end = start + tensor.byte_length as usize;
         (tensor, &self.bytes[start..end])
-    }
-
-    pub(crate) fn tensor_metadata_with_host<'b>(
-        &'b self,
-        name: &str,
-        host: Option<&'b crate::host_tensors::HostTensors>,
-    ) -> Option<(DType, &'b [NonZeroU64], Layout)> {
-        if let Some(descriptor) = self
-            .manifest
-            .tensors
-            .iter()
-            .find(|tensor| tensor.name == name)
-        {
-            return Some((descriptor.dtype, &descriptor.shape, descriptor.layout));
-        }
-        let host = host?;
-        if let Some((descriptor, _)) = host.get(name) {
-            return Some((
-                descriptor.dtype,
-                descriptor.shape.as_slice(),
-                descriptor.layout,
-            ));
-        }
-        host.device(name).map(|(descriptor, _)| {
-            (
-                descriptor.dtype,
-                descriptor.shape.as_slice(),
-                descriptor.layout,
-            )
-        })
     }
 
     /// Reads one metadata/small tensor, cryptographically verifying its SHA-256
@@ -1372,9 +1178,9 @@ impl<'a> StructurallyValidatedPackage<'a> {
     }
 
     /// Cryptographically verifies every inline tensor whose `verified_mask[i]` is
-    /// `false` in parallel using 8-wide AVX2 multi-buffer SHA-256, merges any
-    /// mismatch with `prior_mismatch` using lowest-index `.min()` precedence, and
-    /// yields a [`ValidatedPackage`] ONLY if every single inline tensor matched.
+    /// `false` in parallel using 8-wide AVX2 multi-buffer SHA-256, reports the
+    /// lowest-index mismatch including `prior_mismatch`, and yields a
+    /// [`ValidatedPackage`] ONLY if every single inline tensor matched.
     pub(crate) fn verify_remaining_and_finalize(
         self,
         verified_mask: &[bool],
@@ -1383,98 +1189,22 @@ impl<'a> StructurallyValidatedPackage<'a> {
     ) -> Result<ValidatedPackage<'a>, PackageError> {
         let tensors = &self.manifest.tensors;
         debug_assert_eq!(verified_mask.len(), tensors.len());
-        let bound_init = prior_mismatch.unwrap_or(usize::MAX);
-        let mut order: Vec<usize> = (0..tensors.len())
-            .filter(|&idx| !verified_mask[idx] && idx < bound_init)
+        let bound = prior_mismatch.unwrap_or(usize::MAX);
+        let remaining: Vec<usize> = (0..tensors.len())
+            .filter(|&index| !verified_mask[index] && index < bound)
             .collect();
-        let remaining_mismatch = if order.is_empty() {
-            None
-        } else {
-            order.sort_by(|&left, &right| {
-                tensors[right]
-                    .byte_length
-                    .cmp(&tensors[left].byte_length)
-                    .then_with(|| left.cmp(&right))
-            });
-            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
-            let mut start = 0usize;
-            while start < order.len() {
-                let target_len = tensors[order[start]].byte_length;
-                let mut end = start + 1;
-                while end < order.len()
-                    && end - start < 8
-                    && tensors[order[end]].byte_length == target_len
-                {
-                    end += 1;
-                }
-                batches.push(start..end);
-                start = end;
-            }
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let earliest_mismatch = std::sync::atomic::AtomicUsize::new(bound_init);
-            let workers = std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .min(max_workers.max(1))
-                .min(batches.len().max(1));
-            let bytes = self.bytes;
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|_| {
-                        let next = &next;
-                        let earliest_mismatch = &earliest_mismatch;
-                        let order = &order;
-                        let batches = &batches;
-                        scope.spawn(move || {
-                            let mut active_indices = Vec::with_capacity(8);
-                            let mut active_slices = Vec::with_capacity(8);
-                            let mut local_min: Option<usize> = None;
-                            while let Some(batch) =
-                                batches.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                            {
-                                let bound =
-                                    earliest_mismatch.load(std::sync::atomic::Ordering::Acquire);
-                                active_indices.clear();
-                                active_slices.clear();
-                                for &index in &order[batch.clone()] {
-                                    if index >= bound {
-                                        break;
-                                    }
-                                    let tensor = &tensors[index];
-                                    let t_start = tensor.offset as usize;
-                                    let t_end = t_start + tensor.byte_length as usize;
-                                    active_indices.push(index);
-                                    active_slices.push(&bytes[t_start..t_end]);
-                                }
-                                if active_slices.is_empty() {
-                                    continue;
-                                }
-                                let digests = crate::sha256_mb::sha256_equal_batch(&active_slices);
-                                for (index, actual) in active_indices.iter().copied().zip(digests) {
-                                    if actual != tensors[index].sha256 {
-                                        earliest_mismatch
-                                            .fetch_min(index, std::sync::atomic::Ordering::AcqRel);
-                                        local_min =
-                                            Some(local_min.map_or(index, |prev| prev.min(index)));
-                                        break;
-                                    }
-                                }
-                            }
-                            local_min
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|handle| handle.join().expect("hash worker panicked"))
-                    .min()
+        let items: Vec<_> = remaining
+            .iter()
+            .map(|&index| {
+                let (tensor, bytes) = self.inline_tensor_by_index(index);
+                (bytes, tensor.sha256)
             })
-        };
-        let mismatch = match (prior_mismatch, remaining_mismatch) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+            .collect();
+        let mismatch = first_hash_mismatch(&items, max_workers, |lengths, _| {
+            equal_length_batches(lengths)
+        })
+        .map(|position| remaining[position])
+        .or(prior_mismatch);
         if let Some(index) = mismatch {
             return Err(PackageError::HashMismatch(tensors[index].name.clone()));
         }
@@ -1523,10 +1253,6 @@ fn parse_shape(value: &str, line: usize) -> Result<Vec<NonZeroU64>, PackageError
         });
     }
     Ok(dimensions)
-}
-
-fn parse_layout(value: &str) -> Result<Layout, PackageError> {
-    Layout::parse(value)
 }
 
 fn ensure_unique<'a>(
@@ -1784,18 +1510,19 @@ mod tests {
         }
         let corrupt = build_inline_package(&tensors);
         for workers in [1, 2, 4, usize::MAX] {
-            let validated = ExecutionPackage::parse(&good)
-                .unwrap()
-                .validate_with_max_workers(workers)
-                .unwrap();
+            let validate = |bytes| {
+                ExecutionPackage::parse(bytes)
+                    .unwrap()
+                    .validate_structure_only()
+                    .unwrap()
+                    .verify_remaining_and_finalize(&[false; 18], None, workers)
+            };
+            let validated = validate(&good).unwrap();
             for (name, data, _) in &tensors {
                 assert_eq!(validated.tensor(name).unwrap().1, data);
             }
-            let bad = ExecutionPackage::parse(&corrupt)
-                .unwrap()
-                .validate_with_max_workers(workers);
             assert_eq!(
-                bad.err(),
+                validate(&corrupt).err(),
                 Some(PackageError::HashMismatch(names[4].clone()))
             );
         }

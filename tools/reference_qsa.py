@@ -22,13 +22,15 @@ from reference_layer0 import (
     CheckpointTensors,
     Layer0Config,
     Layer0Reference,
-    SafeTensorFile,
+    _hc_mlp_tensors,
+    _layer_config,
     _layer_types,
     _linear,
     _model_prefix,
     _rms_norm,
     _sigmoid,
     _text_config,
+    bf16_round,
 )
 
 
@@ -62,14 +64,6 @@ class QSAConfig:
         r = self.compress_ratio
         return r * math.ceil((r + self.max_speculative) / r)
 
-    @property
-    def qkv_rows(self) -> int:
-        return 2 * self.num_heads * self.head_dim + 2 * self.num_kv_heads * self.head_dim
-
-    @property
-    def index_rows(self) -> int:
-        return (self.index_heads + 1) * self.index_head_dim
-
 
 def qsa_config(text_config: dict) -> QSAConfig:
     rope = text_config.get("rope_parameters") or {}
@@ -89,13 +83,6 @@ def qsa_config(text_config: dict) -> QSAConfig:
         compress_ratio=text_config["indexer_compress_ratio"],
         rms_norm_eps=text_config["rms_norm_eps"],
     )
-
-
-def bf16_round(values: np.ndarray) -> np.ndarray:
-    """Round float32 to the nearest BF16 (ties to even), returned as float32."""
-    bits = np.ascontiguousarray(values, dtype=np.float32).view(np.uint32)
-    rounded = (bits + (np.uint32(0x7FFF) + ((bits >> 16) & 1))) & np.uint32(0xFFFF0000)
-    return rounded.view(np.float32)
 
 
 def rope_cos_sin(positions: np.ndarray, rotary_dim: int, theta: float) -> tuple[np.ndarray, np.ndarray]:
@@ -184,8 +171,6 @@ class QSATokenOutput:
     selected: np.ndarray
     attn_output: np.ndarray
     output: np.ndarray
-    # Indexer score per complete block, what the top-k chose from.
-    scores: np.ndarray | None = None
 
 
 class QSAAttention:
@@ -246,7 +231,6 @@ class QSAAttention:
             selected=selected,
             attn_output=gated.reshape(c.num_heads, d),
             output=np.empty(0, np.float32),
-            scores=scores,
         )
 
     def attend(self, q: np.ndarray, gate: np.ndarray, tokens: np.ndarray, cache: QSACache) -> np.ndarray:
@@ -261,14 +245,6 @@ class QSAAttention:
             weights /= weights.sum(axis=1, keepdims=True)
             attn[heads] = weights @ cache.value[tokens, kv_head]
         return attn.reshape(-1) * _sigmoid(gate)
-
-
-class LayerExperts(CheckpointExperts):
-    pass
-
-
-class IndexedCheckpoint(CheckpointTensors):
-    pass
 
 
 @dataclass
@@ -296,39 +272,10 @@ class QSALayerReference(Layer0Reference):
             text = _text_config(json.load(f))
         if _layer_types(text)[layer] != "full_attention":
             raise ValueError(f"layer {layer} is not a full-attention (QSA) layer")
-        config = Layer0Config(
-            hidden_size=text["hidden_size"],
-            hc_count=text["hc_count"],
-            hc_lowrank=text["hc_lowrank"],
-            num_key_heads=text["linear_num_key_heads"],
-            num_value_heads=text["linear_num_value_heads"],
-            key_head_dim=text["linear_key_head_dim"],
-            value_head_dim=text["linear_value_head_dim"],
-            conv_kernel_size=text["linear_conv_kernel_dim"],
-            num_experts=text["num_experts"],
-            top_k=text["num_experts_per_tok"],
-            intermediate_size=text["moe_intermediate_size"],
-            rms_norm_eps=text["rms_norm_eps"],
-            output_gate_type=text.get("output_gate_type", "sigmoid"),
-        )
+        config = _layer_config(text)
         source = CheckpointTensors(root)
         prefix = f"{_model_prefix(source.weight_map)}.layers.{layer}."
-        tensors: dict[str, np.ndarray] = {}
-        for role in ("attn", "mlp"):
-            hc = f"{prefix}{role}_hyper_connection."
-            tensors[f"{role}_norm"] = source.float32(hc + "hc_norm.weight")
-            tensors[f"{role}_down"] = source.float32(hc + "input_mix_weight_down.weight")
-            tensors[f"{role}_inject"] = source.float32(hc + "block_inject_weight.weight")
-            tensors[f"{role}_up"] = source.float32(hc + "input_mix_weight_up.weight")
-        mlp = prefix + "mlp."
-        for short, name in {
-            "router": "gate.weight",
-            "shared_gate": "shared_expert.gate_proj.weight",
-            "shared_up": "shared_expert.up_proj.weight",
-            "shared_down": "shared_expert.down_proj.weight",
-            "shared_expert_gate": "shared_expert_gate.weight",
-        }.items():
-            tensors[short] = source.float32(mlp + name)
+        tensors = _hc_mlp_tensors(source, prefix)
         attn = prefix + "self_attn."
         qsa_tensors = {
             "qkv": np.concatenate([source.float32(attn + f"{p}_proj.weight") for p in "qkv"]),
@@ -339,7 +286,7 @@ class QSALayerReference(Layer0Reference):
             "index_q_norm": source.float32(attn + "indexer.q_layernorm.weight"),
             "index_k_norm": source.float32(attn + "indexer.k_layernorm.weight"),
         }
-        experts = LayerExperts(root, mlp + "experts.", config.num_experts, layer, tensors=source)
+        experts = CheckpointExperts(prefix + "mlp.experts.", layer, source)
         return cls(config, QSAAttention(qsa_config(text), qsa_tensors), tensors, experts)
 
     def run_step(
@@ -349,8 +296,6 @@ class QSALayerReference(Layer0Reference):
         cache: QSACache,
         pending_block: np.ndarray | None = None,
         pending_injection: np.ndarray | None = None,
-        teacher_force: np.ndarray | None = None,
-        teacher_logits: np.ndarray | None = None,
     ) -> QSAStepOutput:
         """One request's step: tokens [T, HC, H] at consecutive positions; per-token pending [T, ...]."""
         c = self.config
@@ -362,14 +307,6 @@ class QSALayerReference(Layer0Reference):
             raise ValueError("step positions must be consecutive and nonnegative")
         if (pending_block is None) != (pending_injection is None):
             raise ValueError("pending HC block and injection must be provided together")
-        if teacher_force is not None:
-            teacher_force = np.asarray(teacher_force, dtype=np.int32)
-            if teacher_force.shape != (len(tokens), c.top_k):
-                raise ValueError("teacher-forced router indices must have shape [T, top_k]")
-        if teacher_logits is not None:
-            teacher_logits = np.asarray(teacher_logits, dtype=np.float32)
-            if teacher_logits.shape != (len(tokens), c.num_experts):
-                raise ValueError("teacher-forced router logits must have shape [T, experts]")
         rows = []
         for index, (streams, position) in enumerate(zip(tokens, positions, strict=True)):
             block = None if pending_block is None else pending_block[index]
@@ -379,11 +316,7 @@ class QSALayerReference(Layer0Reference):
             attention = self.qsa.token(attn_input, int(position), cache)
             combined = self._combine(combined, attention.output, attn_injection)
             mlp_input, mlp_injection = self._mix("mlp", combined)
-            forced = None if teacher_force is None else teacher_force[index]
-            expected = None if teacher_logits is None else teacher_logits[index]
-            mlp_output, router_indices, router_weights, router_logits = self._moe(
-                mlp_input, forced, expected
-            )
+            mlp_output, router_indices, router_weights, router_logits = self._moe(mlp_input)
             rows.append((combined, mlp_output, mlp_injection, router_indices, router_weights, router_logits, attention))
         columns = list(zip(*rows, strict=True))
         return QSAStepOutput(*(np.stack(column) for column in columns[:6]), attention=list(columns[6]))

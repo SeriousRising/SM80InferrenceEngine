@@ -7,7 +7,6 @@ import hashlib
 import io
 import json
 import math
-import os
 from pathlib import Path
 import re
 import shutil
@@ -183,25 +182,6 @@ def _write_synthetic_checkpoint(
 # Independent NumPy / Python reference implementations matching sglang_dflash.py
 # ---------------------------------------------------------------------------
 
-def _ref_sigmoid(x: np.ndarray) -> np.ndarray:
-    return (1.0 / (1.0 + np.exp(-x.astype(np.float64)))).astype(np.float32)
-
-
-def _ref_hc_combine_mean(
-    streams_b_bits: np.ndarray,
-    pending_block_bits: np.ndarray | None,
-    pending_inj_bits: np.ndarray | None,
-) -> np.ndarray:
-    s = bf16_bits_to_f32_np(streams_b_bits)  # [rows, 4, 2048]
-    if pending_block_bits is not None and pending_inj_bits is not None:
-        b = bf16_bits_to_f32_np(pending_block_bits)[:, None, :]  # [rows, 1, 2048]
-        inj = bf16_bits_to_f32_np(pending_inj_bits)  # [rows, 4]
-        inj_w = np.float32(2.0) * _ref_sigmoid(inj * np.float32(0.25))
-        s = bf16_bits_to_f32_np(f32_to_bf16_bits_np(s + inj_w[:, :, None] * b))
-    mean = np.mean(s, axis=1, dtype=np.float32)
-    return f32_to_bf16_bits_np(mean)
-
-
 def _ref_rmsnorm(x_bits: np.ndarray, w_bits: np.ndarray, eps: float = 1e-6) -> np.ndarray:
     x = bf16_bits_to_f32_np(x_bits).astype(np.float64)
     w = bf16_bits_to_f32_np(w_bits).astype(np.float64)
@@ -356,13 +336,12 @@ def _ref_selector_walk_full_lattice(
 _CPP20_CUDA_SHIM = r"""
 #pragma once
 #include <algorithm>
-#include <barrier>
+#include "cuda_fibers.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
-#include <thread>
 #include <vector>
 
 #define __global__
@@ -451,8 +430,8 @@ inline thread_local dim3 tls_blockIdx{0, 0, 0};
 inline thread_local dim3 tls_threadIdx{0, 0, 0};
 inline dim3 g_blockDim{1, 1, 1};
 
-inline std::unique_ptr<std::barrier<>> g_cta_barrier;
-inline std::unique_ptr<std::barrier<>> g_warp_barriers[kMaxWarps];
+inline std::unique_ptr<fibers::barrier> g_cta_barrier;
+inline std::unique_ptr<fibers::barrier> g_warp_barriers[kMaxWarps];
 inline float g_shfl_buf[kMaxWarps][32];
 
 inline void syncthreads() {
@@ -473,28 +452,16 @@ inline float shfl_xor(uint32_t /*mask*/, float val, int lane_mask) {
 inline void launch(dim3 grid, dim3 block, const std::function<void()>& fn) {
   const int nt = static_cast<int>(block.x);
   g_blockDim = block;
-  g_cta_barrier = std::make_unique<std::barrier<>>(nt);
+  g_cta_barrier = std::make_unique<fibers::barrier>(nt);
   const int nwarps = (nt + 31) / 32;
   for (int w = 0; w < nwarps; ++w) {
-    g_warp_barriers[w] = std::make_unique<std::barrier<>>(32);
+    g_warp_barriers[w] = std::make_unique<fibers::barrier>(32);
   }
-  std::barrier<> grid_sync(nt);
-  std::vector<std::thread> threads;
-  threads.reserve(nt);
-  for (int t = 0; t < nt; ++t) {
-    threads.emplace_back([&, t]() {
-      tls_threadIdx = dim3{static_cast<uint32_t>(t), 0, 0};
-      for (uint32_t by = 0; by < grid.y; ++by) {
-        for (uint32_t bx = 0; bx < grid.x; ++bx) {
-          tls_blockIdx = dim3{bx, by, 0};
-          fn();
-          grid_sync.arrive_and_wait();
-        }
-      }
-    });
-  }
-  for (auto& th : threads) {
-    th.join();
+  for (uint32_t by = 0; by < grid.y; ++by) {
+    for (uint32_t bx = 0; bx < grid.x; ++bx) {
+      tls_blockIdx = dim3{bx, by, 0};
+      fibers::run(nt, tls_threadIdx, fn);
+    }
   }
 }
 
@@ -553,22 +520,7 @@ int main(int argc, char** argv) {
   const std::string op = argv[1];
   const std::string dir = argv[2];
 
-  if (op == "hc_combine_mean") {
-    auto streams = read_bin<uint16_t>(dir + "/streams.bin");
-    auto pblock = read_bin<uint16_t>(dir + "/pblock.bin");
-    auto pinj = read_bin<uint16_t>(dir + "/pinj.bin");
-    auto params = read_bin<uint32_t>(dir + "/params.bin");
-    const uint32_t tap_idx = params[0], num_taps = params[1], rows = params[2], use_pending = params[3];
-    std::vector<uint16_t> out(static_cast<size_t>(rows) * num_taps * 2048, 0);
-    cuda_sim::launch(dim3{rows, 1, 1}, dim3{256, 1, 1}, [&]() {
-      dflash2_hc_combine_mean_2048_cuda(
-          streams.data(),
-          use_pending ? pblock.data() : nullptr,
-          use_pending ? pinj.data() : nullptr,
-          out.data(), tap_idx, num_taps, rows);
-    });
-    write_bin(dir + "/out.bin", out);
-  } else if (op == "rmsnorm") {
+  if (op == "rmsnorm") {
     auto x = read_bin<uint16_t>(dir + "/x.bin");
     auto w = read_bin<uint16_t>(dir + "/w.bin");
     uint32_t rows = static_cast<uint32_t>(x.size() / 2048);
@@ -799,7 +751,7 @@ int main(int argc, char** argv) {
 
 
 class Qwen4DFlash2PackAndBuildTest(unittest.TestCase):
-    def test_dry_run_default_prints_all_13_kernels_and_writes_nothing(self) -> None:
+    def test_dry_run_default_prints_all_kernels_and_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "should_not_exist"
             buf = io.StringIO()
@@ -811,7 +763,7 @@ class Qwen4DFlash2PackAndBuildTest(unittest.TestCase):
             self.assertTrue(payload["dry_run"])
             self.assertEqual(payload["format"], "sm80-cuda-kernels/v1")
             self.assertEqual(payload["cubin"], "qwen4_dflash2.cubin")
-            self.assertEqual(len(payload["kernels"]), 19)
+            self.assertEqual(len(payload["kernels"]), 18)
 
     def test_execute_builds_manifest_verifies_abi_and_ptxas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -833,11 +785,10 @@ class Qwen4DFlash2PackAndBuildTest(unittest.TestCase):
                 {"backend": "cuda", "architecture": 80, "warp_size": 32},
             )
             cubin_sha = hashlib.sha256((out_dir / "qwen4_dflash2.cubin").read_bytes()).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 19)
-            self.assertEqual(len(manifest["ptxas"]), 19)
+            self.assertEqual(len(manifest["kernels"]), 18)
+            self.assertEqual(len(manifest["ptxas"]), 18)
 
             expected_names = [
-                "dflash2_hc_combine_mean_2048_cuda",
                 "dflash2_rmsnorm_2048_cuda",
                 "dflash2_add_rmsnorm_2048_cuda",
                 "dflash2_gconv_prepare_2048_cuda",
@@ -891,7 +842,7 @@ class Qwen4DFlash2PackAndBuildTest(unittest.TestCase):
                 tmp_path / "dispatched",
                 fake_nvcc,
                 expected,
-                19,
+                18,
             )
 
 
@@ -1067,7 +1018,7 @@ class Qwen4DFlash2CudaParityTest(unittest.TestCase):
                 "g++",
                 "-std=c++20",
                 "-O2",
-                "-pthread",
+                f"-I{ROOT / 'tests'}",
                 f"-I{inc_dir}",
                 f"-I{KERNEL_SOURCE.parent}",
                 str(driver_cpp),
@@ -1086,7 +1037,7 @@ class Qwen4DFlash2CudaParityTest(unittest.TestCase):
     def _run_op(self, op: str, work: Path) -> None:
         subprocess.run([str(self._runner), op, str(work)], check=True, capture_output=True, text=True)
 
-    def test_gpp_preprocess_and_all_13_entry_symbols(self) -> None:
+    def test_gpp_preprocess_and_all_entry_symbols(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "cuda_bf16.h").write_text("// stub\n", encoding="utf-8")
             proc = subprocess.run(
@@ -1101,32 +1052,6 @@ class Qwen4DFlash2CudaParityTest(unittest.TestCase):
             )
             expected = [entry[0] for entry in qwen4_dflash2_cuda.KERNEL_CONFIGS]
             self.assertEqual(found, expected)
-
-    def test_kernel_01_hc_combine_mean_2048_parity(self) -> None:
-        rng = np.random.default_rng(101)
-        rows, num_taps, tap_idx = 3, 5, 2
-        streams = f32_to_bf16_bits_np(rng.normal(0.0, 1.5, size=(rows, 4, 2048)).astype(np.float32))
-        pblock = f32_to_bf16_bits_np(rng.normal(0.0, 1.2, size=(rows, 2048)).astype(np.float32))
-        pinj = f32_to_bf16_bits_np(rng.normal(0.0, 2.0, size=(rows, 4)).astype(np.float32))
-
-        for use_pending in (1, 0):
-            with self.subTest(use_pending=use_pending), tempfile.TemporaryDirectory() as d:
-                work = Path(d)
-                streams.tofile(work / "streams.bin")
-                pblock.tofile(work / "pblock.bin")
-                pinj.tofile(work / "pinj.bin")
-                np.array([tap_idx, num_taps, rows, use_pending], dtype=np.uint32).tofile(work / "params.bin")
-                self._run_op("hc_combine_mean", work)
-                got = np.fromfile(work / "out.bin", dtype=np.uint16).reshape(rows, num_taps, 2048)
-                ref = _ref_hc_combine_mean(
-                    streams,
-                    pblock if use_pending else None,
-                    pinj if use_pending else None,
-                )
-                self.assertEqual(_max_bf16_ulp(got[:, tap_idx, :], ref), 0)
-                for t in range(num_taps):
-                    if t != tap_idx:
-                        self.assertTrue(np.all(got[:, t, :] == 0))
 
     def test_kernels_02_03_rmsnorm_and_add_rmsnorm_parity(self) -> None:
         rng = np.random.default_rng(102)

@@ -23,12 +23,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import struct
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -66,67 +64,6 @@ TRITON_TOL = 1e-5
 
 def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
-
-
-def bf16_round(value: float) -> float:
-    """Round a Python float to IEEE BF16 (round-to-nearest-even) and back to float."""
-    bits = struct.unpack("<I", struct.pack("<f", float(value)))[0]
-    if (bits & 0x7F800000) == 0x7F800000:
-        # Preserve Inf/NaN
-        return struct.unpack("<f", struct.pack("<I", bits & 0xFFFF0000))[0]
-    lsb = (bits >> 16) & 1
-    rounded = (bits + 0x7FFF + lsb) & 0xFFFF0000
-    return struct.unpack("<f", struct.pack("<I", rounded))[0]
-
-
-def _f32(value: float) -> float:
-    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
-
-
-def reference_qsa_index_scores_python(
-    index_q: Sequence[Sequence[Sequence[float]]],
-    compressed_k: Sequence[Sequence[float]],
-    page_table: Sequence[Sequence[int]],
-    positions: Sequence[int],
-    token_request: Sequence[int],
-    scores_stride: int,
-    *,
-    direct_pages: bool = True,
-    sentinel: float = SENTINEL,
-) -> list[list[float]]:
-    """Exact pure-Python reference for `qsa_index_scores_*_cuda`.
-
-    Follows the exact mathematical contract:
-      visible(row) = (positions[row] + 1) // RATIO (0 if positions[row] < 0)
-      scores[row, block] = ((relu(dot0) + relu(dot1)) + (relu(dot2) + relu(dot3)))
-    Entries at block >= visible(row) remain untouched (`sentinel`).
-    """
-    m = len(positions)
-    out = [[sentinel] * scores_stride for _ in range(m)]
-    for row in range(m):
-        pos = int(positions[row])
-        vis = ((pos + 1) // COMPRESS_RATIO) if pos >= 0 else 0
-        req = int(token_request[row])
-        first_cblock = int(page_table[req][0]) * CPAGE if direct_pages else 0
-        q_row = index_q[row]
-        for block in range(min(vis, scores_stride)):
-            if direct_pages:
-                phys = first_cblock + block
-            else:
-                page = int(page_table[req][block // CPAGE])
-                phys = page * CPAGE + (block % CPAGE)
-            k_vec = compressed_k[phys]
-            head_vals = []
-            for h in range(INDEX_HEADS):
-                q_vec = q_row[h]
-                acc = 0.0
-                for d in range(len(k_vec)):
-                    acc = _f32(acc + _f32(_f32(k_vec[d]) * _f32(q_vec[d])))
-                head_vals.append(acc if acc > 0.0 else 0.0)
-            p01 = _f32(head_vals[0] + head_vals[1])
-            p23 = _f32(head_vals[2] + head_vals[3])
-            out[row][block] = _f32(p01 + p23)
-    return out
 
 
 def parity_cases() -> list[dict[str, Any]]:
@@ -239,6 +176,20 @@ def _median_us(fn: Callable[[], None], warmup: int = 10, iters: int = 35) -> flo
     return 1000.0 * time_median_ms(fn, warmup, iters)
 
 
+def _max_abs(a, b) -> float:
+    return float((a - b).abs().max().item())
+
+
+def _same_bits(a, b) -> bool:
+    import torch
+
+    return torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+
+def _per_tile(errors: dict[int, float]) -> str:
+    return " ".join(f"m{tile}={error}" for tile, error in errors.items())
+
+
 def _torch_reference_scores(
     index_q,
     compressed_k,
@@ -349,11 +300,10 @@ def check_score_variants(driver, scorers, selectors, device, sm_count, warmup, i
                     args.append(hist_ptr)
                 grid_y = min(tiles, max(1, 3 * sm_count // grid_x)) if "persist" in suffix else tiles
                 entry = scorers[f"qsa_index_scores_m{tile}{suffix}_cuda"]
-                driver.launch(entry, (grid_x, grid_y, 1), (128, 1, 1), 0, args, stream)
+                driver.launch_manifest(entry, (grid_x, grid_y, 1), args, stream)
 
             def select(stage, y, args):
-                driver.launch(selectors[f"qsa_select_{stage}_cuda"], (live_rows, y, 1),
-                              (512, 1, 1), 0, args, stream)
+                driver.launch_manifest(selectors[f"qsa_select_{stage}_cuda"], (live_rows, y, 1), args, stream)
 
             def make_hist(dst):
                 select("split_hist", splits, [dst, stride, pos, hist])
@@ -374,7 +324,7 @@ def check_score_variants(driver, scorers, selectors, device, sm_count, warmup, i
             for suffix in variants:
                 output.fill_(SENTINEL)
                 score(suffix, output)
-                if not torch.equal(control.view(torch.int32), output.view(torch.int32)):
+                if not _same_bits(control, output):
                     raise AssertionError(f"M={m} ctx={ctx} {suffix}: score bits or masked tail differ")
                 if split or hist_probe:
                     if "hist" not in suffix:
@@ -400,7 +350,7 @@ def check_score_variants(driver, scorers, selectors, device, sm_count, warmup, i
                 # A null histogram argument must still write every score.
                 output.fill_(SENTINEL)
                 score("_persist_hist", output, 0)
-                if not torch.equal(control.view(torch.int32), output.view(torch.int32)):
+                if not _same_bits(control, output):
                     raise AssertionError("null histogram pointer changed scores")
     return results
 
@@ -463,41 +413,16 @@ def execute_device_checks(
                         triton_direct_scratch.append(0)
                 triton_direct_source = str(triton_pack)
 
-        def run_cuda_kernel(
-            name: str,
-            block_m: int,
-            index_q,
-            compressed_k,
-            page_table,
-            page_stride: int,
-            positions,
-            token_request,
-            scores_out,
-            scores_stride: int,
-            num_tokens: int,
-            max_visible: int,
-            direct_pages: bool,
-        ) -> None:
-            grid_y = max(1, _cdiv(max_visible, BLOCK_N))
-            driver.launch(
-                cuda_fns[name],
-                (_cdiv(num_tokens, block_m), grid_y, 1),
-                (128, 1, 1),
-                0,
-                [
-                    index_q,
-                    compressed_k,
-                    page_table,
-                    page_stride,
-                    positions,
-                    token_request,
-                    scores_out,
-                    scores_stride,
-                    num_tokens,
-                    1 if direct_pages else 0,
-                ],
-                stream,
-            )
+        def run_cuda(
+            tile, index_q, compressed_k, page_table, page_stride, positions, token_request,
+            scores_out, scores_stride, num_tokens, max_visible, *, direct_pages,
+        ):
+            grid = (_cdiv(num_tokens, tile), max(1, _cdiv(max_visible, BLOCK_N)), 1)
+            args = [
+                index_q, compressed_k, page_table, page_stride, positions, token_request,
+                scores_out, scores_stride, num_tokens, 1 if direct_pages else 0,
+            ]
+            driver.launch_manifest(cuda_fns[f"qsa_index_scores_m{tile}_cuda"], grid, args, stream)
 
         def run_triton(
             index_q, compressed_k, page_table, page_stride, positions, token_request,
@@ -580,13 +505,14 @@ def execute_device_checks(
                     top_pos = case["exact_visible_blocks"] * COMPRESS_RATIO - 1
                     positions = torch.arange(top_pos - m + 1, top_pos + 1, dtype=torch.int32, device=device).clamp_min_(0)
                     scores_stride = max(cblocks, case["launch_visible_blocks"])
-            elif case["kind"] == "varlen":
+            else:
                 k_buf = k_varlen
                 page_stride = varlen_pages
                 scores_stride = varlen_cblocks
                 page_table = torch.empty((reqs, varlen_pages), dtype=torch.int32, device=device)
+                first_slot = 1 if case["kind"] == "varlen" else 2
                 for r in range(reqs):
-                    slot = (r + 1) % varlen_slots
+                    slot = (r + first_slot) % varlen_slots
                     base = torch.arange(
                         slot * varlen_pages, (slot + 1) * varlen_pages, dtype=torch.int32, device=device
                     )
@@ -595,43 +521,29 @@ def execute_device_checks(
                     page_table[r] = base
                 pos_list: list[int] = []
                 req_list: list[int] = []
-                req_depths = (131, 777, 1503, 2011)
-                for r, count in enumerate(case["req_splits"]):
-                    base_vis = req_depths[r % len(req_depths)]
-                    base_pos = max(0, base_vis * COMPRESS_RATIO - count)
-                    for i in range(count):
-                        pos_list.append(base_pos + i)
-                        req_list.append(r)
-                positions = torch.tensor(pos_list, dtype=torch.int32, device=device)
-                token_request = torch.tensor(req_list, dtype=torch.int32, device=device)
-            else:
-                # Edge case: mixed zero-visible, tiny visible (1..3), and non-contiguous reqs in one tile.
-                k_buf = k_varlen
-                page_stride = varlen_pages
-                scores_stride = varlen_cblocks
-                page_table = torch.empty((reqs, varlen_pages), dtype=torch.int32, device=device)
-                for r in range(reqs):
-                    slot = (r + 2) % varlen_slots
-                    base = torch.arange(
-                        slot * varlen_pages, (slot + 1) * varlen_pages, dtype=torch.int32, device=device
+                if case["kind"] == "varlen":
+                    req_depths = (131, 777, 1503, 2011)
+                    for r, count in enumerate(case["req_splits"]):
+                        base_vis = req_depths[r % len(req_depths)]
+                        base_pos = max(0, base_vis * COMPRESS_RATIO - count)
+                        for i in range(count):
+                            pos_list.append(base_pos + i)
+                            req_list.append(r)
+                else:
+                    # Edge case: mixed zero-visible, tiny visible (1..3), and non-contiguous reqs in one tile.
+                    pattern = (
+                        (0, 0),    # vis = 0
+                        (2, 0),    # vis = 0
+                        (3, 0),    # vis = 1
+                        (255, 1),  # vis = 64
+                        (259, 1),  # vis = 65 (partial tail = 1)
+                        (511, 0),  # non-contiguous back to req 0 (vis = 128)
+                        (775, 2),  # vis = 194 (partial tail = 2)
                     )
-                    base = base[torch.randperm(varlen_pages, device=device, generator=gen)]
-                    page_table[r] = base
-                pos_list = []
-                req_list = []
-                pattern = (
-                    (0, 0),    # vis = 0
-                    (2, 0),    # vis = 0
-                    (3, 0),    # vis = 1
-                    (255, 1),  # vis = 64
-                    (259, 1),  # vis = 65 (partial tail = 1)
-                    (511, 0),  # non-contiguous back to req 0 (vis = 128)
-                    (775, 2),  # vis = 194 (partial tail = 2)
-                )
-                for i in range(m):
-                    p, r = pattern[i % len(pattern)]
-                    pos_list.append(p + (i // len(pattern)) * 4)
-                    req_list.append(r)
+                    for i in range(m):
+                        p, r = pattern[i % len(pattern)]
+                        pos_list.append(p + (i // len(pattern)) * 4)
+                        req_list.append(r)
                 positions = torch.tensor(pos_list, dtype=torch.int32, device=device)
                 token_request = torch.tensor(req_list, dtype=torch.int32, device=device)
 
@@ -659,39 +571,26 @@ def execute_device_checks(
                 *inputs, scores_triton, scores_stride, m, launch_visible, direct_pages=direct_pages,
             )
             for tile in tile_sizes:
-                run_cuda_kernel(
-                    f"qsa_index_scores_m{tile}_cuda", tile, *inputs,
-                    scores[tile], scores_stride, m, launch_visible, direct_pages,
+                run_cuda(
+                    tile, *inputs, scores[tile], scores_stride, m, launch_visible, direct_pages=direct_pages,
                 )
-            scores_m1, scores_m8, scores_m16, scores_m32 = (scores[tile] for tile in tile_sizes)
             torch.cuda.synchronize(device)
 
-            m1_vs_pt = float((scores_m1 - ref_pt).abs().max().item())
-            m1_vs_m8 = float((scores_m1 - scores_m8).abs().max().item())
-            m8_vs_pt = float((scores_m8 - ref_pt).abs().max().item())
-            m16_vs_pt = float((scores_m16 - ref_pt).abs().max().item())
-            m32_vs_pt = float((scores_m32 - ref_pt).abs().max().item())
-            m8_vs_triton = float((scores_m8 - scores_triton).abs().max().item())
-            m16_vs_triton = float((scores_m16 - scores_triton).abs().max().item())
-            m32_vs_triton = float((scores_m32 - scores_triton).abs().max().item())
-            m8_eq_m16 = bool(torch.equal(scores_m8.view(torch.int32), scores_m16.view(torch.int32)))
-            m16_eq_m32 = bool(torch.equal(scores_m16.view(torch.int32), scores_m32.view(torch.int32)))
-            m16_eq_triton = bool(
-                torch.equal(scores_m16.view(torch.int32), scores_triton.view(torch.int32))
-            )
+            vs_pytorch = {tile: _max_abs(scores[tile], ref_pt) for tile in tile_sizes}
+            vs_triton = {tile: _max_abs(scores[tile], scores_triton) for tile in (8, 16, 32)}
+            m1_vs_m8 = _max_abs(scores[1], scores[8])
+            m8_eq_m16 = _same_bits(scores[8], scores[16])
+            m16_eq_m32 = _same_bits(scores[16], scores[32])
+            m16_eq_triton = _same_bits(scores[16], scores_triton)
 
-            if m1_vs_pt > PYTORCH_TOL or m8_vs_pt > PYTORCH_TOL or m16_vs_pt > PYTORCH_TOL or m32_vs_pt > PYTORCH_TOL:
-                raise AssertionError(
-                    f"{case['name']}: PyTorch ref mismatch m1={m1_vs_pt} m8={m8_vs_pt} m16={m16_vs_pt} m32={m32_vs_pt}"
-                )
+            if any(error > PYTORCH_TOL for error in vs_pytorch.values()):
+                raise AssertionError(f"{case['name']}: PyTorch ref mismatch {_per_tile(vs_pytorch)}")
             if m1_vs_m8 > 1e-4:
                 raise AssertionError(
                     f"{case['name']}: m1 vs m8 mismatch max_abs={m1_vs_m8}"
                 )
-            if m8_vs_triton > TRITON_TOL or m16_vs_triton > TRITON_TOL or m32_vs_triton > TRITON_TOL:
-                raise AssertionError(
-                    f"{case['name']}: Triton mismatch m8={m8_vs_triton} m16={m16_vs_triton} m32={m32_vs_triton}"
-                )
+            if any(error > TRITON_TOL for error in vs_triton.values()):
+                raise AssertionError(f"{case['name']}: Triton mismatch {_per_tile(vs_triton)}")
             if not m8_eq_m16:
                 raise AssertionError(f"{case['name']}: m8 and m16 are not bit-identical")
             if not m16_eq_m32:
@@ -704,14 +603,9 @@ def execute_device_checks(
                     "direct_pages": direct_pages,
                     "max_visible": max_visible,
                     "launch_visible": launch_visible,
-                    "m1_vs_pytorch_max_abs": round(m1_vs_pt, 7),
+                    **{f"m{tile}_vs_pytorch_max_abs": round(error, 7) for tile, error in vs_pytorch.items()},
+                    **{f"m{tile}_vs_triton_max_abs": round(error, 7) for tile, error in vs_triton.items()},
                     "m1_vs_m8_max_abs": round(m1_vs_m8, 7),
-                    "m8_vs_pytorch_max_abs": round(m8_vs_pt, 7),
-                    "m16_vs_pytorch_max_abs": round(m16_vs_pt, 7),
-                    "m32_vs_pytorch_max_abs": round(m32_vs_pt, 7),
-                    "m8_vs_triton_max_abs": round(m8_vs_triton, 7),
-                    "m16_vs_triton_max_abs": round(m16_vs_triton, 7),
-                    "m32_vs_triton_max_abs": round(m32_vs_triton, 7),
                     "m8_bit_exact_m16": m8_eq_m16,
                     "m16_bit_exact_triton": m16_eq_triton,
                     "m16_bit_exact_m32": m16_eq_m32,
@@ -744,12 +638,9 @@ def execute_device_checks(
                 cuda_us = {}
                 for tile in (1, 8, 16, 32):
                     cuda_us[tile] = _median_us(
-                        lambda: run_cuda_kernel(
-                            f"qsa_index_scores_m{tile}_cuda", tile, *inputs, scores_out, cblocks, m, cblocks, True,
-                        ),
+                        lambda: run_cuda(tile, *inputs, scores_out, cblocks, m, cblocks, direct_pages=True),
                         warmup=warmup, iters=iters,
                     )
-                m1_us, m8_us, m16_us, m32_us = (cuda_us[tile] for tile in (1, 8, 16, 32))
                 bench_results.append(
                     {
                         "m": m,
@@ -757,15 +648,10 @@ def execute_device_checks(
                         "depth_tokens": depth_toks,
                         "visible_blocks": cblocks,
                         "triton_direct_median_us": round(triton_us, 2),
-                        "cuda_m1_median_us": round(m1_us, 2),
-                        "cuda_m8_median_us": round(m8_us, 2),
-                        "cuda_m16_median_us": round(m16_us, 2),
-                        "cuda_m32_median_us": round(m32_us, 2),
-                        "speedup_m1_vs_m8": round(m8_us / m1_us, 2),
-                        "speedup_m8_vs_triton": round(triton_us / m8_us, 2),
-                        "speedup_m16_vs_triton": round(triton_us / m16_us, 2),
-                        "speedup_m32_vs_triton": round(triton_us / m32_us, 2),
-                        "m32_vs_m16_ratio": round(m16_us / m32_us, 2),
+                        **{f"cuda_m{tile}_median_us": round(us, 2) for tile, us in cuda_us.items()},
+                        **{f"speedup_m{tile}_vs_triton": round(triton_us / cuda_us[tile], 2) for tile in (8, 16, 32)},
+                        "speedup_m1_vs_m8": round(cuda_us[8] / cuda_us[1], 2),
+                        "m32_vs_m16_ratio": round(cuda_us[16] / cuda_us[32], 2),
                     }
                 )
 

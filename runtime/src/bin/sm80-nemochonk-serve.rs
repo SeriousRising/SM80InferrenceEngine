@@ -15,10 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Frame, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,6 +42,12 @@ enum RespBody {
     Stream(tokio::sync::mpsc::Receiver<Bytes>),
 }
 
+impl From<Full<Bytes>> for RespBody {
+    fn from(body: Full<Bytes>) -> Self {
+        RespBody::Full(body)
+    }
+}
+
 impl hyper::body::Body for RespBody {
     type Data = Bytes;
     type Error = Infallible;
@@ -66,14 +69,20 @@ impl hyper::body::Body for RespBody {
     }
 }
 
+use sm80_runtime::chat_server::{
+    chunk_json, error_response, finish_reason, flag_number, flag_value, indexed_tool_calls, json_response,
+    models_json, or_exit, serve_connections, tool_calls_json, unsent,
+};
 use sm80_runtime::cuda::Context;
 use sm80_runtime::nemochonk::config::NemoChonkConfig;
 use sm80_runtime::nemochonk::tekken::{TOK_THINK, TOK_THINK_END, format_python_json};
 use sm80_runtime::nemochonk::vision::pixtral_target_dims;
 use sm80_runtime::nemochonk::{
     ChatMessage, DensePrecision, EmbeddingsPlacement, GenerateRequest, GenerateStats, ImageInput,
-    NemoChonkEngine, NemoChonkEngineConfig, ReasoningEffort, TekkenTokenizer, ToolCallSpec,
+    NemoChonkEngine, NemoChonkEngineConfig, ReasoningEffort, TekkenTokenizer,
 };
+use sm80_runtime::serve::openai::{Usage, sse_done, sse_event, usage_json};
+use sm80_runtime::serve::tool_calls::ToolCall;
 
 #[derive(Clone, Debug)]
 struct CliArgs {
@@ -137,49 +146,28 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     let mut it = iter.into_iter();
     let _bin = it.next();
     while let Some(flag) = it.next() {
-        let next_val = |it: &mut std::vec::IntoIter<String>, name: &str| -> Result<String, String> {
-            it.next().ok_or_else(|| format!("missing value for {name}"))
-        };
         match flag.as_str() {
             "--listen" => {
-                let v = it.next().ok_or("missing value for --listen")?;
+                let v = flag_value(&mut it, &flag)?;
                 args.listen = v
                     .parse()
                     .map_err(|e| format!("invalid --listen `{v}`: {e}"))?;
             }
-            "--model" => args.model_name = it.next().ok_or("missing value for --model")?,
-            "--model-dir" => {
-                args.model_dir = PathBuf::from(it.next().ok_or("missing value for --model-dir")?);
-            }
-            "--kernels" => {
-                args.kernels_dir = PathBuf::from(it.next().ok_or("missing value for --kernels")?);
-            }
+            "--model" => args.model_name = flag_value(&mut it, &flag)?,
+            "--model-dir" => args.model_dir = PathBuf::from(flag_value(&mut it, &flag)?),
+            "--kernels" => args.kernels_dir = PathBuf::from(flag_value(&mut it, &flag)?),
             "--marlin-dense-kernels" => {
-                args.marlin_dense_kernels_dir = Some(PathBuf::from(
-                    it.next().ok_or("missing value for --marlin-dense-kernels")?,
-                ));
+                args.marlin_dense_kernels_dir = Some(PathBuf::from(flag_value(&mut it, &flag)?));
             }
-            "--cublaslt" => {
-                args.cublaslt = Some(PathBuf::from(it.next().ok_or("missing value for --cublaslt")?));
-            }
-            "--cublaslt-tuning" => {
-                args.cublaslt_tuning = Some(PathBuf::from(
-                    it.next().ok_or("missing value for --cublaslt-tuning")?,
-                ));
-            }
+            "--cublaslt" => args.cublaslt = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
+            "--cublaslt-tuning" => args.cublaslt_tuning = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
             "--save-cublaslt-tuning" => {
-                args.save_cublaslt_tuning = Some(PathBuf::from(
-                    it.next().ok_or("missing value for --save-cublaslt-tuning")?,
-                ));
+                args.save_cublaslt_tuning = Some(PathBuf::from(flag_value(&mut it, &flag)?));
             }
             "--autotune-cublaslt" => args.autotune_cublaslt = true,
-            "--device" => {
-                let v = it.next().ok_or("missing value for --device")?;
-                let d: i32 = v.parse().map_err(|e| format!("invalid --device: {e}"))?;
-                args.devices = vec![d];
-            }
+            "--device" => args.devices = vec![flag_number(&mut it, &flag)?],
             "--devices" => {
-                let v = it.next().ok_or("missing value for --devices")?;
+                let v = flag_value(&mut it, &flag)?;
                 let mut devs = Vec::new();
                 for part in v.split(',') {
                     let s = part.trim();
@@ -193,51 +181,31 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
                 args.devices = devs;
             }
             "--max-queue" => {
-                let v = it.next().ok_or("missing value for --max-queue")?;
-                let q: usize = v.parse().map_err(|e| format!("invalid --max-queue: {e}"))?;
+                let q: usize = flag_number(&mut it, &flag)?;
                 if q == 0 {
                     return Err("--max-queue must be >= 1".to_owned());
                 }
                 args.max_queue = q;
             }
-            "--max-context" => {
-                let v = it.next().ok_or("missing value for --max-context")?;
-                args.max_context = v.parse().map_err(|e| format!("invalid --max-context: {e}"))?;
-            }
+            "--max-context" => args.max_context = flag_number(&mut it, &flag)?,
             "--max-chunk" => {
-                let v = it.next().ok_or("missing value for --max-chunk")?;
-                let c: usize = v.parse().map_err(|e| format!("invalid --max-chunk: {e}"))?;
+                let c: usize = flag_number(&mut it, &flag)?;
                 if c < 64 || !c.is_multiple_of(16) {
                     return Err("--max-chunk must be >= 64 and a multiple of 16".to_owned());
                 }
                 args.max_chunk = Some(c);
             }
-            "--precision" => {
-                let v = it.next().ok_or("missing value for --precision")?;
-                args.precision = DensePrecision::parse(&v)?;
-            }
+            "--precision" => args.precision = DensePrecision::parse(&flag_value(&mut it, &flag)?)?,
             "--lm-head-precision" => {
-                let v = it.next().ok_or("missing value for --lm-head-precision")?;
-                args.lm_head_precision = DensePrecision::parse(&v)?;
+                args.lm_head_precision = DensePrecision::parse(&flag_value(&mut it, &flag)?)?;
             }
-            "--embeddings" => {
-                let v = it.next().ok_or("missing value for --embeddings")?;
-                args.embeddings = EmbeddingsPlacement::parse(&v)?;
-            }
+            "--embeddings" => args.embeddings = EmbeddingsPlacement::parse(&flag_value(&mut it, &flag)?)?,
             "--no-vision" => args.load_vision = false,
             "--no-mtp" => args.load_mtp = false,
-            "--mtp-draft-steps" => {
-                let v = it.next().ok_or("missing value for --mtp-draft-steps")?;
-                args.mtp_draft_steps = v
-                    .parse()
-                    .map_err(|e| format!("invalid --mtp-draft-steps: {e}"))?;
-            }
+            "--mtp-draft-steps" => args.mtp_draft_steps = flag_number(&mut it, &flag)?,
             "--verify-sha256" => args.verify_sha256 = true,
             "--thinking-answer-reserve" => {
-                let v = it.next().ok_or("missing value for --thinking-answer-reserve")?;
-                let n: usize = v
-                    .parse()
-                    .map_err(|e| format!("invalid --thinking-answer-reserve: {e}"))?;
+                let n: usize = flag_number(&mut it, &flag)?;
                 if n == 0 {
                     return Err("--thinking-answer-reserve must be >= 1".to_owned());
                 }
@@ -249,10 +217,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
                     "Usage: sm80-nemochonk-serve [--model-dir DIR] [--kernels DIR] [--marlin-dense-kernels DIR] [--precision w8a16|bf16] [--device N] [--max-context N] [--no-vision] [--no-mtp] [--verify-sha256] [--listen ADDR] [--execute]".to_owned(),
                 );
             }
-            other => {
-                let _ = next_val;
-                return Err(format!("unknown argument `{other}`"));
-            }
+            other => return Err(format!("unknown argument `{other}`")),
         }
     }
     Ok(args)
@@ -323,7 +288,7 @@ fn count_reasoning_tokens(ids: &[i32]) -> usize {
     count
 }
 
-fn parse_openai_tool_calls(raw: Option<&Value>) -> Vec<ToolCallSpec> {
+fn parse_openai_tool_calls(raw: Option<&Value>) -> Vec<ToolCall> {
     let Some(Value::Array(arr)) = raw else {
         return Vec::new();
     };
@@ -350,7 +315,7 @@ fn parse_openai_tool_calls(raw: Option<&Value>) -> Vec<ToolCallSpec> {
             Some(other) if !other.is_null() => other.to_string(),
             _ => "{}".to_owned(),
         };
-        out.push(ToolCallSpec {
+        out.push(ToolCall {
             name: name.to_owned(),
             arguments,
         });
@@ -358,93 +323,25 @@ fn parse_openai_tool_calls(raw: Option<&Value>) -> Vec<ToolCallSpec> {
     out
 }
 
-#[cfg(test)]
-fn build_sse_response(
-    model_name: &str,
-    reasoning: &str,
-    content: &str,
-    tool_calls: &[ToolCallSpec],
-    finish_reason: &str,
-    usage: &Value,
-) -> String {
-    let mut sse = String::new();
-    if !reasoning.is_empty() {
-        let chunk = json!({
-            "object": "chat.completion.chunk",
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "delta": {"role": "assistant", "reasoning_content": reasoning},
-                "finish_reason": Value::Null
-            }]
-        });
-        sse.push_str(&format!("data: {chunk}\n\n"));
-    }
-    if !content.is_empty() {
-        let chunk = json!({
-            "object": "chat.completion.chunk",
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "delta": {"role": "assistant", "content": content},
-                "finish_reason": Value::Null
-            }]
-        });
-        sse.push_str(&format!("data: {chunk}\n\n"));
-    }
-    if !tool_calls.is_empty() {
-        let tc_deltas: Vec<Value> = tool_calls
-            .iter()
-            .enumerate()
-            .map(|(idx, tc)| {
-                json!({
-                    "index": idx,
-                    "id": format!("call{:05}", idx + 1),
-                    "type": "function",
-                    "function": {
-                        "name": tc.name,
-                        "arguments": tc.arguments
-                    }
-                })
-            })
-            .collect();
-        let chunk = json!({
-            "object": "chat.completion.chunk",
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "delta": {"role": "assistant", "tool_calls": tc_deltas},
-                "finish_reason": Value::Null
-            }]
-        });
-        sse.push_str(&format!("data: {chunk}\n\n"));
-    }
-    let final_chunk = json!({
-        "object": "chat.completion.chunk",
-        "model": model_name,
-        "choices": [{
-            "index": 0,
-            "delta": {},
-            "finish_reason": finish_reason
-        }],
-        "usage": usage
-    });
-    sse.push_str(&format!("data: {final_chunk}\n\ndata: [DONE]\n\n"));
-    sse
+fn usage_of(stats: &GenerateStats, ids: &[i32]) -> Value {
+    usage_json(Usage {
+        prompt_tokens: stats.prompt_tokens,
+        completion_tokens: stats.generated_tokens,
+        cached_tokens: stats.prefix_cached_tokens,
+        reasoning_tokens: Some(count_reasoning_tokens(ids)),
+    })
 }
 
-#[cfg(test)]
-fn split_think_and_content(tok: &TekkenTokenizer, ids: &[i32]) -> (String, String) {
-    let (r, c, _) = tok.parse_assistant_output(ids);
-    (r, c)
-}
-
-fn json_response(status: StatusCode, body: Value) -> Response<RespBody> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(RespBody::Full(Full::new(Bytes::from(body.to_string()))))
-        .unwrap()
+fn timings_of(stats: &GenerateStats, device: i32) -> Value {
+    json!({
+        "device": device,
+        "prefill_ms": stats.prefill_ms,
+        "decode_ms": stats.decode_ms,
+        "decode_tok_s": stats.decode_tok_s,
+        "mtp_accepted": stats.mtp_accepted,
+        "mtp_proposed": stats.mtp_proposed,
+        "prefix_cached_tokens": stats.prefix_cached_tokens
+    })
 }
 
 type WorkerReply = Result<(Vec<i32>, GenerateStats), String>;
@@ -470,6 +367,30 @@ struct WorkerHandle {
     load_time_s: f64,
     measured_vram_bytes: usize,
     embeddings_on_gpu: bool,
+}
+
+impl WorkerHandle {
+    /// Queues a request. If the worker cannot take it, returns the error reply for the client.
+    fn enqueue(
+        &self,
+        req: GenerateRequest,
+        reply: Option<tokio::sync::oneshot::Sender<WorkerReply>>,
+        stream_tx: Option<tokio::sync::mpsc::Sender<StreamEvent>>,
+    ) -> Result<(), Response<RespBody>> {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let in_flight = Arc::clone(&self.in_flight);
+        self.tx.try_send(WorkerJob { req, reply, stream_tx, in_flight }).map_err(|e| {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            match e {
+                mpsc::TrySendError::Full(_) => {
+                    error_response(StatusCode::TOO_MANY_REQUESTS, "server busy: worker queue full")
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    error_response(StatusCode::SERVICE_UNAVAILABLE, "engine worker unavailable")
+                }
+            }
+        })
+    }
 }
 
 fn compute_prefix_affinity_hash(prompt_ids: &[i32], images: &[ImageInput]) -> u64 {
@@ -721,14 +642,7 @@ async fn handle_request(
     if method == Method::GET && path == "/v1/models" {
         return Ok(json_response(
             StatusCode::OK,
-            json!({
-                "object": "list",
-                "data": [{
-                    "id": state.model_name,
-                    "object": "model",
-                    "owned_by": "sm80-nemochonk-serve"
-                }]
-            }),
+            models_json(&state.model_name, "sm80-nemochonk-serve"),
         ));
     }
     if method == Method::POST && path == "/v1/chat/completions" {
@@ -744,22 +658,19 @@ async fn handle_request(
                 } else {
                     StatusCode::BAD_REQUEST
                 };
-                return Ok(json_response(status, json!({"error": format!("read body: {msg}")})));
+                return Ok(error_response(status, &format!("read body: {msg}")));
             }
         };
         let chat_req: OpenAiChatRequest = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(e) => {
-                return Ok(json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": format!("invalid json: {e}")}),
-                ));
+                return Ok(error_response(StatusCode::BAD_REQUEST, &format!("invalid json: {e}")));
             }
         };
         let effort = match chat_req.reasoning_effort.as_deref() {
             Some(s) => match ReasoningEffort::parse(s) {
                 Ok(e) => Some(e),
-                Err(err) => return Ok(json_response(StatusCode::BAD_REQUEST, json!({"error": err}))),
+                Err(err) => return Ok(error_response(StatusCode::BAD_REQUEST, &err)),
             },
             None => Some(ReasoningEffort::High),
         };
@@ -793,10 +704,7 @@ async fn handle_request(
                                 let img = match url.and_then(decode_image_url) {
                                     Ok(i) => i,
                                     Err(err) => {
-                                        return Ok(json_response(
-                                            StatusCode::BAD_REQUEST,
-                                            json!({"error": err}),
-                                        ));
+                                        return Ok(error_response(StatusCode::BAD_REQUEST, &err));
                                     }
                                 };
                                 let (_, _, nrows, ncols) = pixtral_target_dims(
@@ -846,35 +754,23 @@ async fn handle_request(
             .unwrap_or(chat_req.max_tokens)
             .max(1);
         if prompt_ids.is_empty() {
-            return Ok(json_response(
+            return Ok(error_response(StatusCode::BAD_REQUEST, "empty prompt"));
+        }
+        if prompt_ids.len().checked_add(max_tokens).is_none_or(|total| total > state.max_context) {
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
-                json!({"error": "empty prompt"}),
+                &format!(
+                    "prompt ({}) + max_tokens ({}) exceeds max_context ({})",
+                    prompt_ids.len(),
+                    max_tokens,
+                    state.max_context
+                ),
             ));
         }
-        let total_budget = match prompt_ids.len().checked_add(max_tokens) {
-            Some(tot) if tot <= state.max_context => tot,
-            _ => {
-                return Ok(json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({
-                        "error": format!(
-                            "prompt ({}) + max_tokens ({}) exceeds max_context ({})",
-                            prompt_ids.len(),
-                            max_tokens,
-                            state.max_context
-                        )
-                    }),
-                ));
-            }
-        };
-        let _ = total_budget;
 
         let affinity_hash = compute_prefix_affinity_hash(&prompt_ids, &images);
         let Some(worker) = state.select_worker(affinity_hash) else {
-            return Ok(json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": "no live engine workers available"}),
-            ));
+            return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE, "no live engine workers available"));
         };
         if let Ok(mut g) = worker.last_prefix_hash.lock() {
             *g = affinity_hash;
@@ -897,32 +793,12 @@ async fn handle_request(
             use_cuda_graphs: chat_req.use_cuda_graphs.unwrap_or(true),
         };
 
+        let call_id = move |n: usize| format!("call_{req_id}_{n}");
         if chat_req.stream {
             let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
             let (body_tx, body_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-            worker.in_flight.fetch_add(1, Ordering::AcqRel);
-            let send_res = worker.tx.try_send(WorkerJob {
-                req: gen_req,
-                reply: None,
-                stream_tx: Some(ev_tx),
-                in_flight: Arc::clone(&worker.in_flight),
-            });
-            match send_res {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(_)) => {
-                    worker.in_flight.fetch_sub(1, Ordering::AcqRel);
-                    return Ok(json_response(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        json!({"error": "server busy: worker queue full"}),
-                    ));
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    worker.in_flight.fetch_sub(1, Ordering::AcqRel);
-                    return Ok(json_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"error": "engine worker unavailable"}),
-                    ));
-                }
+            if let Err(refused) = worker.enqueue(gen_req, None, Some(ev_tx)) {
+                return Ok(refused);
             }
 
             let st = Arc::clone(&state);
@@ -938,42 +814,22 @@ async fn handle_request(
                         StreamEvent::Token(id) => {
                             emitted_ids.push(id);
                             let (r, c, _tcs) = st.tokenizer.parse_assistant_output(&emitted_ids);
-                            let clean_r = r.trim_end_matches('\u{FFFD}');
-                            let clean_c = c.trim_end_matches('\u{FFFD}');
                             let mut delta = serde_json::Map::new();
                             if !sent_role {
-                                delta.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                                delta.insert("role".to_owned(), json!("assistant"));
                                 sent_role = true;
                             }
-                            if clean_r.len() > sent_r && clean_r.is_char_boundary(sent_r) {
-                                delta.insert(
-                                    "reasoning_content".to_owned(),
-                                    Value::String(clean_r[sent_r..].to_owned()),
-                                );
-                                sent_r = clean_r.len();
-                            }
-                            if clean_c.len() > sent_c && clean_c.is_char_boundary(sent_c) {
-                                delta.insert(
-                                    "content".to_owned(),
-                                    Value::String(clean_c[sent_c..].to_owned()),
-                                );
-                                sent_c = clean_c.len();
+                            for (field, text, sent) in
+                                [("reasoning_content", &r, &mut sent_r), ("content", &c, &mut sent_c)]
+                            {
+                                // A trailing U+FFFD is a character with bytes still to come.
+                                if let Some(new) = unsent(text.trim_end_matches('\u{FFFD}'), sent) {
+                                    delta.insert(field.to_owned(), json!(new));
+                                }
                             }
                             if delta.contains_key("reasoning_content") || delta.contains_key("content") {
-                                let chunk = json!({
-                                    "object": "chat.completion.chunk",
-                                    "model": st.model_name,
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": Value::Object(delta),
-                                        "finish_reason": Value::Null
-                                    }]
-                                });
-                                if body_tx
-                                    .send(Bytes::from(format!("data: {chunk}\n\n")))
-                                    .await
-                                    .is_err()
-                                {
+                                let chunk = chunk_json(&st.model_name, Value::Object(delta), None);
+                                if body_tx.send(Bytes::from(sse_event(&chunk))).await.is_err() {
                                     // Client disconnected: dropping ev_rx cancels GPU generation!
                                     return;
                                 }
@@ -981,96 +837,40 @@ async fn handle_request(
                         }
                         StreamEvent::Done(Ok((ids, stats))) => {
                             let (r, c, tool_calls) = st.tokenizer.parse_assistant_output(&ids);
-                            let reasoning_tokens = count_reasoning_tokens(&ids);
-                            let finish_reason = if !tool_calls.is_empty() && stats.finish_reason != "length" {
-                                "tool_calls"
-                            } else {
-                                stats.finish_reason.as_str()
-                            };
                             let mut tail_delta = serde_json::Map::new();
                             if !sent_role {
-                                tail_delta.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                                tail_delta.insert("role".to_owned(), json!("assistant"));
                             }
-                            if r.len() > sent_r && r.is_char_boundary(sent_r) {
-                                tail_delta.insert("reasoning_content".to_owned(), Value::String(r[sent_r..].to_owned()));
-                            }
-                            if c.len() > sent_c && c.is_char_boundary(sent_c) {
-                                tail_delta.insert("content".to_owned(), Value::String(c[sent_c..].to_owned()));
+                            for (field, text, sent) in
+                                [("reasoning_content", &r, &mut sent_r), ("content", &c, &mut sent_c)]
+                            {
+                                if let Some(new) = unsent(text, sent) {
+                                    tail_delta.insert(field.to_owned(), json!(new));
+                                }
                             }
                             if !tool_calls.is_empty() {
-                                let tc_deltas: Vec<Value> = tool_calls
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(idx, tc)| {
-                                        json!({
-                                            "index": idx,
-                                            "id": format!("call_{req_id}_{}", idx + 1),
-                                            "type": "function",
-                                            "function": {
-                                                "name": tc.name,
-                                                "arguments": tc.arguments
-                                            }
-                                        })
-                                    })
-                                    .collect();
-                                tail_delta.insert("tool_calls".to_owned(), Value::Array(tc_deltas));
+                                let calls = indexed_tool_calls(tool_calls_json(&tool_calls, call_id));
+                                tail_delta.insert("tool_calls".to_owned(), json!(calls));
                             }
                             if tail_delta.contains_key("reasoning_content")
                                 || tail_delta.contains_key("content")
                                 || tail_delta.contains_key("tool_calls")
                             {
-                                let chunk = json!({
-                                    "object": "chat.completion.chunk",
-                                    "model": st.model_name,
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": Value::Object(tail_delta),
-                                        "finish_reason": Value::Null
-                                    }]
-                                });
-                                if body_tx.send(Bytes::from(format!("data: {chunk}\n\n"))).await.is_err() {
+                                let chunk = chunk_json(&st.model_name, Value::Object(tail_delta), None);
+                                if body_tx.send(Bytes::from(sse_event(&chunk))).await.is_err() {
                                     return;
                                 }
                             }
-                            let final_chunk = json!({
-                                "object": "chat.completion.chunk",
-                                "model": st.model_name,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {},
-                                    "finish_reason": finish_reason
-                                }],
-                                "usage": {
-                                    "prompt_tokens": stats.prompt_tokens,
-                                    "completion_tokens": stats.generated_tokens,
-                                    "total_tokens": stats.prompt_tokens + stats.generated_tokens,
-                                    "prompt_tokens_details": {
-                                        "cached_tokens": stats.prefix_cached_tokens
-                                    },
-                                    "completion_tokens_details": {
-                                        "reasoning_tokens": reasoning_tokens
-                                    }
-                                },
-                                "timings": {
-                                    "device": worker_dev,
-                                    "prefill_ms": stats.prefill_ms,
-                                    "decode_ms": stats.decode_ms,
-                                    "decode_tok_s": stats.decode_tok_s,
-                                    "mtp_accepted": stats.mtp_accepted,
-                                    "mtp_proposed": stats.mtp_proposed,
-                                    "prefix_cached_tokens": stats.prefix_cached_tokens
-                                }
-                            });
-                            let _ = body_tx
-                                .send(Bytes::from(format!("data: {final_chunk}\n\ndata: [DONE]\n\n")))
-                                .await;
+                            let reason = finish_reason(&tool_calls, &stats.finish_reason);
+                            let mut last = chunk_json(&st.model_name, json!({}), Some(reason));
+                            last["usage"] = usage_of(&stats, &ids);
+                            last["timings"] = timings_of(&stats, worker_dev);
+                            let _ = body_tx.send(Bytes::from(sse_event(&last) + sse_done())).await;
                             return;
                         }
                         StreamEvent::Done(Err(err)) => {
-                            let err_chunk = json!({"error": err});
-                            let _ = body_tx
-                                .send(Bytes::from(format!("data: {err_chunk}\n\ndata: [DONE]\n\n")))
-                                .await;
+                            let event = sse_event(&json!({"error": err})) + sse_done();
+                            let _ = body_tx.send(Bytes::from(event)).await;
                             return;
                         }
                     }
@@ -1086,75 +886,23 @@ async fn handle_request(
         }
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        worker.in_flight.fetch_add(1, Ordering::AcqRel);
         let worker_dev = worker.device;
-        match worker.tx.try_send(WorkerJob {
-            req: gen_req,
-            reply: Some(reply_tx),
-            stream_tx: None,
-            in_flight: Arc::clone(&worker.in_flight),
-        }) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => {
-                worker.in_flight.fetch_sub(1, Ordering::AcqRel);
-                return Ok(json_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    json!({"error": "server busy: worker queue full"}),
-                ));
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                worker.in_flight.fetch_sub(1, Ordering::AcqRel);
-                return Ok(json_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({"error": "engine worker unavailable"}),
-                ));
-            }
+        if let Err(refused) = worker.enqueue(gen_req, Some(reply_tx), None) {
+            return Ok(refused);
         }
-        let result = match reply_rx.await {
-            Ok(r) => r,
-            Err(_) => Err("engine worker dropped request".to_owned()),
-        };
+        let result = reply_rx
+            .await
+            .unwrap_or_else(|_| Err("engine worker dropped request".to_owned()));
         match result {
             Ok((ids, stats)) => {
                 let (reasoning, content, tool_calls) = state.tokenizer.parse_assistant_output(&ids);
-                let reasoning_tokens = count_reasoning_tokens(&ids);
-                let finish_reason = if !tool_calls.is_empty() && stats.finish_reason != "length" {
-                    "tool_calls"
-                } else {
-                    stats.finish_reason.as_str()
-                };
-                let usage = json!({
-                    "prompt_tokens": stats.prompt_tokens,
-                    "completion_tokens": stats.generated_tokens,
-                    "total_tokens": stats.prompt_tokens + stats.generated_tokens,
-                    "prompt_tokens_details": {
-                        "cached_tokens": stats.prefix_cached_tokens
-                    },
-                    "completion_tokens_details": {
-                        "reasoning_tokens": reasoning_tokens
-                    }
-                });
                 let mut msg_obj = json!({
                     "role": "assistant",
                     "reasoning_content": reasoning,
                     "content": content
                 });
                 if !tool_calls.is_empty() {
-                    let tc_json: Vec<Value> = tool_calls
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, tc)| {
-                            json!({
-                                "id": format!("call_{req_id}_{}", idx + 1),
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": tc.arguments
-                                }
-                            })
-                        })
-                        .collect();
-                    msg_obj["tool_calls"] = Value::Array(tc_json);
+                    msg_obj["tool_calls"] = json!(tool_calls_json(&tool_calls, call_id));
                 }
                 return Ok(json_response(
                     StatusCode::OK,
@@ -1164,18 +912,10 @@ async fn handle_request(
                         "choices": [{
                             "index": 0,
                             "message": msg_obj,
-                            "finish_reason": finish_reason
+                            "finish_reason": finish_reason(&tool_calls, &stats.finish_reason)
                         }],
-                        "usage": usage,
-                        "timings": {
-                            "device": worker_dev,
-                            "prefill_ms": stats.prefill_ms,
-                            "decode_ms": stats.decode_ms,
-                            "decode_tok_s": stats.decode_tok_s,
-                            "mtp_accepted": stats.mtp_accepted,
-                            "mtp_proposed": stats.mtp_proposed,
-                            "prefix_cached_tokens": stats.prefix_cached_tokens
-                        }
+                        "usage": usage_of(&stats, &ids),
+                        "timings": timings_of(&stats, worker_dev)
                     }),
                 ));
             }
@@ -1185,15 +925,12 @@ async fn handle_request(
                 } else {
                     StatusCode::INTERNAL_SERVER_ERROR
                 };
-                return Ok(json_response(status, json!({"error": err})));
+                return Ok(error_response(status, &err));
             }
         }
     }
 
-    Ok(json_response(
-        StatusCode::NOT_FOUND,
-        json!({"error": "not found"}),
-    ))
+    Ok(error_response(StatusCode::NOT_FOUND, "not found"))
 }
 
 #[tokio::main]
@@ -1206,26 +943,12 @@ async fn main() {
         }
     };
 
-    let cfg = match NemoChonkConfig::from_dir(&args.model_dir) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("config error: {e}");
-            std::process::exit(1);
-        }
-    };
+    let cfg = or_exit(NemoChonkConfig::from_dir(&args.model_dir).map_err(|e| format!("config error: {e}")));
     let w8a16 = args.precision.is_w8a16();
-    let footprint = match cfg.estimate_footprint(
-        args.max_context,
-        w8a16,
-        args.load_vision,
-        args.load_mtp,
-    ) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("footprint error: {e}");
-            std::process::exit(1);
-        }
-    };
+    let footprint = or_exit(
+        cfg.estimate_footprint(args.max_context, w8a16, args.load_vision, args.load_mtp)
+            .map_err(|e| format!("footprint error: {e}")),
+    );
 
     if !args.execute {
         let summary = json!({
@@ -1262,13 +985,7 @@ async fn main() {
         return;
     }
 
-    let tokenizer = match TekkenTokenizer::from_dir(&args.model_dir) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("tokenizer error: {e}");
-            std::process::exit(1);
-        }
-    };
+    let tokenizer = or_exit(TekkenTokenizer::from_dir(&args.model_dir).map_err(|e| format!("tokenizer error: {e}")));
 
     let listen_str = args.listen.to_string();
     let prec_str = args.precision.as_str();
@@ -1362,17 +1079,9 @@ async fn main() {
     let mut workers = Vec::with_capacity(pending_workers.len());
     for (dev_id, tx, alive, in_flight, last_prefix_hash, ready_rx) in pending_workers {
         let (load_time_s, est_vram_bytes, measured_vram_bytes, embeddings_on_gpu) =
-            match ready_rx.recv() {
-                Ok(Ok(info)) => info,
-                Ok(Err(e)) => {
-                    eprintln!("{e}");
-                    std::process::exit(1);
-                }
-                Err(_) => {
-                    eprintln!("GPU {dev_id} engine worker exited during startup");
-                    std::process::exit(1);
-                }
-            };
+            or_exit(ready_rx.recv().unwrap_or_else(|_| {
+                Err(format!("GPU {dev_id} engine worker exited during startup"))
+            }));
         eprintln!(
             "sm80-nemochonk-serve worker ready in {:.2}s on GPU {} (precision={}, embeddings={}, max_ctx={}, measured_vram={:.2} GiB, est_vram={:.2} GiB)",
             load_time_s,
@@ -1417,20 +1126,7 @@ async fn main() {
     let listener = TcpListener::bind(args.listen)
         .await
         .expect("bind listen address");
-    loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let _ = stream.set_nodelay(true);
-        let st = Arc::clone(&state);
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let _ = http1::Builder::new()
-                .serve_connection(io, service_fn(move |req| handle_request(req, Arc::clone(&st))))
-                .await;
-        });
-    }
+    serve_connections(listener, move |req| handle_request(req, Arc::clone(&state))).await;
 }
 
 #[cfg(test)]
@@ -1454,7 +1150,7 @@ mod tests {
         ids.extend(tok.encode_text("plan"));
         ids.push(TOK_THINK_END);
         ids.extend(tok.encode_text("Paris"));
-        let (r, c) = split_think_and_content(&tok, &ids);
+        let (r, c, _) = tok.parse_assistant_output(&ids);
         assert_eq!(r, "plan");
         assert_eq!(c, "Paris");
     }
@@ -1508,18 +1204,29 @@ mod tests {
         assert_eq!(tcs[0].name, "bash");
         assert_eq!(tcs[0].arguments, "{\"cmd\":\"pwd\"}");
 
-        let usage = json!({"prompt_tokens": 120, "completion_tokens": 25, "total_tokens": 145});
-        let sse = build_sse_response(
+        let stats = GenerateStats {
+            prompt_tokens: 120,
+            generated_tokens: 25,
+            prefill_ms: 1.0,
+            decode_ms: 1.0,
+            decode_tok_s: 1.0,
+            mtp_accepted: 0,
+            mtp_proposed: 0,
+            prefix_cached_tokens: 0,
+            finish_reason: "stop".to_owned(),
+        };
+        let calls = indexed_tool_calls(tool_calls_json(&tcs, |n| format!("call_7_{n}")));
+        let delta = json!({"reasoning_content": "think", "tool_calls": calls});
+        let mut chunk = chunk_json(
             "nemochonk-nano-95b-a7b",
-            "think",
-            "",
-            &tcs,
-            "tool_calls",
-            &usage,
+            delta,
+            Some(finish_reason(&tcs, &stats.finish_reason)),
         );
+        chunk["usage"] = usage_of(&stats, &[]);
+        let sse = sse_event(&chunk) + sse_done();
         assert!(sse.contains("\"reasoning_content\":\"think\""));
         assert!(sse.contains("\"tool_calls\""));
-        assert!(sse.contains("\"id\":\"call00001\""));
+        assert!(sse.contains("\"id\":\"call_7_1\""));
         assert!(sse.contains("\"finish_reason\":\"tool_calls\""));
         assert!(sse.contains("\"prompt_tokens\":120"));
         assert!(sse.ends_with("data: [DONE]\n\n"));

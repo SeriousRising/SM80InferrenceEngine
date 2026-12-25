@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Raw SM80 CUDA Zero-Global-Split-K Tensor-Core BF16 GEMM Pack (Wave D7 / Q47 + Wave V2A).
 //
-// Seven entry points in one SM80 cubin (`small_gemm_cuda.cubin`), zero PyTorch
+// Eight entry points in one SM80 cubin (`small_gemm_cuda.cubin`), zero PyTorch
 // headers, 0 B stack frame / 0 B local spills, 0 B global workspace VRAM:
 //   1. bf16_gemm_tc_m8_n8_cuda:
 //      C[M, ldc] = A[M, K] @ B[N, K]^T for 1 <= M <= 8, N % 8 == 0, K % 64 == 0,
@@ -10,34 +10,35 @@
 //      SM80 mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 (FP32 accumulate),
 //      4-deep LDG.E.128 weight ring pipeline, exact fixed-order ((w0+w1)+(w2+w3))
 //      intra-CTA FP32 reduction in padded s_reduce[4][8][9] (1,152 B static smem).
-//   2. bf16_gemm_tc_m8_n16_cuda:
-//      Same contract with N_TILE = 16 (113 CTAs at N=1800, col < N tail guard for
-//      N % 16 == 8), 4 K-warps (128 threads), transposed m16n8k16 (B[16, 16] as A,
-//      A[8, 16] as B for 100% Tensor-Core utilization and half the A reads/MMAs),
-//      3-deep LDG.E.128 dual-row weight ring pipeline, exact fixed-order
-//      ((w0+w1)+(w2+w3)) bank-conflict-free intra-CTA FP32 reduction in 2,560 B
-//      static shared memory.
-//   3. bf16_silu_mul_gemm_tc_m8_n8_cuda (Wave V2A, --qwen-fused-shared-down):
+//   2. bf16_silu_mul_gemm_tc_m8_n8_cuda (Wave V2A, --qwen-fused-shared-down):
 //      Fused silu(gate) * up (exact BF16 rounding matching silu_and_mul_strided_bf16)
 //      + shared_down GEMM C[M, ldc] = silu_mul(GateUp[M, lda]) @ B[N, K]^T for
 //      1 <= M <= 8, N % 8 == 0, K % 64 == 0, lda >= 2*K, lda % 8 == 0, ldc >= N.
 //      Eliminates silu_and_mul_strided_bf16 + shared_hidden HBM round-trip + cuBLASLt.
-//   4. bf16_silu_mul_gemm_tc_m8_n16_cuda (Wave V2A):
-//      N_TILE = 16 transposed variant of bf16_silu_mul_gemm_tc_m8_n8_cuda.
-//   5. bf16_repack_b_tc_m8_cuda (Wave V2A, --small-gemm-prepack-b):
+//   3. bf16_silu_mul_gemm_tc_m8_n16_cuda (Wave V2A):
+//      Same contract with N_TILE = 16 (col < N tail guard for N % 16 == 8), 4 K-warps
+//      (128 threads), transposed m16n8k16 (B[16, 16] as A, A[8, 16] as B for 100%
+//      Tensor-Core utilization and half the A reads/MMAs), 3-deep LDG.E.128 dual-row
+//      weight ring pipeline, exact fixed-order ((w0+w1)+(w2+w3)) bank-conflict-free
+//      intra-CTA FP32 reduction in 2,560 B static shared memory.
+//   4. bf16_repack_b_tc_m8_cuda (Wave V2A, --small-gemm-prepack-b):
 //      One-time load-time bijection repack of row-major BF16 B[N, K] into
 //      tile-major MMA-ready layout [N/8, K/32, 32 lanes] uint4 (exact N*K*2 B,
 //      non-aliasing so row-major B stays intact for M > 8 cuBLASLt fallback).
-//   6. bf16_gemm_tc_m8_n8_prepacked_cuda (Wave V2A, --small-gemm-prepack-b):
+//   5. bf16_gemm_tc_m8_n8_prepacked_cuda (Wave V2A, --small-gemm-prepack-b):
 //      Prepacked N_TILE = 8 GEMM reading 100% coalesced 512 B/warp MMA-ready B
 //      with zero B-side transpose_words warp shuffles (0 ULP bit-exact with n8).
-//   7. bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda (Wave V2A, --small-gemm-prepack-b):
+//   6. bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda (Wave V2A, --small-gemm-prepack-b):
 //      Prepacked fused silu_and_mul + shared_down N_TILE = 8 GEMM (0 ULP bit-exact
 //      with bf16_silu_mul_gemm_tc_m8_n8_cuda).
+//   7. bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda and
+//   8. bf16_gemm_tc_m8_small_n_sk_cuda (Wave V5B): described at their definitions.
 
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <math.h>
+
+#include "../common_cuda/sm80_primitives.cuh"
 
 namespace {
 
@@ -52,43 +53,6 @@ constexpr int TC_M8_N16_TILE = 16;
 constexpr int TC_M8_N16_SMEM_STRIDE = 20;
 constexpr int TC_M8_SMALL_N_MAX_N = 512;
 constexpr int TC_M8_SMALL_N_MAX_SPLIT_K = 8;
-
-__device__ __forceinline__ uint32_t select_word(uint4 v, int i) {
-  return (i & 2) ? ((i & 1) ? v.w : v.z) : ((i & 1) ? v.y : v.x);
-}
-
-// 4x4 lane-group word transpose across t = lane & 3 in 3 warp XOR shuffles.
-// Each lane (g, t) starts with 8 BF16 elements [8*t .. 8*t + 7] (4 bf16x2 words).
-// After transpose_words, lane (g, t) holds:
-//   .x = k {2*t,      2*t + 1}
-//   .y = k {8 + 2*t,  8 + 2*t + 1}
-//   .z = k {16 + 2*t, 16 + 2*t + 1}
-//   .w = k {24 + 2*t, 24 + 2*t + 1}
-__device__ __forceinline__ uint4 transpose_words(uint4 values, int t) {
-  const uint4 diagonal = {
-      select_word(values, t),
-      __shfl_xor_sync(0xffffffffu, select_word(values, t ^ 1), 1),
-      __shfl_xor_sync(0xffffffffu, select_word(values, t ^ 2), 2),
-      __shfl_xor_sync(0xffffffffu, select_word(values, t ^ 3), 3),
-  };
-  return {
-      select_word(diagonal, t),
-      select_word(diagonal, t ^ 1),
-      select_word(diagonal, t ^ 2),
-      select_word(diagonal, t ^ 3),
-  };
-}
-
-template <bool ReadOnly>
-__device__ __forceinline__ uint4 load_vector(const uint4* row, int chunk) {
-  if (row == nullptr) {
-    return make_uint4(0u, 0u, 0u, 0u);
-  }
-  if constexpr (ReadOnly) {
-    return __ldg(row + chunk);
-  }
-  return row[chunk];
-}
 
 // Exact BF16 silu(gate) * up matching silu_and_mul_strided_bf16 bit-for-bit:
 //   sig = 1.0f / (1.0f + expf(-gate)); out = __float2bfloat16_rn(gate * sig * up).
@@ -119,21 +83,6 @@ __device__ __forceinline__ uint4 load_silu_mul_vector(
       silu_mul_pair_bf16(gv.w, uv.w));
 }
 
-__device__ __forceinline__ void mma_m16n8k16_bf16(
-    float (&acc)[4],
-    uint32_t a0,
-    uint32_t a1,
-    uint32_t a2,
-    uint32_t a3,
-    uint32_t b0,
-    uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-      : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
 // K=32 step for N_TILE=8: A[M<=8, 32] as m16 upper half, B[8, 32] as n8.
 // Produces acc[0] = C[g, 2*t], acc[1] = C[g, 2*t + 1].
 template <bool FusedSiluMul>
@@ -158,7 +107,6 @@ __device__ __forceinline__ void mma_step32_n8(
 //   acc[1] = C[2*t + 1, n0 + g]
 //   acc[2] = C[2*t,     n0 + g + 8]
 //   acc[3] = C[2*t + 1, n0 + g + 8]
-template <bool FusedSiluMul>
 __device__ __forceinline__ void mma_step32_n16(
     float (&acc)[4],
     const uint4* a_row,
@@ -167,9 +115,7 @@ __device__ __forceinline__ void mma_step32_n16(
     int t,
     uint4 b0,
     uint4 b1) {
-  const uint4 raw_a =
-      FusedSiluMul ? load_silu_mul_vector(a_row, up_row, chunk) : load_vector<true>(a_row, chunk);
-  const uint4 a = transpose_words(raw_a, t);
+  const uint4 a = transpose_words(load_silu_mul_vector(a_row, up_row, chunk), t);
   mma_m16n8k16_bf16(acc, b0.x, b1.x, b0.y, b1.y, a.x, a.y);
   mma_m16n8k16_bf16(acc, b0.z, b1.z, b0.w, b1.w, a.z, a.w);
 }
@@ -253,6 +199,95 @@ __device__ __forceinline__ bool valid_small_n_sk_args(
   return true;
 }
 
+// At least four K=32 steps for N_TILE=8, with a 4-deep ring of weight loads: a
+// load starts four steps before its MMA. `b_ptr` is a row of B (nullptr past the
+// last row), read at chunk `c`, or this lane's words of the prepacked tile, read
+// at `b_off`.
+template <bool Prepacked, bool FusedSiluMul>
+__device__ __forceinline__ void run_ring_n8(
+    float (&acc)[4],
+    const uint4* a_row,
+    const uint4* up_row,
+    const uint4* b_ptr,
+    int num_steps,
+    int c_start,
+    int t) {
+  const auto load = [&](int c, int b_off) {
+    return Prepacked ? b_ptr[b_off] : load_vector<false>(b_ptr, c);
+  };
+  const auto arrange = [&](uint4 w) { return Prepacked ? w : transpose_words(w, t); };
+
+  int c = c_start;
+  int b_off = 0;
+  uint4 w0 = load(c, b_off);
+  uint4 w1 = load(c + 16, b_off + 128);
+  uint4 w2 = load(c + 32, b_off + 256);
+  uint4 w3 = load(c + 48, b_off + 384);
+
+  int s = 0;
+  for (; s + 7 < num_steps; s += 4, c += 64, b_off += 512) {
+    {
+      const uint4 b = arrange(w0);
+      w0 = load(c + 64, b_off + 512);
+      mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c, t, b);
+    }
+    {
+      const uint4 b = arrange(w1);
+      w1 = load(c + 80, b_off + 640);
+      mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b);
+    }
+    {
+      const uint4 b = arrange(w2);
+      w2 = load(c + 96, b_off + 768);
+      mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b);
+    }
+    {
+      const uint4 b = arrange(w3);
+      w3 = load(c + 112, b_off + 896);
+      mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 48, t, b);
+    }
+  }
+
+  const int rem = num_steps - s;  // in [4, 7]
+  {
+    const uint4 b = arrange(w0);
+    if (rem > 4) {
+      w0 = load(c + 64, b_off + 512);
+    }
+    mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c, t, b);
+  }
+  {
+    const uint4 b = arrange(w1);
+    if (rem > 5) {
+      w1 = load(c + 80, b_off + 640);
+    }
+    mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b);
+  }
+  {
+    const uint4 b = arrange(w2);
+    if (rem > 6) {
+      w2 = load(c + 96, b_off + 768);
+    }
+    mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b);
+  }
+  {
+    const uint4 b = arrange(w3);
+    mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 48, t, b);
+  }
+  if (rem > 4) {
+    const uint4 b = arrange(w0);
+    mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 64, t, b);
+  }
+  if (rem > 5) {
+    const uint4 b = arrange(w1);
+    mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 80, t, b);
+  }
+  if (rem > 6) {
+    const uint4 b = arrange(w2);
+    mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 96, t, b);
+  }
+}
+
 template <bool Prepacked, bool FusedSiluMul>
 __device__ __forceinline__ void run_tc_m8_n8(
     const __nv_bfloat16* __restrict__ a_ptr,
@@ -296,72 +331,7 @@ __device__ __forceinline__ void run_tc_m8_n8(
     const uint4* b_step_ptr = reinterpret_cast<const uint4*>(b_ptr) +
                               (static_cast<int64_t>(n_tile) * num_k32 + warp) * 32 + lane;
     if (num_steps >= 4) {
-      int c = c_start;
-      int b_off = 0;
-      uint4 w0 = b_step_ptr[b_off];
-      uint4 w1 = b_step_ptr[b_off + 128];
-      uint4 w2 = b_step_ptr[b_off + 256];
-      uint4 w3 = b_step_ptr[b_off + 384];
-
-      int s = 0;
-      for (; s + 7 < num_steps; s += 4, c += 64, b_off += 512) {
-        {
-          const uint4 b = w0;
-          w0 = b_step_ptr[b_off + 512];
-          mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c, t, b);
-        }
-        {
-          const uint4 b = w1;
-          w1 = b_step_ptr[b_off + 640];
-          mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b);
-        }
-        {
-          const uint4 b = w2;
-          w2 = b_step_ptr[b_off + 768];
-          mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b);
-        }
-        {
-          const uint4 b = w3;
-          w3 = b_step_ptr[b_off + 896];
-          mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 48, t, b);
-        }
-      }
-
-      const int rem = num_steps - s;  // in [4, 7]
-      {
-        const uint4 b = w0;
-        if (rem > 4) {
-          w0 = b_step_ptr[b_off + 512];
-        }
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c, t, b);
-      }
-      {
-        const uint4 b = w1;
-        if (rem > 5) {
-          w1 = b_step_ptr[b_off + 640];
-        }
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b);
-      }
-      {
-        const uint4 b = w2;
-        if (rem > 6) {
-          w2 = b_step_ptr[b_off + 768];
-        }
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b);
-      }
-      {
-        const uint4 b = w3;
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 48, t, b);
-      }
-      if (rem > 4) {
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 64, t, w0);
-      }
-      if (rem > 5) {
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 80, t, w1);
-      }
-      if (rem > 6) {
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 96, t, w2);
-      }
+      run_ring_n8<true, FusedSiluMul>(acc, a_row, up_row, b_step_ptr, num_steps, c_start, t);
     } else {
       for (int s = 0; s < num_steps; ++s) {
         const int c = c_start + s * 16;
@@ -374,74 +344,7 @@ __device__ __forceinline__ void run_tc_m8_n8(
         (n0 + g < n) ? reinterpret_cast<const uint4*>(b_ptr + static_cast<int64_t>(n0 + g) * k)
                      : nullptr;
     if (num_steps >= 4) {
-      int c = c_start;
-      uint4 w0 = load_vector<false>(b_row, c);
-      uint4 w1 = load_vector<false>(b_row, c + 16);
-      uint4 w2 = load_vector<false>(b_row, c + 32);
-      uint4 w3 = load_vector<false>(b_row, c + 48);
-
-      int s = 0;
-      for (; s + 7 < num_steps; s += 4, c += 64) {
-        {
-          const uint4 b = transpose_words(w0, t);
-          w0 = load_vector<false>(b_row, c + 64);
-          mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c, t, b);
-        }
-        {
-          const uint4 b = transpose_words(w1, t);
-          w1 = load_vector<false>(b_row, c + 80);
-          mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b);
-        }
-        {
-          const uint4 b = transpose_words(w2, t);
-          w2 = load_vector<false>(b_row, c + 96);
-          mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b);
-        }
-        {
-          const uint4 b = transpose_words(w3, t);
-          w3 = load_vector<false>(b_row, c + 112);
-          mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 48, t, b);
-        }
-      }
-
-      const int rem = num_steps - s;  // in [4, 7]
-      {
-        const uint4 b = transpose_words(w0, t);
-        if (rem > 4) {
-          w0 = load_vector<false>(b_row, c + 64);
-        }
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c, t, b);
-      }
-      {
-        const uint4 b = transpose_words(w1, t);
-        if (rem > 5) {
-          w1 = load_vector<false>(b_row, c + 80);
-        }
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b);
-      }
-      {
-        const uint4 b = transpose_words(w2, t);
-        if (rem > 6) {
-          w2 = load_vector<false>(b_row, c + 96);
-        }
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b);
-      }
-      {
-        const uint4 b = transpose_words(w3, t);
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 48, t, b);
-      }
-      if (rem > 4) {
-        const uint4 b = transpose_words(w0, t);
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 64, t, b);
-      }
-      if (rem > 5) {
-        const uint4 b = transpose_words(w1, t);
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 80, t, b);
-      }
-      if (rem > 6) {
-        const uint4 b = transpose_words(w2, t);
-        mma_step32_n8<FusedSiluMul>(acc, a_row, up_row, c + 96, t, b);
-      }
+      run_ring_n8<false, FusedSiluMul>(acc, a_row, up_row, b_row, num_steps, c_start, t);
     } else {
       for (int s = 0; s < num_steps; ++s) {
         const int c = c_start + s * 16;
@@ -469,7 +372,99 @@ __device__ __forceinline__ void run_tc_m8_n8(
   }
 }
 
-template <bool Prepacked, bool FusedSiluMul>
+// At least three K=32 steps for N_TILE=16, with a 3-deep ring of dual-row weight
+// loads. `b0_ptr` and `b1_ptr` hold columns 0..7 and 8..15 of the tile as in
+// run_ring_n8; `b1_ptr` is nullptr when N ends inside the tile.
+template <bool Prepacked>
+__device__ __forceinline__ void run_ring_n16(
+    float (&acc)[4],
+    const uint4* a_row,
+    const uint4* up_row,
+    const uint4* b0_ptr,
+    const uint4* b1_ptr,
+    int num_steps,
+    int c_start,
+    int t) {
+  const auto load0 = [&](int c, int b_off) {
+    return Prepacked ? b0_ptr[b_off] : load_vector<false>(b0_ptr, c);
+  };
+  const auto load1 = [&](int c, int b_off) {
+    return load_vector<false>(b1_ptr, Prepacked ? b_off : c);
+  };
+  const auto arrange = [&](uint4 w) { return Prepacked ? w : transpose_words(w, t); };
+
+  int c = c_start;
+  int b_off = 0;
+  uint4 w0a = load0(c, b_off);
+  uint4 w0b = load1(c, b_off);
+  uint4 w1a = load0(c + 16, b_off + 128);
+  uint4 w1b = load1(c + 16, b_off + 128);
+  uint4 w2a = load0(c + 32, b_off + 256);
+  uint4 w2b = load1(c + 32, b_off + 256);
+
+  int s = 0;
+  for (; s + 5 < num_steps; s += 3, c += 48, b_off += 384) {
+    {
+      const uint4 b0 = arrange(w0a);
+      const uint4 b1 = arrange(w0b);
+      w0a = load0(c + 48, b_off + 384);
+      w0b = load1(c + 48, b_off + 384);
+      mma_step32_n16(acc, a_row, up_row, c, t, b0, b1);
+    }
+    {
+      const uint4 b0 = arrange(w1a);
+      const uint4 b1 = arrange(w1b);
+      w1a = load0(c + 64, b_off + 512);
+      w1b = load1(c + 64, b_off + 512);
+      mma_step32_n16(acc, a_row, up_row, c + 16, t, b0, b1);
+    }
+    {
+      const uint4 b0 = arrange(w2a);
+      const uint4 b1 = arrange(w2b);
+      w2a = load0(c + 80, b_off + 640);
+      w2b = load1(c + 80, b_off + 640);
+      mma_step32_n16(acc, a_row, up_row, c + 32, t, b0, b1);
+    }
+  }
+
+  const int rem = num_steps - s;  // in [3, 5]
+  {
+    const uint4 b0 = arrange(w0a);
+    const uint4 b1 = arrange(w0b);
+    if (rem > 3) {
+      w0a = load0(c + 48, b_off + 384);
+      w0b = load1(c + 48, b_off + 384);
+    }
+    mma_step32_n16(acc, a_row, up_row, c, t, b0, b1);
+  }
+  {
+    const uint4 b0 = arrange(w1a);
+    const uint4 b1 = arrange(w1b);
+    if (rem > 4) {
+      w1a = load0(c + 64, b_off + 512);
+      w1b = load1(c + 64, b_off + 512);
+    }
+    mma_step32_n16(acc, a_row, up_row, c + 16, t, b0, b1);
+  }
+  {
+    const uint4 b0 = arrange(w2a);
+    const uint4 b1 = arrange(w2b);
+    mma_step32_n16(acc, a_row, up_row, c + 32, t, b0, b1);
+  }
+  if (rem > 3) {
+    const uint4 b0 = arrange(w0a);
+    const uint4 b1 = arrange(w0b);
+    mma_step32_n16(acc, a_row, up_row, c + 48, t, b0, b1);
+  }
+  if (rem > 4) {
+    const uint4 b0 = arrange(w1a);
+    const uint4 b1 = arrange(w1b);
+    mma_step32_n16(acc, a_row, up_row, c + 64, t, b0, b1);
+  }
+}
+
+// The fused silu_and_mul + shared_down GEMM: `a_ptr` holds K gate columns, then K up columns.
+template <bool Prepacked>
 __device__ __forceinline__ void run_tc_m8_n16(
     const __nv_bfloat16* __restrict__ a_ptr,
     const __nv_bfloat16* __restrict__ b_ptr,
@@ -493,12 +488,8 @@ __device__ __forceinline__ void run_tc_m8_n16(
 
   const uint4* a_row =
       (g < m) ? reinterpret_cast<const uint4*>(a_ptr + static_cast<int64_t>(g) * lda) : nullptr;
-  const uint4* up_row = nullptr;
-  if constexpr (FusedSiluMul) {
-    if (g < m) {
-      up_row = reinterpret_cast<const uint4*>(a_ptr + static_cast<int64_t>(g) * lda + k);
-    }
-  }
+  const uint4* up_row =
+      (g < m) ? reinterpret_cast<const uint4*>(a_ptr + static_cast<int64_t>(g) * lda + k) : nullptr;
 
   const int chunks = k >> 3;  // k % 64 == 0 -> chunks % 8 == 0
   const int warp_chunk_base = warp * 4;
@@ -520,77 +511,14 @@ __device__ __forceinline__ void run_tc_m8_n16(
             : nullptr;
 
     if (num_steps >= 3) {
-      int c = c_start;
-      int b_off = 0;
-      uint4 w0a = b0_step_ptr[b_off];
-      uint4 w0b = load_vector<false>(b1_step_ptr, b_off);
-      uint4 w1a = b0_step_ptr[b_off + 128];
-      uint4 w1b = load_vector<false>(b1_step_ptr, b_off + 128);
-      uint4 w2a = b0_step_ptr[b_off + 256];
-      uint4 w2b = load_vector<false>(b1_step_ptr, b_off + 256);
-
-      int s = 0;
-      for (; s + 5 < num_steps; s += 3, c += 48, b_off += 384) {
-        {
-          const uint4 b0 = w0a;
-          const uint4 b1 = w0b;
-          w0a = b0_step_ptr[b_off + 384];
-          w0b = load_vector<false>(b1_step_ptr, b_off + 384);
-          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
-        }
-        {
-          const uint4 b0 = w1a;
-          const uint4 b1 = w1b;
-          w1a = b0_step_ptr[b_off + 512];
-          w1b = load_vector<false>(b1_step_ptr, b_off + 512);
-          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b0, b1);
-        }
-        {
-          const uint4 b0 = w2a;
-          const uint4 b1 = w2b;
-          w2a = b0_step_ptr[b_off + 640];
-          w2b = load_vector<false>(b1_step_ptr, b_off + 640);
-          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b0, b1);
-        }
-      }
-
-      const int rem = num_steps - s;  // in [3, 5]
-      {
-        const uint4 b0 = w0a;
-        const uint4 b1 = w0b;
-        if (rem > 3) {
-          w0a = b0_step_ptr[b_off + 384];
-          w0b = load_vector<false>(b1_step_ptr, b_off + 384);
-        }
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
-      }
-      {
-        const uint4 b0 = w1a;
-        const uint4 b1 = w1b;
-        if (rem > 4) {
-          w1a = b0_step_ptr[b_off + 512];
-          w1b = load_vector<false>(b1_step_ptr, b_off + 512);
-        }
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b0, b1);
-      }
-      {
-        const uint4 b0 = w2a;
-        const uint4 b1 = w2b;
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b0, b1);
-      }
-      if (rem > 3) {
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 48, t, w0a, w0b);
-      }
-      if (rem > 4) {
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 64, t, w1a, w1b);
-      }
+      run_ring_n16<true>(acc, a_row, up_row, b0_step_ptr, b1_step_ptr, num_steps, c_start, t);
     } else {
       for (int s = 0; s < num_steps; ++s) {
         const int c = c_start + s * 16;
         const int b_off = s * 128;
         const uint4 b0 = b0_step_ptr[b_off];
         const uint4 b1 = load_vector<false>(b1_step_ptr, b_off);
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
+        mma_step32_n16(acc, a_row, up_row, c, t, b0, b1);
       }
     }
   } else {
@@ -603,79 +531,13 @@ __device__ __forceinline__ void run_tc_m8_n16(
             : nullptr;
 
     if (num_steps >= 3) {
-      int c = c_start;
-      uint4 w0a = load_vector<false>(b0_row, c);
-      uint4 w0b = load_vector<false>(b1_row, c);
-      uint4 w1a = load_vector<false>(b0_row, c + 16);
-      uint4 w1b = load_vector<false>(b1_row, c + 16);
-      uint4 w2a = load_vector<false>(b0_row, c + 32);
-      uint4 w2b = load_vector<false>(b1_row, c + 32);
-
-      int s = 0;
-      for (; s + 5 < num_steps; s += 3, c += 48) {
-        {
-          const uint4 b0 = transpose_words(w0a, t);
-          const uint4 b1 = transpose_words(w0b, t);
-          w0a = load_vector<false>(b0_row, c + 48);
-          w0b = load_vector<false>(b1_row, c + 48);
-          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
-        }
-        {
-          const uint4 b0 = transpose_words(w1a, t);
-          const uint4 b1 = transpose_words(w1b, t);
-          w1a = load_vector<false>(b0_row, c + 64);
-          w1b = load_vector<false>(b1_row, c + 64);
-          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b0, b1);
-        }
-        {
-          const uint4 b0 = transpose_words(w2a, t);
-          const uint4 b1 = transpose_words(w2b, t);
-          w2a = load_vector<false>(b0_row, c + 80);
-          w2b = load_vector<false>(b1_row, c + 80);
-          mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b0, b1);
-        }
-      }
-
-      const int rem = num_steps - s;  // in [3, 5]
-      {
-        const uint4 b0 = transpose_words(w0a, t);
-        const uint4 b1 = transpose_words(w0b, t);
-        if (rem > 3) {
-          w0a = load_vector<false>(b0_row, c + 48);
-          w0b = load_vector<false>(b1_row, c + 48);
-        }
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
-      }
-      {
-        const uint4 b0 = transpose_words(w1a, t);
-        const uint4 b1 = transpose_words(w1b, t);
-        if (rem > 4) {
-          w1a = load_vector<false>(b0_row, c + 64);
-          w1b = load_vector<false>(b1_row, c + 64);
-        }
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 16, t, b0, b1);
-      }
-      {
-        const uint4 b0 = transpose_words(w2a, t);
-        const uint4 b1 = transpose_words(w2b, t);
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 32, t, b0, b1);
-      }
-      if (rem > 3) {
-        const uint4 b0 = transpose_words(w0a, t);
-        const uint4 b1 = transpose_words(w0b, t);
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 48, t, b0, b1);
-      }
-      if (rem > 4) {
-        const uint4 b0 = transpose_words(w1a, t);
-        const uint4 b1 = transpose_words(w1b, t);
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c + 64, t, b0, b1);
-      }
+      run_ring_n16<false>(acc, a_row, up_row, b0_row, b1_row, num_steps, c_start, t);
     } else {
       for (int s = 0; s < num_steps; ++s) {
         const int c = c_start + s * 16;
         const uint4 b0 = transpose_words(load_vector<false>(b0_row, c), t);
         const uint4 b1 = transpose_words(load_vector<false>(b1_row, c), t);
-        mma_step32_n16<FusedSiluMul>(acc, a_row, up_row, c, t, b0, b1);
+        mma_step32_n16(acc, a_row, up_row, c, t, b0, b1);
       }
     }
   }
@@ -714,20 +576,6 @@ extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_gemm_tc_m8_n
   run_tc_m8_n8<false, false>(a_ptr, b_ptr, c_ptr, m, n, k, k, ldc);
 }
 
-extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_gemm_tc_m8_n16_cuda(
-    const __nv_bfloat16* __restrict__ a_ptr,
-    const __nv_bfloat16* __restrict__ b_ptr,
-    __nv_bfloat16* __restrict__ c_ptr,
-    int32_t m,
-    int32_t n,
-    int32_t k,
-    int32_t ldc) {
-  if (!valid_args(a_ptr, b_ptr, c_ptr, m, n, k, ldc)) {
-    return;
-  }
-  run_tc_m8_n16<false, false>(a_ptr, b_ptr, c_ptr, m, n, k, k, ldc);
-}
-
 extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_silu_mul_gemm_tc_m8_n8_cuda(
     const __nv_bfloat16* __restrict__ gate_up_ptr,
     const __nv_bfloat16* __restrict__ b_ptr,
@@ -755,7 +603,7 @@ extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_silu_mul_gem
   if (!valid_silu_mul_args(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc)) {
     return;
   }
-  run_tc_m8_n16<false, true>(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc);
+  run_tc_m8_n16<false>(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc);
 }
 
 extern "C" __global__ void __launch_bounds__(TC_M8_THREADS, 4) bf16_repack_b_tc_m8_cuda(
@@ -838,7 +686,7 @@ bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda(
   if (!valid_silu_mul_args(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc)) {
     return;
   }
-  run_tc_m8_n16<true, true>(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc);
+  run_tc_m8_n16<true>(gate_up_ptr, b_ptr, c_ptr, m, n, k, lda, ldc);
 }
 
 // Wave V5B (--qwen-small-bf16-tc): Small-N Split-K SM80 Tensor-Core BF16 GEMM for

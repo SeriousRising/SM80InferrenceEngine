@@ -3,28 +3,23 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 from typing import Any
+
+if __package__:
+    from . import _cuda_pack as pack
+else:
+    import _cuda_pack as pack
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "marlin_moe_fast"
 SOURCE_FILE = SOURCE_DIR / "marlin_moe_fast.cu"
 CUBIN_NAME = "marlin_moe_fast.cubin"
 GROUP_SIZE = 16
-SM_CHOICES = (80, 86)
-
-
-def _validate_sm(sm: int) -> int:
-    if isinstance(sm, bool) or sm not in SM_CHOICES:
-        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
-    return sm
 
 GEMM_ARGUMENTS = [
     ("A", "*bf16"),
@@ -63,7 +58,7 @@ def kernel_cache_size(
     tb_groups = (thread_k + GROUP_SIZE - 1) // GROUP_SIZE
     sh_b = stages * (thread_k * thread_n // 8) * 4
     # Wave D10a (Q50): ZERO_LOCK_DP m8 kernels trim A staging to moe_block_size = 8 rows
-    # (marlin_template.h:731), use 1-byte FP8 scales, and offset sh_new by moe_block_size int4s
+    # (`sh_new` in marlin_template.h), use 1-byte FP8 scales, and offset sh_new by moe_block_size int4s
     # (128 B). Legacy non-DP m8 manifests keep 16 rows and 2-byte scales to preserve occupancy.
     trimmed_dp_m8 = zero_lock_dp and moe_block_size == 8
     m_rows = moe_block_size if trimmed_dp_m8 else max(16, moe_block_size)
@@ -165,18 +160,13 @@ INTERLEAVED_REPACK_CONFIGS = [
 ]
 
 
-def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
-    return [{"name": name, "type": kind} for name, kind in values]
-
-
 def manifest_for_digest(
     digest: str,
     ptxas_stats: dict[str, dict[str, int]] | None = None,
     *,
     sm: int = 80,
 ) -> dict[str, Any]:
-    _validate_sm(sm)
-    stats = ptxas_stats or {}
+    pack.validate_sm(sm)
     kernels = []
     dp_names = {name for name, *_ in M8_DP_GEMM_CONFIGS}
     for name, thread_k, thread_n, threads, stages, shared in (
@@ -187,54 +177,28 @@ def manifest_for_digest(
         + SWIGLU_GEMM_CONFIGS
         + M8_DP_GEMM_CONFIGS
     ):
-        kernels.append(
-            {
-                "name": name,
-                "entry_symbol": name,
-                "arguments": arguments(GEMM_ARGUMENTS),
-                "hidden_arguments": [],
-                "constexprs": {
-                    "MOE_BLOCK_SIZE": block_size_of(name),
-                    "THREAD_K": thread_k,
-                    "THREAD_N": thread_n,
-                    "THREADS": threads,
-                    "STAGES": stages,
-                    "GROUP_BLOCKS": 1,
-                    "dual_w13_global_scale": 1,
-                    **({"FUSE_SWIGLU": 1} if name.endswith("_swiglu") else {}),
-                    **({"ZERO_LOCK_DP": 1} if name in dp_names else {}),
-                },
-                "num_warps": threads // 32,
-                "num_stages": stages,
-                "shared_memory_bytes": shared,
-                "grid": "(1, 1, 1)",
-                "cubin": CUBIN_NAME,
-                "sha256": digest,
-                **({"ptxas": stats[name]} if name in stats else {}),
-            }
-        )
-    for name, arg_list, warps, shared in INTERLEAVED_REPACK_CONFIGS:
-        kernels.append(
-            {
-                "name": name,
-                "entry_symbol": name,
-                "arguments": arguments(arg_list),
-                "hidden_arguments": [],
-                "constexprs": {},
-                "num_warps": warps,
-                "num_stages": 4,
-                "shared_memory_bytes": shared,
-                "grid": "(1, 1, 1)",
-                "cubin": CUBIN_NAME,
-                "sha256": digest,
-                **({"ptxas": stats[name]} if name in stats else {}),
-            }
-        )
+        constexprs = {
+            "MOE_BLOCK_SIZE": block_size_of(name),
+            "THREAD_K": thread_k,
+            "THREAD_N": thread_n,
+            "THREADS": threads,
+            "STAGES": stages,
+            "GROUP_BLOCKS": 1,
+            "dual_w13_global_scale": 1,
+            **({"FUSE_SWIGLU": 1} if name.endswith("_swiglu") else {}),
+            **({"ZERO_LOCK_DP": 1} if name in dp_names else {}),
+        }
+        kernels.append(pack.kernel_entry(
+            name, GEMM_ARGUMENTS, threads // 32, shared, "(1, 1, 1)", constexprs,
+            CUBIN_NAME, digest, ptxas_stats, stages=stages,
+        ))
+    for name, args, warps, shared in INTERLEAVED_REPACK_CONFIGS:
+        kernels.append(pack.kernel_entry(
+            name, args, warps, shared, "(1, 1, 1)", {}, CUBIN_NAME, digest, ptxas_stats, stages=4,
+        ))
     return {
-        "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
+        **pack.cuda_manifest(kernels, sm),
         "source_revision": "a5a30471ff2bb7f0824f2da10e358af98d304472-unit-q13",
-        "kernels": kernels,
     }
 
 
@@ -270,7 +234,7 @@ def parse_ptxas_v(stderr_text: str) -> dict[str, dict[str, int]]:
 def compile_cubin(
     nvcc: str, source: Path, output: Path, *, sm: int = 80
 ) -> dict[str, dict[str, int]]:
-    _validate_sm(sm)
+    pack.validate_sm(sm)
     proc = subprocess.run(
         [
             nvcc,
@@ -297,21 +261,13 @@ def compile_cubin(
 
 
 def build_marlin_fast(out: Path, nvcc: str | None = None, *, sm: int = 80) -> dict[str, Any]:
-    _validate_sm(sm)
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError(
-            "nvcc is required for --set marlin_moe_fast (serving image: /usr/local/cuda/bin/nvcc)"
-        )
+    pack.validate_sm(sm)
+    nvcc = pack.find_nvcc(nvcc, "marlin_moe_fast")
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
     ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, sm=sm)
-    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats, sm=sm)
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    manifest = manifest_for_digest(pack.sha256_file(cubin), ptxas_stats, sm=sm)
+    pack.write_manifest(out, manifest)
     return manifest
 
 
@@ -319,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "marlin_moe_fast")
     parser.add_argument("--nvcc", type=str, default=None)
-    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
+    parser.add_argument("--sm", type=int, choices=pack.SM_CHOICES, default=80)
     parser.add_argument("--execute", action="store_true", help="compile cubin and write manifest (default: dry-run)")
     args = parser.parse_args(argv)
     if not args.execute:

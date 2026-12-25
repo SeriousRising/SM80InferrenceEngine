@@ -408,17 +408,6 @@ def inspect_tensors(
     return file_size, resolved, has_qsa_sidecar
 
 
-def _sha256_file(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(8 * 1024 * 1024)
-            if not chunk:
-                break
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
 def build_manifest(
     model_dir: Path,
     *,
@@ -446,8 +435,8 @@ def build_manifest(
 
     if compute_hashes:
         config_sha256 = hashlib.sha256(config_bytes).hexdigest()
-        weights_sha256 = _sha256_file(weights_path)
         with weights_path.open("rb") as fh:
+            weights_sha256 = hashlib.file_digest(fh, "sha256").hexdigest()
             if weights_bytes > 0:
                 with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                     for name in sorted(tensors):

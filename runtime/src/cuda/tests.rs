@@ -1,7 +1,5 @@
 use super::ffi::mock::{self, Operation};
-use super::{
-    CaptureMode, CaptureStatus, Context, CudaError, Driver, GraphUpdateResult, LaunchConfig, Result,
-};
+use super::{CaptureStatus, Context, CudaError, Driver, LaunchConfig, Result};
 
 fn context() -> Context {
     mock::reset();
@@ -22,14 +20,13 @@ fn device_views_keep_the_owner_and_bound_kernel_and_copy_offsets() {
     assert!(view.view(9, 4).is_err());
     assert!(view.view(usize::MAX, 1).is_err());
     assert!(nested.as_arg_at(4).is_err());
-    assert!(stream.copy_device_bytes(&owner, 12, &nested, 0, 6).is_err());
     let mut data = ctx.allocate_pinned::<u16>(4).unwrap();
     data.as_mut_slice()
         .unwrap()
         .copy_from_slice(&[23, 41, 59, 79]);
     stream.copy_from_host(&data, &nested).unwrap();
     assert_eq!(mock::uploads().last().unwrap().destination, base + 14);
-    owner.free().unwrap();
+    drop(owner);
     let read = ctx.allocate_pinned::<u16>(4).unwrap();
     mock::queue_download_contents(
         base + 14,
@@ -53,55 +50,8 @@ fn device_views_keep_the_owner_and_bound_kernel_and_copy_offsets() {
 }
 
 #[test]
-fn peer_access_probe_and_prefix_copy_go_through_the_driver() {
+fn host_prefix_copy_validates_its_length() {
     let context = context();
-    // The mock has two devices; a device cannot peer with itself.
-    assert!(context.can_access_peer(1).unwrap());
-    assert!(!context.can_access_peer(0).unwrap());
-    assert!(matches!(
-        context.can_access_peer(2),
-        Err(CudaError::InvalidDevice {
-            ordinal: 2,
-            count: 2
-        })
-    ));
-    let peer = Context::with_driver(mock::driver(), 1).unwrap();
-    context.enable_peer_access(&peer).unwrap();
-    let calls = mock::calls();
-    assert!(calls.contains(&Operation::DeviceCanAccessPeer));
-    assert!(calls.contains(&Operation::ContextEnablePeerAccess));
-
-    // Enabling twice is fine: the driver answers
-    // CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED (704), which counts as success.
-    mock::fail_once_with(Operation::ContextEnablePeerAccess, 704);
-    context.enable_peer_access(&peer).unwrap();
-    mock::fail_once(Operation::ContextEnablePeerAccess);
-    assert!(context.enable_peer_access(&peer).is_err());
-
-    // A peer range copy goes through cuMemcpyPeerAsync with exact bounds.
-    let peer_stream = peer.stream().unwrap();
-    let source = context.allocate::<u16>(8).unwrap();
-    let destination = peer.allocate::<u16>(8).unwrap();
-    peer_stream
-        .copy_peer_range(&source, &context, 2, &destination, 1, 4)
-        .unwrap();
-    let copies = mock::peer_copies();
-    assert_eq!(copies.len(), 1);
-    assert_eq!(copies[0].bytes, 8);
-    assert!(matches!(
-        peer_stream.copy_peer_range(&source, &context, 6, &destination, 0, 4),
-        Err(CudaError::InvalidLength { .. })
-    ));
-    assert!(matches!(
-        peer_stream.copy_peer_range(&source, &context, 0, &destination, 0, 0),
-        Err(CudaError::InvalidLength { .. })
-    ));
-    assert_eq!(
-        mock::peer_copies().len(),
-        1,
-        "rejected copies never enqueue"
-    );
-
     let stream = context.stream().unwrap();
     let host = context.allocate_pinned::<u16>(8).unwrap();
     let device = context.allocate::<u16>(8).unwrap();
@@ -208,7 +158,7 @@ fn graph_capture_instantiate_launch_and_destroy() {
     mock::clear_calls();
 
     assert_eq!(stream.capture_status().unwrap(), CaptureStatus::None);
-    stream.begin_capture(CaptureMode::ThreadLocal).unwrap();
+    stream.begin_capture().unwrap();
     assert_eq!(stream.capture_status().unwrap(), CaptureStatus::Active);
     stream
         .launch(&function, config, &[buffer.as_arg()])
@@ -216,10 +166,11 @@ fn graph_capture_instantiate_launch_and_destroy() {
     let graph = stream.end_capture().unwrap();
     assert_eq!(stream.capture_status().unwrap(), CaptureStatus::None);
 
-    assert_eq!(graph.node_count().unwrap(), 1);
-    let nodes = graph.kernel_nodes().unwrap();
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(graph.kernel_node_config(nodes[0]).unwrap(), config);
+    let captured = mock::captured_launches();
+    assert_eq!(captured.len(), 1);
+    let captured = &captured[0];
+    assert_eq!((captured.grid, captured.block), (config.grid, config.block));
+    assert_eq!(captured.shared_memory_bytes, config.shared_memory_bytes);
 
     let exec = graph.instantiate().unwrap();
     // The template can drop once instantiated; the exec launches on its own.
@@ -232,9 +183,6 @@ fn graph_capture_instantiate_launch_and_destroy() {
     for operation in [
         Operation::StreamBeginCapture,
         Operation::StreamEndCapture,
-        Operation::GraphGetNodes,
-        Operation::GraphNodeGetType,
-        Operation::GraphKernelNodeGetParams,
         Operation::GraphInstantiate,
         Operation::GraphDestroy,
         Operation::GraphLaunch,
@@ -253,51 +201,14 @@ fn graph_capture_instantiate_launch_and_destroy() {
 }
 
 #[test]
-fn graph_exec_kernel_params_and_update() {
-    let context = context();
-    let stream = context.stream().unwrap();
-    let module = context.load_module(b"module").unwrap();
-    let function = module.get_function("kernel").unwrap();
-    let buffer = context.allocate::<f32>(16).unwrap();
-
-    stream.begin_capture(CaptureMode::ThreadLocal).unwrap();
-    stream
-        .launch(
-            &function,
-            LaunchConfig::one_dimensional(1, 32),
-            &[buffer.as_arg()],
-        )
-        .unwrap();
-    let graph = stream.end_capture().unwrap();
-    let nodes = graph.kernel_nodes().unwrap();
-    let exec = graph.instantiate().unwrap();
-
-    let updated = LaunchConfig::new([7, 1, 1], [64, 1, 1], 128);
-    exec.set_kernel_node_launch(nodes[0], &function, updated, &[buffer.as_arg()])
-        .unwrap();
-    // The mock stores exec params in its captured node list.
-    assert_eq!(
-        mock::captured_launches()[0].grid,
-        [7, 1, 1],
-        "set_kernel_node_launch did not reach the driver"
-    );
-    assert_eq!(exec.update(&graph).unwrap(), GraphUpdateResult::Success);
-    assert!(mock::calls().contains(&Operation::GraphExecKernelNodeSetParams));
-    assert!(mock::calls().contains(&Operation::GraphExecUpdate));
-}
-
-#[test]
 fn graph_capture_errors_propagate() {
     const CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: i32 = 901;
     let context = context();
     let stream = context.stream().unwrap();
     mock::fail_once(Operation::StreamBeginCapture);
-    expect_driver_error(
-        stream.begin_capture(CaptureMode::ThreadLocal),
-        "cuStreamBeginCapture",
-    );
+    expect_driver_error(stream.begin_capture(), "cuStreamBeginCapture");
     assert!(!context.is_capturing());
-    stream.begin_capture(CaptureMode::ThreadLocal).unwrap();
+    stream.begin_capture().unwrap();
     assert!(context.is_capturing());
     mock::fail_once_with(
         Operation::StreamEndCapture,
@@ -319,10 +230,10 @@ fn capture_tracking_clears_when_streams_close() {
     let context = context();
     let stream = context.stream().unwrap();
     let other = context.stream().unwrap();
-    stream.begin_capture(CaptureMode::Relaxed).unwrap();
-    other.begin_capture(CaptureMode::Relaxed).unwrap();
+    stream.begin_capture().unwrap();
+    other.begin_capture().unwrap();
 
-    stream.close().unwrap();
+    drop(stream);
     assert!(context.is_capturing());
     drop(other);
     assert!(!context.is_capturing());
@@ -364,29 +275,6 @@ fn dropped_buffer_is_freed_only_after_post_launch_fence() {
     let record = position(Operation::EventRecord);
     let free = position(Operation::MemoryFree);
     assert!(launch < record && record < free, "{calls:?}");
-}
-
-#[test]
-fn explicit_free_of_in_flight_buffer_is_deferred() {
-    let context = context();
-    let stream = context.stream().unwrap();
-    let module = context.load_module(b"module").unwrap();
-    let function = module.get_function("kernel").unwrap();
-    let buffer = context.allocate::<u8>(8).unwrap();
-    stream
-        .launch(
-            &function,
-            LaunchConfig::one_dimensional(1, 1),
-            &[buffer.as_arg()],
-        )
-        .unwrap();
-    let completion = stream.record_event().unwrap();
-    mock::clear_calls();
-
-    buffer.free().unwrap();
-    assert!(!mock::calls().contains(&Operation::MemoryFree));
-    completion.synchronize().unwrap();
-    assert!(mock::calls().contains(&Operation::MemoryFree));
 }
 
 #[test]
@@ -441,7 +329,7 @@ fn submissions_record_no_events_and_events_are_reused() {
     assert_eq!(count(Operation::EventCreate), 1);
     assert_eq!(count(Operation::EventRecord), 3);
     assert_eq!(count(Operation::EventDestroy), 0);
-    stream.close().unwrap();
+    drop(stream);
     assert_eq!(count(Operation::EventDestroy), 1);
 }
 
@@ -622,28 +510,28 @@ fn explicit_release_errors_propagate() {
             Operation::MemoryFree => {
                 let buffer = context.allocate::<f32>(4).unwrap();
                 mock::fail_once(operation);
-                expect_driver_error(buffer.free(), expected);
+                expect_driver_error(buffer.allocation.release(), expected);
             }
             Operation::MemoryFreeHost => {
                 let buffer = context.allocate_pinned::<f32>(4).unwrap();
                 mock::fail_once(operation);
-                expect_driver_error(buffer.free(), expected);
+                expect_driver_error(buffer.allocation.release(), expected);
             }
             Operation::EventDestroy => {
                 let stream = context.stream().unwrap();
                 let event = stream.record_event().unwrap();
                 stream.synchronize().unwrap();
                 mock::fail_once(operation);
-                expect_driver_error(event.close(), expected);
+                expect_driver_error(event.inner.close(), expected);
             }
             Operation::StreamDestroy => {
                 let stream = context.stream().unwrap();
                 mock::fail_once(operation);
-                expect_driver_error(stream.close(), expected);
+                expect_driver_error(stream.inner.close(), expected);
             }
             Operation::ContextDestroy => {
                 mock::fail_once(operation);
-                expect_driver_error(context.close(), expected);
+                expect_driver_error(context.inner.close(), expected);
             }
             _ => unreachable!(),
         }
@@ -653,7 +541,6 @@ fn explicit_release_errors_propagate() {
 mod blas {
     use std::path::Path;
 
-    use super::super::blas::{StridedBytes, strided_intervals_overlap};
     use super::super::cublaslt::mock::{self as blas_mock, ALGORITHM, Call, HEURISTIC_WORKSPACE};
     use super::super::cublaslt::{self, CublasLt};
     use super::super::{Blas, Context, CudaError, DeviceBuffer, Stream};
@@ -886,458 +773,323 @@ mod blas {
         );
     }
 
+    /// `[x_offset, first_col, m, panel_n, k, output_n]` of one output-panel GEMM.
+    fn panel<'ctx>(
+        blas: &Blas<'ctx>,
+        stream: &Stream<'ctx>,
+        workspace: &DeviceBuffer<'ctx, u8>,
+        [x, w, y]: [&DeviceBuffer<'ctx, u16>; 3],
+        [x_offset, first_col, m, panel_n, k, output_n]: [u32; 6],
+    ) -> super::Result<()> {
+        blas.gemm_bf16_output_panel(
+            stream,
+            workspace,
+            x,
+            w,
+            y,
+            x_offset as usize,
+            first_col,
+            m,
+            panel_n,
+            k,
+            output_n,
+        )
+    }
+
+    fn expect_invalid_launch(result: super::Result<()>, expected: &str) {
+        assert!(
+            matches!(result, Err(CudaError::InvalidLaunch(text)) if text == expected),
+            "{result:?}"
+        );
+    }
+
     #[test]
-    fn strided_batched_gemm_sets_layout_attributes_and_reuses_plans_during_capture() {
+    fn output_panel_gemm_writes_full_stride_rows_and_reuses_its_plan_during_capture() {
         let context = context();
         let stream = context.stream().unwrap();
         let blas = blas(&context);
-        assert!(blas.supports_strided_batch());
-        let x = context.allocate::<u16>(48).unwrap();
-        let w = context.allocate::<u16>(68).unwrap();
-        let y = context.allocate::<u16>(30).unwrap();
-        let yf = context.allocate::<f32>(30).unwrap();
+        let x = context.allocate::<u16>(24).unwrap();
+        let w = context.allocate::<u16>(12).unwrap();
+        let y = context.allocate::<u16>(32).unwrap();
         let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
-
-        blas.preplan_bf16_strided_batched(WORKSPACE, 2, 3, 4, 3, 16, 16, 8)
-            .unwrap();
-        blas.preplan_bf16_to_f32_strided_batched(WORKSPACE, 2, 3, 4, 3, 0, 16, 8)
-            .unwrap();
-        let layouts = blas_mock::layouts();
-        let calls = blas_mock::calls();
-        let mut expected_layouts = layouts.iter();
-        let mut plans = 0;
-        for batch in calls.split_inclusive(|call| matches!(call, Call::Heuristic { .. })) {
-            if !matches!(batch.last(), Some(Call::Heuristic { .. })) {
-                break;
-            }
-            let strides = if plans == 0 {
-                [16_i64, 16, 8]
-            } else {
-                [0_i64, 16, 8]
-            };
-            let expected: Vec<_> = expected_layouts
-                .by_ref()
-                .take(3)
-                .zip(strides)
-                .flat_map(|(&layout, stride)| {
-                    [
-                        Call::LayoutSetAttribute {
-                            layout,
-                            attribute: 5,
-                            value: 3,
-                            bytes: 4,
-                        },
-                        Call::LayoutSetAttribute {
-                            layout,
-                            attribute: 6,
-                            value: stride,
-                            bytes: 8,
-                        },
-                    ]
-                })
-                .collect();
-            assert_eq!(
-                batch
-                    .iter()
-                    .filter(|c| matches!(c, Call::LayoutSetAttribute { .. }))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                expected
-            );
-            let output_type = if plans == 0 {
-                cublaslt::R_16BF
-            } else {
-                cublaslt::R_32F
-            };
-            assert!(batch.contains(&Call::LayoutCreate {
-                data_type: output_type,
-                rows: 3,
-                cols: 2,
-                ld: 3
-            }));
-            plans += 1;
-        }
-        assert_eq!(plans, 2);
         blas_mock::clear_calls();
-
-        stream
-            .begin_capture(super::super::CaptureMode::Global)
-            .unwrap();
-        assert!(matches!(
-            blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &x, &w, &y, 8, 8, 8, 2, 3, 4, 3, 24, 16, 8
-            ),
-            Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM needs a preplanned shape during stream capture"
-            ))
-        ));
-        blas.gemm_bf16_strided_batched(
-            &stream, &workspace, &x, &w, &y, 8, 8, 8, 2, 3, 4, 3, 16, 16, 8,
+        panel(
+            &blas,
+            &stream,
+            &workspace,
+            [&x, &w, &y],
+            [8, 8, 2, 3, 4, 16],
         )
         .unwrap();
-        blas.gemm_bf16_to_f32_strided_batched(
-            &stream, &workspace, &x, &w, &yf, 8, 8, 8, 2, 3, 4, 3, 0, 16, 8,
+
+        let layouts = blas_mock::layouts();
+        let mut expected = plan_calls(2, 3, 4);
+        expected[5] = Call::LayoutCreate {
+            data_type: cublaslt::R_16BF,
+            rows: 3,
+            cols: 2,
+            ld: 16,
+        };
+        let alignment = [5, 6, 7, 8].map(|attribute| Call::PreferenceSetAttribute {
+            attribute,
+            value: 16,
+        });
+        expected.splice(8..8, alignment);
+        let batch = layouts.iter().flat_map(|&layout| {
+            [(5, 1, 4), (6, 0, 8)].map(|(attribute, value, bytes)| Call::LayoutSetAttribute {
+                layout,
+                attribute,
+                value,
+                bytes,
+            })
+        });
+        expected.splice(6..6, batch);
+        let matmul = Call::Matmul {
+            a: w.raw_address(),
+            b: x.raw_address() + 16,
+            c: y.raw_address() + 16,
+            d: y.raw_address() + 16,
+            a_layout: layouts[0],
+            b_layout: layouts[1],
+            d_layout: layouts[2],
+            alpha: 1.0,
+            beta: 0.0,
+            algorithm: ALGORITHM,
+            workspace: workspace.raw_address(),
+            workspace_bytes: HEURISTIC_WORKSPACE,
+            stream: stream.raw_handle(),
+        };
+        expected.push(matmul.clone());
+        assert_eq!(blas_mock::calls(), expected);
+
+        blas_mock::clear_calls();
+        stream.begin_capture().unwrap();
+        let other = context.stream().unwrap();
+        for (stream, message) in [
+            (
+                &stream,
+                "strided-batched GEMM needs a preplanned shape during stream capture",
+            ),
+            (
+                &other,
+                "strided-batched GEMM cannot plan or replan during stream capture",
+            ),
+        ] {
+            expect_invalid_launch(
+                panel(&blas, stream, &workspace, [&x, &w, &y], [8, 8, 2, 2, 4, 16]),
+                message,
+            );
+        }
+        panel(
+            &blas,
+            &stream,
+            &workspace,
+            [&x, &w, &y],
+            [8, 8, 2, 3, 4, 16],
         )
         .unwrap();
         let _graph = stream.end_capture().unwrap();
-        let calls = blas_mock::calls();
-        assert_eq!(calls.len(), 2);
-        for (i, (call, output)) in calls
-            .iter()
-            .zip([y.raw_address() + 16, yf.raw_address() + 32])
-            .enumerate()
-        {
-            assert!(
-                matches!(call, Call::Matmul { a, b, c, d, a_layout, b_layout, d_layout, .. }
-                if *a == w.raw_address() + 16 && *b == x.raw_address() + 16
-                && *c == output && *d == output
-                && [*a_layout, *b_layout, *d_layout] == layouts[i * 3..i * 3 + 3])
-            );
-        }
-        assert_eq!(blas_mock::heuristics_during_capture(), 0);
+        assert_eq!(blas_mock::calls(), [matmul]);
 
+        blas_mock::clear_calls();
         drop(blas);
         let calls = blas_mock::calls();
-        assert_eq!(
-            calls.iter().filter(|c| **c == Call::LayoutDestroy).count(),
-            6
-        );
-        assert_eq!(calls.iter().filter(|c| **c == Call::DescDestroy).count(), 2);
+        assert_eq!(calls.len(), 5, "3 layouts, the descriptor and the handle");
         assert_eq!(calls.last(), Some(&Call::Destroy));
     }
 
     #[test]
-    fn strided_intervals_overlap_matches_brute_force() {
-        let mut regions = Vec::new();
-        for base in [0, 1, 5, 10, u64::MAX - 1, u64::MAX] {
-            for stride in [0, 1, 2, 3, 7, u64::MAX - 1, u64::MAX] {
-                for len in 1..=4 {
-                    for count in 0..=4 {
-                        regions.push(StridedBytes {
-                            base,
-                            stride,
-                            len,
-                            count,
-                        });
-                    }
-                }
-            }
-        }
-        let start = |region: StridedBytes, index| {
-            u128::from(region.base) + u128::from(region.stride) * u128::from(index)
-        };
-        for &a in &regions {
-            for &b in &regions {
-                let expected = (0..a.count).any(|i| {
-                    let a_start = start(a, i);
-                    (0..b.count).any(|j| {
-                        let b_start = start(b, j);
-                        a_start < b_start + u128::from(b.len)
-                            && b_start < a_start + u128::from(a.len)
-                    })
-                });
-                assert_eq!(strided_intervals_overlap(a, b), expected, "{a:?} vs {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn strided_batched_gemm_accepts_disjoint_interleaved_matrices() {
+    fn output_panel_gemm_rejects_bad_shapes_ranges_overlaps_and_alignment() {
         let context = context();
         let stream = context.stream().unwrap();
         let blas = blas(&context);
-        let shared = context.allocate::<u16>(32).unwrap();
-        let w = context.allocate::<u16>(64).unwrap();
+        let x = context.allocate::<u16>(8).unwrap();
+        let w = context.allocate::<u16>(12).unwrap();
+        let y = context.allocate::<u16>(27).unwrap();
+        let shared = context.allocate::<u16>(48).unwrap();
         let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
-        let gemm = |y_offset| {
-            blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &shared, &w, &shared, 0, 0, y_offset, 1, 8, 8, 2, 0, 16, 16,
-            )
-        };
-        gemm(8).unwrap();
-        assert!(matches!(
-            gemm(4),
-            Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM output overlaps input or weight buffer"
-            ))
-        ));
-        assert_eq!(blas_mock::matmul_algorithms().len(), 1);
-    }
-
-    #[test]
-    fn strided_batched_gemm_checks_unequal_strides_at_large_batch_count() {
-        const BATCHES: u32 = 1_000_000;
-        let context = context();
-        let stream = context.stream().unwrap();
-        let blas = blas(&context);
-        let shared = context.allocate::<u16>(48 * BATCHES as usize).unwrap();
-        let w = context.allocate::<u16>(64).unwrap();
-        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
-        let gemm = |y_offset| {
-            blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &shared, &w, &shared, 0, 0, y_offset, 1, 8, 8, BATCHES, 0, 32,
-                48,
-            )
-        };
-        gemm(8).unwrap();
-        assert!(matches!(
-            gemm(16),
-            Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM output overlaps input or weight buffer"
-            ))
-        ));
-        assert_eq!(blas_mock::matmul_algorithms().len(), 1);
-    }
-
-    #[test]
-    fn strided_batched_gemm_uses_disjoint_mock_allocations_by_default() {
-        let context = context();
-        let stream = context.stream().unwrap();
-        let blas = blas(&context);
-        let Buffers { x, w, y, workspace } = buffers(&context, 64, 8, 8);
-        blas.gemm_bf16_strided_batched(
-            &stream, &workspace, &x, &w, &y, 0, 0, 0, 64, 8, 8, 1, 0, 512, 512,
-        )
-        .unwrap();
-        assert_eq!(blas_mock::matmul_algorithms().len(), 1);
-    }
-
-    #[test]
-    fn strided_batched_gemm_rejects_overlapping_device_ranges() {
-        let context = context();
-        let stream = context.stream().unwrap();
-        let blas = blas(&context);
-        let shared = context.allocate::<u16>(3 * 16384).unwrap();
-        let other = context.allocate::<u16>(2 * 16384).unwrap();
-        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
+        let run = |buffers, shape| panel(&blas, &stream, &workspace, buffers, shape);
         blas_mock::clear_calls();
-        assert!(matches!(
-            blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &shared, &other, &shared, 0, 0, 16384, 128, 128, 128, 2,
-                16384, 16384, 16384,
-            ),
-            Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM output overlaps input or weight buffer"
-            ))
-        ));
-        let x = context.allocate::<u16>(16).unwrap();
-        let w = context.allocate::<u16>(64).unwrap();
-        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
-        assert!(matches!(
-            blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &x, &w, &w, 0, 0, 0, 1, 8, 8, 2, 0, 8, 8,
-            ),
-            Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM output overlaps input or weight buffer"
-            ))
-        ));
+        for shape in [[0, 8, 2, 9, 4, 16], [0, u32::MAX, 2, 1, 4, 16]] {
+            expect_invalid_launch(
+                run([&x, &w, &y], shape),
+                "GEMM panel exceeds output row width",
+            );
+        }
+        for shape in [
+            [0, 8, 0, 3, 4, 16],
+            [0, 8, 2, 0, 4, 16],
+            [0, 8, 2, 3, 0, 16],
+        ] {
+            expect_invalid_launch(
+                run([&x, &w, &y], shape),
+                "batched GEMM dimensions and batch count must be nonzero",
+            );
+        }
+        for (shape, name, need, len) in [
+            ([8, 8, 2, 3, 4, 16], "batched GEMM input", 16, 8),
+            ([0, 8, 2, 4, 4, 16], "batched GEMM weight", 16, 12),
+            ([0, 8, 2, 3, 4, 17], "batched GEMM output", 28, 27),
+        ] {
+            assert!(matches!(run([&x, &w, &y], shape),
+                Err(CudaError::InvalidLength { what, expected, actual }) if (what, expected, actual) == (name, need, len)));
+        }
+        // The output range includes the gaps between its rows, so an input inside a gap overlaps.
+        for (buffers, x_offset) in [([&shared, &w, &shared], 16), ([&x, &shared, &shared], 0)] {
+            expect_invalid_launch(
+                run(buffers, [x_offset, 8, 2, 3, 4, 16]),
+                "strided-batched GEMM output overlaps input or weight buffer",
+            );
+        }
+        for shape in [[1, 8, 1, 3, 4, 16], [0, 1, 2, 3, 4, 16]] {
+            expect_invalid_launch(
+                run([&x, &w, &y], shape),
+                "strided-batched GEMM device addresses must be 16-byte aligned",
+            );
+        }
         assert!(blas_mock::calls().is_empty());
+        // An input that ends where the output starts does not overlap.
+        run([&shared, &w, &shared], [0, 8, 2, 3, 4, 16]).unwrap();
+    }
 
+    #[test]
+    fn output_panel_gemm_checks_the_workspace_and_replans_when_it_shrinks() {
+        let context = context();
+        let stream = context.stream().unwrap();
+        let blas = blas(&context);
+        let x = context.allocate::<u16>(8).unwrap();
+        let w = context.allocate::<u16>(8).unwrap();
+        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
+        // An output that starts 4096 bytes into the workspace allocation, right after the plan's bytes.
         let y = DeviceBuffer::<u16> {
             address: workspace.raw_address(),
             allocation: workspace.allocation.clone(),
-            len: workspace.byte_len() / size_of::<u16>(),
+            len: WORKSPACE / size_of::<u16>(),
             brand: std::marker::PhantomData,
             element: std::marker::PhantomData,
         };
-        blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 2, 0, 8, 8)
-            .unwrap();
-        blas_mock::clear_calls();
-        let gemm = |y_offset| {
-            blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &x, &w, &y, 0, 0, y_offset, 1, 8, 8, 2, 0, 8, 8,
-            )
-        };
-        gemm(2048).unwrap();
-        assert!(matches!(
-            blas_mock::calls().as_slice(),
-            [Call::Matmul {
-                workspace_bytes: 4096,
-                ..
-            }]
-        ));
-        blas_mock::clear_calls();
-        assert!(matches!(
-            gemm(2040),
-            Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM workspace overlaps a matrix buffer"
-            ))
-        ));
-        assert!(blas_mock::calls().is_empty());
-    }
-
-    #[test]
-    fn strided_batched_gemm_uses_16_byte_alignment() {
-        let context = context();
-        let stream = context.stream().unwrap();
-        let blas = blas(&context);
-        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
-        let y = context.allocate::<u16>(128).unwrap();
-        let x = context.allocate::<u16>(2 * 4608 + 1).unwrap();
-        let w = context.allocate::<u16>(2 * 64 * 4608).unwrap();
-        let down = |x_offset| {
-            blas.gemm_bf16_strided_batched(
+        let run = |workspace, first_col| {
+            panel(
+                &blas,
                 &stream,
-                &workspace,
-                &x,
-                &w,
-                &y,
-                x_offset,
-                0,
-                0,
-                1,
-                64,
-                4608,
-                2,
-                64 * 4608,
-                4608,
-                64,
+                workspace,
+                [&x, &w, &y],
+                [0, first_col, 1, 1, 8, 4096],
             )
         };
+        run(&workspace, 2048).unwrap();
         blas_mock::clear_calls();
-        down(0).unwrap();
-        let calls = blas_mock::calls();
-        let before_heuristic = calls
-            .iter()
-            .take_while(|call| !matches!(call, Call::Heuristic { .. }));
-        assert_eq!(
-            before_heuristic
-                .filter_map(|call| match call {
-                    Call::PreferenceSetAttribute { attribute, value }
-                        if (5..=8).contains(attribute) =>
-                    {
-                        Some((*attribute, *value))
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            [(5, 16), (6, 16), (7, 16), (8, 16)],
+        expect_invalid_launch(
+            run(&workspace, 2040),
+            "strided-batched GEMM workspace overlaps a matrix buffer",
         );
-        assert_eq!(blas_mock::matmul_algorithms().len(), 1);
-
-        blas_mock::clear_calls();
-        assert!(matches!(down(1), Err(CudaError::InvalidLaunch(_))));
-        assert!(matches!(
-            blas.preplan_bf16_strided_batched(16, 1, 3, 8, 2, 24, 8, 3),
-            Err(CudaError::InvalidLaunch(_))
-        ));
-        assert!(matches!(
-            blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &x, &w, &y, 0, 0, 0, 1, 3, 8, 2, 24, 8, 3,
-            ),
-            Err(CudaError::InvalidLaunch(_))
-        ));
-        assert!(matches!(
-            blas.preplan_bf16_to_f32_strided_batched(16, 1, 2, 8, 2, 16, 8, 2),
-            Err(CudaError::InvalidLaunch(_))
-        ));
+        let unaligned = workspace.view(16, 8192).unwrap();
+        expect_invalid_launch(
+            run(&unaligned, 0),
+            "strided-batched GEMM workspace address must be 256-byte aligned",
+        );
         assert!(blas_mock::calls().is_empty());
-    }
 
-    #[test]
-    fn strided_batched_gemm_aligns_only_workspace_used_by_the_plan() {
-        let context = context();
-        let stream = context.stream().unwrap();
-        let blas = blas(&context);
-        let Buffers { x, w, y, workspace } = buffers(&context, 1, 8, 8);
-        let workspace = workspace.view(16, WORKSPACE - 16).unwrap();
-        assert_ne!(workspace.raw_address() % 256, 0);
-        let gemm = |stride_x| {
-            blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &x, &w, &y, 0, 0, 0, 1, 8, 8, 1, 0, stride_x, 8,
-            )
-        };
-        blas.preplan_bf16_strided_batched(workspace.byte_len(), 1, 8, 8, 1, 0, 8, 8)
-            .unwrap();
-        blas_mock::clear_calls();
+        // The cached plan needs 4096 bytes. A smaller workspace replans, and fails if no plan fits.
+        let small = context.allocate::<u8>(16).unwrap();
         assert!(matches!(
-            gemm(8),
-            Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM workspace address must be 256-byte aligned"
-            ))
+            run(&small, 0),
+            Err(CudaError::InvalidLength {
+                what: "cuBLASLt workspace",
+                expected: HEURISTIC_WORKSPACE,
+                actual: 16,
+            })
         ));
-        assert!(blas_mock::calls().is_empty());
+        // A plan without a workspace passes null and needs no alignment.
         blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 0)]);
-        blas.preplan_bf16_strided_batched(workspace.byte_len(), 1, 8, 8, 1, 0, 0, 8)
-            .unwrap();
         blas_mock::clear_calls();
-        gemm(0).unwrap();
+        run(&small, 0).unwrap();
+        let calls = blas_mock::calls();
         assert!(matches!(
-            blas_mock::calls().as_slice(),
-            [Call::Matmul {
+            calls.last(),
+            Some(Call::Matmul {
+                algorithm: 0xA1,
                 workspace: 0,
                 workspace_bytes: 0,
                 ..
-            }]
+            })
         ));
+        assert!(
+            calls.contains(&Call::DescDestroy),
+            "the replaced plan is freed"
+        );
+        blas_mock::clear_calls();
+        run(&unaligned, 0).unwrap();
+        assert_eq!(blas_mock::calls().len(), 1);
     }
 
     #[test]
-    fn explicit_strided_batched_preplan_preserves_cached_plans_during_capture() {
+    fn output_panel_gemm_needs_the_layout_api_and_frees_a_partial_plan() {
         let context = context();
         let stream = context.stream().unwrap();
         let blas = blas(&context);
-        let bf16 = |limit| blas.preplan_bf16_strided_batched(limit, 1, 8, 8, 2, 0, 8, 8);
-        let f32 = |limit| blas.preplan_bf16_to_f32_strided_batched(limit, 1, 8, 8, 2, 0, 8, 8);
-        bf16(WORKSPACE).unwrap();
-        f32(WORKSPACE).unwrap();
-        blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 16)]);
+        let Buffers { x, w, y, workspace } = buffers(&context, 2, 16, 8);
+        let shape = [0, 0, 2, 8, 8, 16];
+        blas_mock::fail_once(blas_mock::Operation::LayoutSetAttribute);
         blas_mock::clear_calls();
-
-        for mode in [super::CaptureMode::Global, super::CaptureMode::ThreadLocal] {
-            stream.begin_capture(mode).unwrap();
-            for result in [bf16(16), f32(16)] {
-                assert!(matches!(
-                    result,
-                    Err(CudaError::InvalidLaunch(
-                        "strided-batched GEMM cannot plan or replan during stream capture"
-                    ))
-                ));
-            }
-            bf16(WORKSPACE).unwrap();
-            f32(WORKSPACE).unwrap();
-            let _graph = stream.end_capture().unwrap();
-            assert!(blas_mock::calls().is_empty());
-        }
-        bf16(16).unwrap();
-        f32(16).unwrap();
+        expect_blas_error(
+            panel(&blas, &stream, &workspace, [&x, &w, &y], shape),
+            "cublasLtMatrixLayoutSetAttribute",
+            7,
+        );
         let calls = blas_mock::calls();
-        assert_eq!(calls.iter().filter(|c| **c == Call::DescDestroy).count(), 2);
+        assert_eq!(
+            calls[calls.len() - 4..],
+            [
+                Call::LayoutDestroy,
+                Call::LayoutDestroy,
+                Call::LayoutDestroy,
+                Call::DescDestroy,
+            ]
+        );
+        assert!(!calls.iter().any(|c| matches!(c, Call::Heuristic { .. })));
+
+        let unavailable =
+            Blas::with_library(&context, blas_mock::library_without_layout_api()).unwrap();
+        blas_mock::clear_calls();
+        expect_invalid_launch(
+            panel(&unavailable, &stream, &workspace, [&x, &w, &y], shape),
+            "strided-batched GEMM requires cublasLtMatrixLayoutSetAttribute",
+        );
+        assert!(blas_mock::calls().is_empty());
+        gemm(
+            &unavailable,
+            &stream,
+            &Buffers { x, w, y, workspace },
+            [2, 16, 8],
+        )
+        .unwrap();
     }
 
     #[test]
     fn failed_end_capture_or_capturing_close_retains_planning_guard_until_capture_stops() {
+        let guard = "cuBLASLt GEMM cannot plan during stream capture";
         // Case 1: failed StreamEndCapture where stream remains Active keeps the guard engaged.
         {
             let context = context();
             let stream = context.stream().unwrap();
             let blas = blas(&context);
-            blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 2, 0, 8, 8)
-                .unwrap();
-            blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 16)]);
+            let buffers = buffers(&context, 1, 8, 8);
             blas_mock::clear_calls();
 
-            stream
-                .begin_capture(super::CaptureMode::ThreadLocal)
-                .unwrap();
+            stream.begin_capture().unwrap();
             mock::fail_once_with(Operation::StreamEndCapture, 1);
             assert!(stream.end_capture().is_err());
             assert_eq!(
                 stream.capture_status().unwrap(),
                 super::CaptureStatus::Active
             );
-            assert!(matches!(
-                blas.preplan_bf16_strided_batched(16, 1, 8, 8, 2, 0, 8, 8),
-                Err(CudaError::InvalidLaunch(
-                    "strided-batched GEMM cannot plan or replan during stream capture"
-                ))
-            ));
+            expect_invalid_launch(gemm(&blas, &stream, &buffers, [1, 8, 8]), guard);
             assert!(blas_mock::calls().is_empty());
 
-            // Once capture actually ends, replanning is permitted again.
+            // Once capture actually ends, planning is permitted again.
             let _graph = stream.end_capture().unwrap();
-            blas.preplan_bf16_strided_batched(16, 1, 8, 8, 2, 0, 8, 8)
-                .unwrap();
+            gemm(&blas, &stream, &buffers, [1, 8, 8]).unwrap();
         }
 
         // Case 2: closing a capturing stream ends capture BEFORE synchronizing; if ending capture
@@ -1346,15 +1098,13 @@ mod blas {
             let context = context();
             let stream = context.stream().unwrap();
             let blas = blas(&context);
-            blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 2, 0, 8, 8)
-                .unwrap();
-            blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 16)]);
-            blas_mock::clear_calls();
+            let buffers = buffers(&context, 1, 8, 8);
 
-            stream.begin_capture(super::CaptureMode::Relaxed).unwrap();
+            let capturing = context.stream().unwrap();
+            capturing.begin_capture().unwrap();
             mock::fail_once_with(Operation::StreamSynchronize, 900);
             mock::clear_calls();
-            assert!(stream.close().is_err());
+            drop(capturing);
             let close_calls = mock::calls();
             assert_eq!(
                 close_calls
@@ -1373,23 +1123,16 @@ mod blas {
                     Operation::StreamSynchronize,
                 ]
             );
-            // Capture genuinely ended before StreamSynchronize failed, so preplan is now safe.
-            blas.preplan_bf16_strided_batched(16, 1, 8, 8, 2, 0, 8, 8)
-                .unwrap();
+            // Capture genuinely ended before StreamSynchronize failed, so planning is now safe.
+            gemm(&blas, &stream, &buffers, [1, 8, 8]).unwrap();
 
             // Now fail StreamEndCapture on close so the stream stays actively capturing:
-            let stream2 = context.stream().unwrap();
-            blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA2, 0)]);
+            let capturing = context.stream().unwrap();
             blas_mock::clear_calls();
-            stream2.begin_capture(super::CaptureMode::Relaxed).unwrap();
+            capturing.begin_capture().unwrap();
             mock::fail_once_with(Operation::StreamEndCapture, 1);
-            assert!(stream2.close().is_err());
-            assert!(matches!(
-                blas.preplan_bf16_strided_batched(0, 1, 8, 8, 2, 0, 8, 8),
-                Err(CudaError::InvalidLaunch(
-                    "strided-batched GEMM cannot plan or replan during stream capture"
-                ))
-            ));
+            drop(capturing);
+            expect_invalid_launch(gemm(&blas, &stream, &buffers, [1, 8, 4]), guard);
             assert!(blas_mock::calls().is_empty());
         }
     }
@@ -1404,153 +1147,7 @@ mod blas {
         mock::set_next_handle_for_test(((1_usize << 32) - 0x1000) / 0x100 - 1);
         let stream_b = ctx_b.stream().unwrap();
         assert_eq!(stream_b.inner.handle.get() as u64, buf_a.raw_address());
-        buf_a.free().unwrap();
-    }
-
-    #[test]
-    fn strided_batched_preplan_replaces_cached_plan_only_when_a_tighter_plan_fits() {
-        let context = context();
-        let blas = blas(&context);
-        let preplan = |limit| blas.preplan_bf16_to_f32_strided_batched(limit, 1, 8, 8, 2, 0, 8, 8);
-        preplan(WORKSPACE).unwrap();
-        blas_mock::clear_calls();
-        assert!(matches!(
-            preplan(1),
-            Err(CudaError::InvalidLength {
-                what: "cuBLASLt workspace",
-                expected: HEURISTIC_WORKSPACE,
-                actual: 1,
-            })
-        ));
-        assert!(blas_mock::calls().contains(&Call::Heuristic { requested: 1 }));
-        blas_mock::clear_calls();
-        preplan(WORKSPACE).unwrap();
-        assert!(blas_mock::calls().is_empty());
-
-        blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 1)]);
-        preplan(1).unwrap();
-        let calls = blas_mock::calls();
-        assert_eq!(calls.iter().filter(|c| **c == Call::DescDestroy).count(), 1);
-        assert_eq!(
-            calls.iter().filter(|c| **c == Call::LayoutDestroy).count(),
-            3
-        );
-        blas_mock::clear_calls();
-        preplan(1).unwrap();
-        assert!(blas_mock::calls().is_empty());
-    }
-
-    #[test]
-    fn strided_batched_gemm_replans_for_smaller_workspace_outside_capture() {
-        let context = context();
-        let stream = context.stream().unwrap();
-        let blas = blas(&context);
-        let x = context.allocate::<u16>(16).unwrap();
-        let w = context.allocate::<u16>(64).unwrap();
-        let y = context.allocate::<u16>(16).unwrap();
-        let workspace = context.allocate::<u8>(16).unwrap();
-        let gemm = || {
-            blas.gemm_bf16_strided_batched(
-                &stream, &workspace, &x, &w, &y, 0, 0, 0, 1, 8, 8, 2, 0, 8, 8,
-            )
-        };
-        blas.preplan_bf16_strided_batched(WORKSPACE, 1, 8, 8, 2, 0, 8, 8)
-            .unwrap();
-        blas_mock::set_heuristic_results(vec![blas_mock::MockHeuristicResult::valid(0xA1, 16)]);
-        blas_mock::clear_calls();
-        stream
-            .begin_capture(super::super::CaptureMode::Global)
-            .unwrap();
-        assert!(matches!(gemm(), Err(CudaError::InvalidLaunch(_))));
-        let _graph = stream.end_capture().unwrap();
-        assert!(blas_mock::calls().is_empty());
-
-        gemm().unwrap();
-        assert!(blas_mock::calls().contains(&Call::DescDestroy));
-        assert_eq!(
-            blas_mock::matmul_algorithms(),
-            [[0xA1, 0, 0, 0, 0, 0, 0, 0]]
-        );
-    }
-
-    #[test]
-    fn strided_batched_gemm_rejects_invalid_shapes_ranges_and_missing_api() {
-        let context = context();
-        let stream = context.stream().unwrap();
-        let blas = blas(&context);
-        let x = context.allocate::<u16>(48).unwrap();
-        let w = context.allocate::<u16>(52).unwrap();
-        let y = context.allocate::<f32>(24).unwrap();
-        let workspace = context.allocate::<u8>(WORKSPACE).unwrap();
-        let gemm = |offsets: [usize; 3], [m, n, k, batches]: [u32; 4], [sw, sx, sy]: [i64; 3]| {
-            blas.gemm_bf16_to_f32_strided_batched(
-                &stream, &workspace, &x, &w, &y, offsets[0], offsets[1], offsets[2], m, n, k,
-                batches, sw, sx, sy,
-            )
-        };
-        blas_mock::clear_calls();
-        for (shape, strides) in [
-            ([0, 3, 4, 3], [16, 16, 8]),
-            ([2, 0, 4, 3], [16, 16, 8]),
-            ([2, 3, 0, 3], [16, 16, 8]),
-            ([2, 3, 4, 0], [16, 16, 8]),
-            ([2, 3, 4, u32::MAX], [16, 16, 8]),
-            ([2, 3, 4, 3], [-1, 16, 8]),
-            ([2, 3, 4, 3], [16, -1, 8]),
-            ([2, 3, 4, 3], [16, 16, -1]),
-            ([2, 3, 4, 3], [16, 16, 4]),
-            ([2, 3, 4, 3], [15, 16, 8]),
-            ([2, 3, 4, 3], [16, 15, 8]),
-        ] {
-            assert!(matches!(
-                gemm([0; 3], shape, strides),
-                Err(CudaError::InvalidLaunch(_))
-            ));
-        }
-        for (offsets, name, need, len) in [
-            ([9, 0, 0], "batched GEMM input", 49, 48),
-            ([0, 9, 0], "batched GEMM weight", 53, 52),
-            ([0, 0, 3], "batched GEMM output", 25, 24),
-        ] {
-            assert!(matches!(gemm(offsets, [2, 3, 4, 3], [16, 16, 8]),
-                Err(CudaError::InvalidLength { what, expected, actual }) if (what, expected, actual) == (name, need, len)));
-        }
-        assert!(matches!(
-            gemm([usize::MAX, 0, 0], [2, 3, 4, 3], [16, 16, 8]),
-            Err(CudaError::SizeOverflow(_))
-        ));
-        assert!(matches!(
-            gemm([0; 3], [2, 3, 4, 4], [16, i64::MAX - 7, 8]),
-            Err(CudaError::SizeOverflow(_))
-        ));
-        assert!(blas_mock::calls().is_empty());
-
-        let unavailable =
-            Blas::with_library(&context, blas_mock::library_without_layout_api()).unwrap();
-        assert!(!unavailable.supports_strided_batch());
-        blas_mock::clear_calls();
-        assert!(matches!(
-            unavailable.preplan_bf16_strided_batched(WORKSPACE, 2, 3, 4, 3, 16, 16, 8),
-            Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM requires cublasLtMatrixLayoutSetAttribute"
-            ))
-        ));
-        assert!(blas_mock::calls().is_empty());
-        unavailable.preplan_bf16(WORKSPACE, 2, 3, 4).unwrap();
-
-        blas_mock::clear_calls();
-        blas_mock::fail_once(blas_mock::Operation::LayoutSetAttribute);
-        let failed = blas.preplan_bf16_to_f32_strided_batched(WORKSPACE, 2, 3, 4, 3, 16, 16, 8);
-        expect_blas_error(failed, "cublasLtMatrixLayoutSetAttribute", 7);
-        let calls = blas_mock::calls();
-        assert_eq!(
-            calls.iter().filter(|c| **c == Call::LayoutDestroy).count(),
-            3
-        );
-        assert!(calls.contains(&Call::DescDestroy));
-        assert!(!calls.iter().any(|c| matches!(c, Call::Heuristic { .. })));
-        blas.preplan_bf16_to_f32_strided_batched(WORKSPACE, 2, 3, 4, 3, 16, 16, 8)
-            .unwrap();
+        buf_a.allocation.release().unwrap();
     }
 
     #[test]
@@ -1621,24 +1218,6 @@ mod blas {
         let aux = context.stream().unwrap();
         let fork = context.sync_event().unwrap();
         let join = context.sync_event().unwrap();
-
-        // Standard Event + wait_event records and waits in stream_log.
-        mock::clear_stream_log();
-        let ev = main.record_event().unwrap();
-        aux.wait_event(&ev).unwrap();
-        assert_eq!(
-            mock::stream_log(),
-            [
-                mock::StreamOp::Record {
-                    stream: main.raw_handle(),
-                    event: ev.raw_handle(),
-                },
-                mock::StreamOp::Wait {
-                    stream: aux.raw_handle(),
-                    event: ev.raw_handle(),
-                },
-            ]
-        );
 
         // SyncEvent fork + work on aux + join_stream transfers pending buffers to main.
         mock::clear_stream_log();
@@ -1904,11 +1483,6 @@ mod blas {
                 .iter()
                 .all(|&v| v == cublaslt::REDUCTION_SCHEME_COMPUTE_TYPE)
         );
-        assert!(
-            !reduction_values
-                .iter()
-                .any(|&v| v == cublaslt::REDUCTION_SCHEME_INPLACE)
-        );
 
         // Huge N (>= 65536) caps heuristic request to 8, sets FP32 reduction mask, and skips split-K generation.
         let huge_x = context.allocate::<u16>(2560).unwrap();
@@ -1964,15 +1538,8 @@ mod blas {
             blas.autotune_shape(&stream, &workspace, &shared, &shared, &distinct, 4, 4, 4),
             Err(CudaError::InvalidLaunch(_))
         ));
-        let f32_out = context.allocate::<f32>(64).unwrap();
-        assert!(matches!(
-            blas.autotune_shape_f32(&stream, &workspace, &shared, &shared, &f32_out, 4, 4, 4),
-            Err(CudaError::InvalidLaunch(_))
-        ));
 
-        stream
-            .begin_capture(super::CaptureMode::ThreadLocal)
-            .unwrap();
+        stream.begin_capture().unwrap();
         assert!(matches!(
             blas.autotune_shape(&stream, &workspace, &other, &shared, &distinct, 4, 4, 4),
             Err(CudaError::InvalidLaunch(_))
@@ -2146,10 +1713,6 @@ mod blas {
         blas_mock::reset();
         blas_mock::set_version(blas_mock::MOCK_VERSION + 100);
         let mut blas_ver_mismatch = Blas::with_library(&context, blas_mock::library()).unwrap();
-        assert_eq!(
-            blas_ver_mismatch.cublaslt_version(),
-            (blas_mock::MOCK_VERSION + 100) as u64
-        );
         let report_ver = blas_ver_mismatch.load_tuning(&exported, WORKSPACE).unwrap();
         assert_eq!(report_ver.loaded, 0);
         assert_eq!(report_ver.skipped_metadata, 1);
@@ -2158,7 +1721,6 @@ mod blas {
         // (including entries with cublaslt_version == 0).
         let mut blas_no_ver =
             Blas::with_library(&context, blas_mock::library_without_version_api()).unwrap();
-        assert_eq!(blas_no_ver.cublaslt_version(), 0);
         let report_no_ver = blas_no_ver.load_tuning(&exported, WORKSPACE).unwrap();
         assert_eq!(report_no_ver.loaded, 0);
         assert_eq!(report_no_ver.skipped_metadata, 1);
@@ -2207,166 +1769,6 @@ mod blas {
         let report_no_check = blas_no_check.load_tuning(&exported, WORKSPACE).unwrap();
         assert_eq!(report_no_check.loaded, 0);
         assert_eq!(report_no_check.skipped_check, 1);
-    }
-
-    #[test]
-    fn gemm_s8_s32_plan_layout_alignment_workspace_and_bf16_isolation() {
-        let context = context();
-        let stream = context.stream().unwrap();
-        let blas = blas(&context);
-        let ws = context.allocate::<u8>(WORKSPACE).unwrap();
-        let x = context.allocate::<i8>(512 * 256 + 16).unwrap();
-        let w = context.allocate::<i8>(128 * 256 + 16).unwrap();
-        let y = context.allocate::<i32>(512 * 128 + 16).unwrap();
-
-        // 1. Dimension validation: M>0 (any integer), K%4==0, N%4==0.
-        assert!(matches!(
-            blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 0, 128, 256),
-            Err(CudaError::InvalidLaunch(_))
-        ));
-        assert!(matches!(
-            blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 17, 126, 256),
-            Err(CudaError::InvalidLaunch(_))
-        ));
-        assert!(matches!(
-            blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 17, 128, 254),
-            Err(CudaError::InvalidLaunch(_))
-        ));
-        // 2. Pointer alignment: < 4-byte aligned rejected; 4-byte allowed; 16-byte preferred.
-        assert!(matches!(
-            blas.gemm_s8_s32_with_offsets(&stream, &ws, &x, &w, &y, [1, 0, 0], 17, 128, 256),
-            Err(CudaError::InvalidLaunch(_))
-        ));
-
-        // 3. 16-byte aligned dispatch with odd M=17 verifies exact COL descriptors and host i32 alpha=1, beta=0.
-        blas_mock::clear_calls();
-        blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 17, 128, 256)
-            .unwrap();
-        let calls = blas_mock::calls();
-        assert!(calls.contains(&Call::DescCreate {
-            compute: cublaslt::COMPUTE_32I,
-            scale: cublaslt::R_32I,
-        }));
-        assert!(calls.contains(&Call::DescSetAttribute {
-            attribute: cublaslt::DESC_TRANSA,
-            value: cublaslt::OP_T,
-        }));
-        assert!(calls.contains(&Call::DescSetAttribute {
-            attribute: cublaslt::DESC_TRANSB,
-            value: cublaslt::OP_N,
-        }));
-        assert!(calls.contains(&Call::LayoutCreate {
-            data_type: cublaslt::R_8I,
-            rows: 256,
-            cols: 128,
-            ld: 256,
-        }));
-        assert!(calls.contains(&Call::LayoutCreate {
-            data_type: cublaslt::R_8I,
-            rows: 256,
-            cols: 17,
-            ld: 256,
-        }));
-        assert!(calls.contains(&Call::LayoutCreate {
-            data_type: cublaslt::R_32I,
-            rows: 128,
-            cols: 17,
-            ld: 128,
-        }));
-        assert!(calls.contains(&Call::PreferenceSetAttribute {
-            attribute: cublaslt::PREF_MIN_ALIGNMENT_A_BYTES,
-            value: 16,
-        }));
-        assert!(calls.contains(&Call::PreferenceSetAttribute {
-            attribute: cublaslt::PREF_MIN_ALIGNMENT_D_BYTES,
-            value: 16,
-        }));
-        let int8_matmuls: Vec<_> = calls
-            .iter()
-            .filter(|call| matches!(call, Call::MatmulInt8 { .. }))
-            .collect();
-        assert_eq!(int8_matmuls.len(), 1);
-        assert!(matches!(
-            int8_matmuls[0],
-            Call::MatmulInt8 {
-                a,
-                b,
-                c,
-                d,
-                alpha: 1,
-                beta: 0,
-                workspace,
-                workspace_bytes,
-                stream: st,
-                ..
-            } if *a == w.raw_address()
-                && *b == x.raw_address()
-                && *c == y.raw_address()
-                && *d == y.raw_address()
-                && *workspace == ws.raw_address()
-                && *workspace % 256 == 0
-                && *workspace_bytes == blas_mock::HEURISTIC_WORKSPACE
-                && *st == stream.raw_handle()
-        ));
-
-        // 4. 4-byte aligned (not 16-byte aligned) offset selects a separate 4-byte-aligned plan.
-        blas_mock::clear_calls();
-        blas.gemm_s8_s32_with_offsets(&stream, &ws, &x, &w, &y, [4, 0, 0], 17, 128, 256)
-            .unwrap();
-        let align4_calls = blas_mock::calls();
-        assert!(align4_calls.contains(&Call::PreferenceSetAttribute {
-            attribute: cublaslt::PREF_MIN_ALIGNMENT_B_BYTES,
-            value: 4,
-        }));
-        assert!(blas.has_s8_s32_plan(17, 128, 256, 16));
-        assert!(blas.has_s8_s32_plan(17, 128, 256, 4));
-        assert_eq!(blas.cached_s8_s32_plan_count(), 2);
-
-        // 5. Strictly isolated from BF16 plans and BF16 tuning JSON export.
-        assert_eq!(blas.cached_plan_count(), 0);
-        assert!(blas.export_tuning().entries.is_empty());
-
-        // 6. Undersized workspace rejected; stream capture rejects uncached plan creation.
-        let tiny_ws = context.allocate::<u8>(256).unwrap();
-        assert!(matches!(
-            blas.gemm_s8_s32(&stream, &tiny_ws, &x, &w, &y, 512, 128, 256),
-            Err(CudaError::InvalidLength {
-                what: "cuBLASLt workspace",
-                ..
-            })
-        ));
-        stream
-            .begin_capture(crate::cuda::CaptureMode::ThreadLocal)
-            .unwrap();
-        assert!(matches!(
-            blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 512, 128, 256),
-            Err(CudaError::InvalidLaunch(_))
-        ));
-        // Cached plan succeeds during capture without querying heuristics.
-        let before = blas_mock::heuristics_during_capture();
-        blas.gemm_s8_s32(&stream, &ws, &x, &w, &y, 17, 128, 256)
-            .unwrap();
-        assert_eq!(blas_mock::heuristics_during_capture(), before);
-        let _graph = stream.end_capture().unwrap();
-
-        // 7. Dropping Blas destroys every INT8 plan cleanly.
-        blas_mock::clear_calls();
-        drop(blas);
-        let drop_calls = blas_mock::calls();
-        assert_eq!(
-            drop_calls
-                .iter()
-                .filter(|c| matches!(c, Call::DescDestroy))
-                .count(),
-            2
-        );
-        assert_eq!(
-            drop_calls
-                .iter()
-                .filter(|c| matches!(c, Call::LayoutDestroy))
-                .count(),
-            6
-        );
     }
 
     #[test]

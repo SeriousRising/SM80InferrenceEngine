@@ -7,19 +7,18 @@
 //! (`ngram_embedding.py:406-417`).
 
 use std::collections::VecDeque;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::execution_package::{DType, ValidatedPackage};
+use crate::execution_package::DType;
 use crate::executor::e1::f32_to_bf16;
 use crate::host_tensors::{HostTensorRef, HostTensors, prefetch_mapped, touch_mapped};
 use crate::reference::{decode_bf16, decode_fp8_e4m3};
 
 /// Minimum token count before [`PleGatherPool::stage_embed_and_ple_parallel`] wakes helper
-/// threads: `c1` (`1..=8` tokens, up to `--mtp-c1-drafts 7` verify `M=8`) stays 100% inline on
+/// threads: `c1` (`1..=8` tokens, up to a verify of `M=8`) stays 100% inline on
 /// the calling thread with zero condvar wakeups, while `c2+` decode (`>= 10` tokens) and prefill
 /// chunks run in one single-wake dispatch.
 pub const PARALLEL_TOKEN_THRESHOLD: usize = 9;
@@ -40,11 +39,6 @@ pub fn default_gather_threads() -> usize {
         .map_or(4, usize::from)
         .div_euclid(2)
         .clamp(2, 8)
-}
-
-/// Default background prefetch worker count (strictly capped at [`MAX_PREFETCH_THREADS`] = 2).
-pub fn default_prefetch_threads() -> usize {
-    MAX_PREFETCH_THREADS
 }
 
 /// Copies one BF16 embedding row (`hidden_size` values, little-endian in `table`) into `target`,
@@ -95,65 +89,49 @@ pub fn embed_token_row(table: &[u8], id: i64, hidden_size: usize, target: &mut [
     }
 }
 
+/// The bytes of row `id`, or None when it lies outside the table.
+#[inline]
+fn table_row(table: &[u8], id: i64, row_bytes: usize) -> Option<&[u8]> {
+    let start = usize::try_from(id).ok()?.checked_mul(row_bytes)?;
+    table.get(start..start.checked_add(row_bytes)?)
+}
+
+/// Prefetches one cache line every `stride` bytes.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn prefetch_slice_l1(bytes: &[u8]) {
-    const CACHE_LINE: usize = 64;
-    let len = bytes.len();
-    let ptr = bytes.as_ptr();
-    let mut offset = 0;
-    while offset < len {
-        // SAFETY: `offset < len`, so `ptr.add(offset)` is strictly inside the live `bytes`
-        // slice; `_mm_prefetch` is a non-faulting hint.
+fn prefetch_l1(bytes: &[u8], stride: usize) {
+    for offset in (0..bytes.len()).step_by(stride) {
+        // SAFETY: `offset < bytes.len()`, so the pointer is strictly inside the live slice;
+        // `_mm_prefetch` is a non-faulting hint.
         unsafe {
             core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                ptr.add(offset).cast::<i8>(),
+                bytes.as_ptr().add(offset).cast::<i8>(),
             );
         }
-        offset += CACHE_LINE;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn prefetch_embed_row_l1(table: &[u8], id: i64, row_bytes: usize) {
-    let Ok(uid) = usize::try_from(id) else { return };
-    let Some(start) = uid.checked_mul(row_bytes) else {
-        return;
-    };
-    let Some(end) = start.checked_add(row_bytes) else {
-        return;
-    };
-    let Some(row) = table.get(start..end) else {
-        return;
-    };
     const PAGE: usize = 4096;
-    let ptr = row.as_ptr();
-    let mut offset = 0;
-    while offset < row.len() {
-        // SAFETY: `offset < row.len()`, so `ptr.add(offset)` is strictly inside the live `row`
-        // slice; `_mm_prefetch` is a non-faulting hint.
-        unsafe {
-            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                ptr.add(offset).cast::<i8>(),
-            );
-        }
-        offset += PAGE;
+    if let Some(row) = table_row(table, id, row_bytes) {
+        prefetch_l1(row, PAGE);
     }
 }
 
 #[inline]
 fn prefetch_embed_row_madvise(table: &[u8], id: i64, row_bytes: usize) {
-    let Ok(uid) = usize::try_from(id) else { return };
-    let Some(start) = uid.checked_mul(row_bytes) else {
-        return;
-    };
-    let Some(end) = start.checked_add(row_bytes) else {
-        return;
-    };
-    if let Some(row) = table.get(start..end) {
+    if let Some(row) = table_row(table, id, row_bytes) {
         prefetch_mapped(row);
     }
+}
+
+/// The part of `0..total` that chunk `index` of `chunks` covers.
+fn chunk_range(total: usize, chunks: usize, index: usize) -> Range<usize> {
+    let (base, rem) = (total / chunks, total % chunks);
+    let start = index * base + index.min(rem);
+    start..start + base + usize::from(index < rem)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,15 +178,8 @@ impl NgramHash {
         self.eos
     }
 
-    /// One request's ids, `[tokens.len(), heads]` row-major. `context` holds the
-    /// `context_len()` tokens before `tokens[0]`, oldest first.
-    pub fn ids(&self, tokens: &[i64], context: &[i64]) -> Vec<i64> {
-        let mut ids = Vec::with_capacity(tokens.len() * self.heads());
-        self.ids_into(tokens, context, &mut ids);
-        ids
-    }
-
-    /// Appends one request's ids into `out` without per-token heap allocations.
+    /// Appends one request's ids, `[tokens.len(), heads]` row-major, to `out` without per-token heap allocations.
+    /// `context` holds the `context_len()` tokens before `tokens[0]`, oldest first.
     pub fn ids_into(&self, tokens: &[i64], context: &[i64], out: &mut Vec<i64>) {
         let context_len = self.context_len();
         assert_eq!(context.len(), context_len, "n-gram context length");
@@ -253,64 +224,6 @@ impl NgramHash {
         }
     }
 
-    /// Tree-aware n-gram hashing (`parents[0] == -1`, `0 <= parents[i] < i`).
-    /// For each node, walks `parents` for preceding tokens along its own branch,
-    /// falling back to `context` past the root with identical EOS clamping.
-    pub fn ids_into_tree(
-        &self,
-        tokens: &[i64],
-        parents: &[i8],
-        context: &[i64],
-        out: &mut Vec<i64>,
-    ) {
-        let context_len = self.context_len();
-        assert_eq!(context.len(), context_len, "n-gram context length");
-        assert_eq!(tokens.len(), parents.len(), "tree tokens/parents length");
-        let heads = self.heads();
-        let heads_per_ngram = heads / context_len;
-        out.reserve(tokens.len() * heads);
-        let mut stack = [0i64; 64];
-        let mut heap = if heads > stack.len() {
-            vec![0i64; heads]
-        } else {
-            Vec::new()
-        };
-        let mixed = if heads <= stack.len() {
-            &mut stack[..heads]
-        } else {
-            &mut heap[..]
-        };
-        for (node, &token) in tokens.iter().enumerate() {
-            mixed.fill(token.wrapping_mul(self.multipliers[0]));
-            let mut crossed = false;
-            let mut cur = parents[node];
-            let mut past = 0usize;
-            for shift in 1..=context_len {
-                let mut candidate = if cur >= 0 {
-                    let anc = cur as usize;
-                    cur = parents[anc];
-                    tokens[anc]
-                } else {
-                    past += 1;
-                    context[context_len - past]
-                };
-                if crossed {
-                    candidate = self.eos;
-                }
-                crossed |= candidate == self.eos;
-                let term = candidate.wrapping_mul(self.multipliers[shift]);
-                for (head, value) in mixed.iter_mut().enumerate() {
-                    if head / heads_per_ngram + 2 > shift {
-                        *value ^= term;
-                    }
-                }
-            }
-            for (head, &value) in mixed.iter().enumerate() {
-                out.push(value.rem_euclid(self.sizes[head]) + self.offsets[head]);
-            }
-        }
-    }
-
     /// The context after accepting `accepted`, oldest first.
     pub fn advance(&self, context: &[i64], accepted: &[i64]) -> Vec<i64> {
         let joined: Vec<i64> = context.iter().chain(accepted).copied().collect();
@@ -330,7 +243,6 @@ pub(crate) fn advance_ngram_context_2(context: [i64; 2], accepted: &[i64]) -> [i
 /// Everything the host needs to turn token ids into one PLE layer's embedding rows.
 pub struct PleHost {
     pub hash: NgramHash,
-    pub scale: f32,
     /// BF16 value of every FP8 byte times the scale; dequantization is per byte, so a lookup
     /// gives the same bits as computing it per value.
     bf16: [u16; 256],
@@ -341,21 +253,8 @@ pub struct PleHost {
 }
 
 impl PleHost {
-    /// The PLE inputs of `layer`, or None when the package has no PLE for it.
-    pub fn from_package(
-        package: &ValidatedPackage<'_>,
-        host: Arc<HostTensors>,
-        layer: u32,
-    ) -> Result<Option<Self>, String> {
-        Self::from_tensor_lookup(
-            |name, host_ref| Ok(package.tensor_with_host(name, Some(host_ref))),
-            host,
-            layer,
-        )
-    }
-
-    /// Same as [`Self::from_package`], taking a fallible tensor lookup closure so
-    /// single-pass loaders can verify the tiny PLE metadata tensors on-the-fly.
+    /// The PLE inputs of `layer`, or None when the package has no PLE for it. `lookup` may
+    /// fail, so single-pass loaders can verify the tiny PLE metadata tensors on-the-fly.
     pub(crate) fn from_tensor_lookup<'a, F>(
         lookup: F,
         host: Arc<HostTensors>,
@@ -445,7 +344,6 @@ impl PleHost {
         let bf16 = std::array::from_fn(|byte| f32_to_bf16(decode_fp8_e4m3(byte as u8) * scale));
         Ok(Some(Self {
             hash,
-            scale,
             bf16,
             host,
             shards,
@@ -503,24 +401,40 @@ impl PleHost {
 
     /// Copies raw FP8 table rows of `ids` into `out` with x86_64 L1 software prefetching.
     pub fn gather_raw_prefetched(&self, ids: &[i64], out: &mut [u8]) -> Result<(), String> {
+        self.gather_prefetched(ids, out, |row, target| target.copy_from_slice(row))
+    }
+
+    /// Hands every row of `ids` and its slot in `out` to `store`, with x86_64 L1 software
+    /// prefetching 4 rows ahead.
+    #[inline]
+    fn gather_prefetched<T>(
+        &self,
+        ids: &[i64],
+        out: &mut [T],
+        store: impl Fn(&[u8], &mut [T]),
+    ) -> Result<(), String> {
         if out.len() != ids.len() * self.row_bytes {
             return Err("PLE gather buffer has the wrong length".to_owned());
         }
+        #[cfg(target_arch = "x86_64")]
         const PREFETCH_DIST: usize = 4;
         #[cfg(target_arch = "x86_64")]
-        for &id in ids.iter().take(PREFETCH_DIST) {
-            if let Ok(row) = self.row(id) {
-                prefetch_slice_l1(row);
+        let prefetch = |id: Option<&i64>| {
+            const CACHE_LINE: usize = 64;
+            if let Some(&id) = id
+                && let Ok(row) = self.row(id)
+            {
+                prefetch_l1(row, CACHE_LINE);
             }
+        };
+        #[cfg(target_arch = "x86_64")]
+        for ahead in 0..PREFETCH_DIST {
+            prefetch(ids.get(ahead));
         }
         for (i, (target, &id)) in out.chunks_exact_mut(self.row_bytes).zip(ids).enumerate() {
             #[cfg(target_arch = "x86_64")]
-            if let Some(&ahead_id) = ids.get(i + PREFETCH_DIST)
-                && let Ok(ahead_row) = self.row(ahead_id)
-            {
-                prefetch_slice_l1(ahead_row);
-            }
-            target.copy_from_slice(self.row(id)?);
+            prefetch(ids.get(i + PREFETCH_DIST));
+            store(self.row(id)?, target);
         }
         Ok(())
     }
@@ -555,42 +469,7 @@ impl PleHost {
         ids: &[i64],
         out: &mut [u16],
     ) -> Result<(), String> {
-        if out.len() != ids.len() * self.row_bytes {
-            return Err("PLE gather buffer has the wrong length".to_owned());
-        }
-        const PREFETCH_DIST: usize = 4;
-        #[cfg(target_arch = "x86_64")]
-        for &id in ids.iter().take(PREFETCH_DIST) {
-            if let Ok(row) = self.row(id) {
-                prefetch_slice_l1(row);
-            }
-        }
-        for (i, (target, &id)) in out.chunks_exact_mut(self.row_bytes).zip(ids).enumerate() {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(&ahead_id) = ids.get(i + PREFETCH_DIST)
-                && let Ok(ahead_row) = self.row(ahead_id)
-            {
-                prefetch_slice_l1(ahead_row);
-            }
-            let src = self.row(id)?;
-            for (dst, &byte) in target.iter_mut().zip(src) {
-                *dst = self.bf16[usize::from(byte)];
-            }
-        }
-        Ok(())
-    }
-
-    /// One request's embeddings `[tokens, heads * row_bytes]` as f32, i.e. FP8 value times scale.
-    pub fn embeddings(&self, tokens: &[i64], context: &[i64]) -> Result<Vec<f32>, String> {
-        let mut values = Vec::with_capacity(tokens.len() * self.hash.heads() * self.row_bytes);
-        for id in self.hash.ids(tokens, context) {
-            values.extend(
-                self.row(id)?
-                    .iter()
-                    .map(|&byte| decode_fp8_e4m3(byte) * self.scale),
-            );
-        }
-        Ok(values)
+        self.gather_prefetched(ids, out, |row, target| self.dequantize(row, target))
     }
 }
 
@@ -614,10 +493,7 @@ impl EmbedHostRef {
 
     #[inline]
     pub fn row(&self, id: i64) -> Option<&[u8]> {
-        let id = usize::try_from(id).ok()?;
-        let start = id.checked_mul(self.row_bytes)?;
-        let end = start.checked_add(self.row_bytes)?;
-        self.host.bytes_at(self.tensor).get(start..end)
+        table_row(self.host.bytes_at(self.tensor), id, self.row_bytes)
     }
 
     #[inline]
@@ -652,8 +528,6 @@ struct PrefetchShared {
     cv: Condvar,
     shutdown_flag: AtomicBool,
     max_queue: usize,
-    #[cfg(test)]
-    dropped_chunks: AtomicU64,
 }
 
 impl PrefetchShared {
@@ -671,8 +545,6 @@ impl PrefetchShared {
                 if queue.tasks.pop_front().is_none() {
                     break;
                 }
-                #[cfg(test)]
-                self.dropped_chunks.fetch_add(1, Ordering::Relaxed);
             }
             for chunk in split {
                 queue.tasks.push_back(chunk);
@@ -859,28 +731,11 @@ pub struct PleGatherPool {
     workers: Vec<JoinHandle<()>>,
     prefetch_shared: Arc<PrefetchShared>,
     prefetch_workers: Vec<JoinHandle<()>>,
-    prefetch_batches_submitted: AtomicU64,
-    prefetch_tokens_submitted: AtomicU64,
-    #[cfg(test)]
-    dispatch_count: AtomicUsize,
-    #[cfg(test)]
-    madvise_chunks: AtomicUsize,
-    #[cfg(test)]
-    prefetch_log: Mutex<Vec<Vec<PrefetchRequest>>>,
 }
 
 impl PleGatherPool {
     pub fn new(ple: Option<Arc<PleHost>>, embed: Option<EmbedHostRef>) -> Self {
-        Self::with_hosts_and_threads(
-            ple,
-            embed,
-            default_gather_threads(),
-            default_prefetch_threads(),
-        )
-    }
-
-    pub fn with_threads(gather_threads: usize) -> Self {
-        Self::with_hosts_and_threads(None, None, gather_threads, 0)
+        Self::with_hosts_and_threads(ple, embed, default_gather_threads(), MAX_PREFETCH_THREADS)
     }
 
     pub fn with_hosts_and_threads(
@@ -966,8 +821,6 @@ impl PleGatherPool {
             cv: Condvar::new(),
             shutdown_flag: AtomicBool::new(false),
             max_queue: requested_prefetch.max(1) * PREFETCH_QUEUE_PER_WORKER,
-            #[cfg(test)]
-            dropped_chunks: AtomicU64::new(0),
         });
         let mut prefetch_workers = Vec::with_capacity(requested_prefetch);
         for worker_id in 0..requested_prefetch {
@@ -998,51 +851,7 @@ impl PleGatherPool {
             workers,
             prefetch_shared,
             prefetch_workers,
-            prefetch_batches_submitted: AtomicU64::new(0),
-            prefetch_tokens_submitted: AtomicU64::new(0),
-            #[cfg(test)]
-            dispatch_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            madvise_chunks: AtomicUsize::new(0),
-            #[cfg(test)]
-            prefetch_log: Mutex::new(Vec::new()),
         }
-    }
-
-    pub fn gather_threads(&self) -> usize {
-        self.gather_threads
-    }
-
-    pub fn prefetch_threads(&self) -> usize {
-        self.prefetch_threads
-    }
-
-    pub fn prefetch_batches_submitted(&self) -> u64 {
-        self.prefetch_batches_submitted.load(Ordering::Relaxed)
-    }
-
-    pub fn prefetch_tokens_submitted(&self) -> u64 {
-        self.prefetch_tokens_submitted.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub fn dispatch_count(&self) -> usize {
-        self.dispatch_count.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub fn madvise_chunks(&self) -> usize {
-        self.madvise_chunks.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub fn prefetch_dropped_chunks(&self) -> u64 {
-        self.prefetch_shared.dropped_chunks.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub fn take_prefetch_log(&self) -> Vec<Vec<PrefetchRequest>> {
-        std::mem::take(&mut *self.prefetch_log.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Submits upcoming `(context, tokens)` requests for non-blocking background
@@ -1050,26 +859,11 @@ impl PleGatherPool {
     /// Any invalid/OOB id or mismatched context length is safely ignored here;
     /// actual gather still validates and reports errors.
     pub fn prefetch_async(&self, mut items: Vec<PrefetchRequest>) {
-        if items.is_empty()
-            || self.prefetch_threads == 0
+        if self.prefetch_threads == 0
             || (self.ple.is_none() && self.embed.is_none())
+            || items.iter().all(|req| req.tokens.is_empty())
         {
             return;
-        }
-        let token_count: u64 = items.iter().map(|req| req.tokens.len() as u64).sum();
-        if token_count == 0 {
-            return;
-        }
-        self.prefetch_batches_submitted
-            .fetch_add(1, Ordering::Relaxed);
-        self.prefetch_tokens_submitted
-            .fetch_add(token_count, Ordering::Relaxed);
-        #[cfg(test)]
-        {
-            self.prefetch_log
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(items.clone());
         }
         let chunks = items.len().min(self.prefetch_threads);
         let total = items.len();
@@ -1096,8 +890,6 @@ impl PleGatherPool {
             f(0, 1);
             return;
         }
-        #[cfg(test)]
-        self.dispatch_count.fetch_add(1, Ordering::Relaxed);
         let _call_guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe fn trampoline<F: Fn(usize, usize) + Sync>(
             data: *const (),
@@ -1157,6 +949,59 @@ impl PleGatherPool {
         ple: Option<(&PleHost, &[i64], &mut [u16])>,
         prefetch_madvise: bool,
     ) -> Result<(), String> {
+        self.stage_parallel(
+            token_ids,
+            embed_table,
+            hidden_size,
+            hc_streams,
+            inputs_out,
+            ple,
+            PleHost::gather_dequant_into_prefetched,
+            ["embedding", "PLE"],
+            prefetch_madvise,
+        )
+    }
+
+    /// Wave v16 (Neon A3): Parallel gather of 1x BF16 embeddings (`[tokens, hidden_size]`) and
+    /// raw FP8 PLE rows (`[tokens, ple_embed]` u8) for GPU-side broadcast + LUT dequantization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_embed_1x_and_ple_raw_fp8_parallel(
+        &self,
+        token_ids: &[i64],
+        embed_table: &[u8],
+        hidden_size: usize,
+        embed_1x_out: &mut [u16],
+        ple: Option<(&PleHost, &[i64], &mut [u8])>,
+        prefetch_madvise: bool,
+    ) -> Result<(), String> {
+        self.stage_parallel(
+            token_ids,
+            embed_table,
+            hidden_size,
+            1,
+            embed_1x_out,
+            ple,
+            PleHost::gather_raw_prefetched,
+            ["embedding 1x", "PLE raw"],
+            prefetch_madvise,
+        )
+    }
+
+    /// Stages embedding rows, each repeated `hc_streams` times, and the PLE rows `gather`
+    /// stores, in one fork-join pass. The labels name the two buffers in length errors.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_parallel<T: Copy + Send>(
+        &self,
+        token_ids: &[i64],
+        embed_table: &[u8],
+        hidden_size: usize,
+        hc_streams: usize,
+        inputs_out: &mut [u16],
+        ple: Option<(&PleHost, &[i64], &mut [T])>,
+        gather: fn(&PleHost, &[i64], &mut [T]) -> Result<(), String>,
+        [embed_label, ple_label]: [&str; 2],
+        prefetch_madvise: bool,
+    ) -> Result<(), String> {
         let tokens = token_ids.len();
         if hidden_size == 0 || hc_streams == 0 {
             return Err("embedding dimensions must be non-zero".to_owned());
@@ -1171,7 +1016,7 @@ impl PleGatherPool {
             .checked_mul(hc_width)
             .ok_or_else(|| "embedding staging buffer length overflow".to_owned())?;
         if inputs_out.len() != expected_inputs_len {
-            return Err("embedding staging buffer has the wrong length".to_owned());
+            return Err(format!("{embed_label} staging buffer has the wrong length"));
         }
         let ple_meta = if let Some((ple_host, ple_ids, ref ple_out)) = ple {
             let heads = ple_host.hash.heads();
@@ -1183,9 +1028,9 @@ impl PleGatherPool {
                 .ok_or_else(|| "PLE id count overflow".to_owned())?;
             let expected_ple_out = tokens
                 .checked_mul(ple_embed)
-                .ok_or_else(|| "PLE gather buffer length overflow".to_owned())?;
+                .ok_or_else(|| format!("{ple_label} gather buffer length overflow"))?;
             if ple_ids.len() != expected_ple_ids || ple_out.len() != expected_ple_out {
-                return Err("PLE gather buffer has the wrong length".to_owned());
+                return Err(format!("{ple_label} gather buffer has the wrong length"));
             }
             Some((heads, ple_embed))
         } else {
@@ -1215,27 +1060,12 @@ impl PleGatherPool {
             Ok(())
         };
 
-        if tokens < PARALLEL_TOKEN_THRESHOLD || self.gather_threads <= 1 {
-            if prefetch_madvise {
-                #[cfg(test)]
-                self.madvise_chunks.fetch_add(1, Ordering::Relaxed);
-                for &id in token_ids {
-                    prefetch_embed_row_madvise(embed_table, id, row_bytes);
-                }
-                if let Some((ple_host, ple_ids, _)) = &ple {
-                    ple_host.prefetch(ple_ids);
-                }
-            }
-            stage_embed_slice(token_ids, inputs_out)?;
-            if let Some((ple_host, ple_ids, ple_out)) = ple {
-                ple_host.gather_dequant_into_prefetched(ple_ids, ple_out)?;
-            }
-            return Ok(());
-        }
-
-        let num_chunks = self.gather_threads.min(tokens / 2).max(2);
-        let base = tokens / num_chunks;
-        let rem = tokens % num_chunks;
+        // Too few tokens to wake a helper: one chunk, which runs on this thread.
+        let num_chunks = if tokens < PARALLEL_TOKEN_THRESHOLD || self.gather_threads <= 1 {
+            1
+        } else {
+            self.gather_threads.min(tokens / 2).max(2)
+        };
         let inputs_ptr = SendMutPtr(inputs_out.as_mut_ptr());
         let ple_parts = ple.map(|(ple_host, ple_ids, ple_out)| {
             let (heads, ple_embed) = ple_meta.expect("ple metadata");
@@ -1247,8 +1077,8 @@ impl PleGatherPool {
                 ple_embed,
             )
         });
-        // Key errors by (phase, chunk_idx) with phase 0 = embed and phase 1 = PLE so
-        // inline and parallel paths return the exact same error even on simultaneous faults.
+        // Key errors by (phase, chunk_idx) with phase 0 = embed and phase 1 = PLE so any
+        // number of chunks returns the exact same error even on simultaneous faults.
         let first_error: Mutex<Option<((u8, usize), String)>> = Mutex::new(None);
         let record_error = |phase: u8, chunk_idx: usize, err: String| {
             let key = (phase, chunk_idx);
@@ -1259,28 +1089,24 @@ impl PleGatherPool {
         };
 
         self.run_parallel(num_chunks, |chunk_idx, _total_chunks| {
-            let tok_start = chunk_idx * base + chunk_idx.min(rem);
-            let tok_len = base + usize::from(chunk_idx < rem);
-            let tok_end = tok_start + tok_len;
+            let Range { start, end } = chunk_range(tokens, num_chunks, chunk_idx);
             if prefetch_madvise {
-                #[cfg(test)]
-                self.madvise_chunks.fetch_add(1, Ordering::Relaxed);
-                for &id in &token_ids[tok_start..tok_end] {
+                for &id in &token_ids[start..end] {
                     prefetch_embed_row_madvise(embed_table, id, row_bytes);
                 }
                 if let Some((ple_host, ple_ids, _, heads, _)) = ple_parts {
-                    ple_host.prefetch(&ple_ids[tok_start * heads..tok_end * heads]);
+                    ple_host.prefetch(&ple_ids[start * heads..end * heads]);
                 }
             }
             // SAFETY: checked_mul verified `tokens * hc_width == inputs_out.len()` without
             // overflow, and chunks strictly partition `0..tokens` into disjoint ranges.
             let chunk_inputs = unsafe {
                 std::slice::from_raw_parts_mut(
-                    inputs_ptr.as_ptr().add(tok_start * hc_width),
-                    tok_len * hc_width,
+                    inputs_ptr.as_ptr().add(start * hc_width),
+                    (end - start) * hc_width,
                 )
             };
-            if let Err(err) = stage_embed_slice(&token_ids[tok_start..tok_end], chunk_inputs) {
+            if let Err(err) = stage_embed_slice(&token_ids[start..end], chunk_inputs) {
                 record_error(0, chunk_idx, err);
                 return;
             }
@@ -1289,170 +1115,11 @@ impl PleGatherPool {
                 // overflow, and chunks strictly partition `0..tokens` into disjoint ranges.
                 let chunk_ple = unsafe {
                     std::slice::from_raw_parts_mut(
-                        ple_ptr.as_ptr().add(tok_start * ple_embed),
-                        tok_len * ple_embed,
+                        ple_ptr.as_ptr().add(start * ple_embed),
+                        (end - start) * ple_embed,
                     )
                 };
-                if let Err(err) = ple_host.gather_dequant_into_prefetched(
-                    &ple_ids[tok_start * heads..tok_end * heads],
-                    chunk_ple,
-                ) {
-                    record_error(1, chunk_idx, err);
-                }
-            }
-        });
-
-        if let Some((_, err)) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    /// Wave v16 (Neon A3): Parallel gather of 1x BF16 embeddings (`[tokens, hidden_size]`) and
-    /// raw FP8 PLE rows (`[tokens, ple_embed]` u8) for GPU-side broadcast + LUT dequantization.
-    #[allow(clippy::too_many_arguments)]
-    pub fn stage_embed_1x_and_ple_raw_fp8_parallel(
-        &self,
-        token_ids: &[i64],
-        embed_table: &[u8],
-        hidden_size: usize,
-        embed_1x_out: &mut [u16],
-        ple: Option<(&PleHost, &[i64], &mut [u8])>,
-        prefetch_madvise: bool,
-    ) -> Result<(), String> {
-        let tokens = token_ids.len();
-        if hidden_size == 0 {
-            return Err("embedding dimensions must be non-zero".to_owned());
-        }
-        let row_bytes = hidden_size
-            .checked_mul(2)
-            .ok_or_else(|| "embedding row byte length overflow".to_owned())?;
-        let expected_embed_len = tokens
-            .checked_mul(hidden_size)
-            .ok_or_else(|| "embedding staging buffer length overflow".to_owned())?;
-        if embed_1x_out.len() != expected_embed_len {
-            return Err("embedding 1x staging buffer has the wrong length".to_owned());
-        }
-        let ple_meta = if let Some((ple_host, ple_ids, ref ple_fp8_out)) = ple {
-            let heads = ple_host.hash.heads();
-            let ple_embed = heads
-                .checked_mul(ple_host.row_bytes())
-                .ok_or_else(|| "PLE embedding width overflow".to_owned())?;
-            let expected_ple_ids = tokens
-                .checked_mul(heads)
-                .ok_or_else(|| "PLE id count overflow".to_owned())?;
-            let expected_ple_out = tokens
-                .checked_mul(ple_embed)
-                .ok_or_else(|| "PLE raw gather buffer length overflow".to_owned())?;
-            if ple_ids.len() != expected_ple_ids || ple_fp8_out.len() != expected_ple_out {
-                return Err("PLE raw gather buffer has the wrong length".to_owned());
-            }
-            Some((heads, ple_embed))
-        } else {
-            None
-        };
-        if tokens == 0 {
-            return Ok(());
-        }
-        let vocab = embed_table.len() / row_bytes;
-        let stage_embed_slice = |ids: &[i64], out: &mut [u16]| -> Result<(), String> {
-            const EMBED_PREFETCH_DIST: usize = 2;
-            #[cfg(target_arch = "x86_64")]
-            for &id in ids.iter().take(EMBED_PREFETCH_DIST) {
-                prefetch_embed_row_l1(embed_table, id, row_bytes);
-            }
-            for (i, (&id, target)) in ids
-                .iter()
-                .zip(out.chunks_exact_mut(hidden_size))
-                .enumerate()
-            {
-                #[cfg(target_arch = "x86_64")]
-                if let Some(&ahead_id) = ids.get(i + EMBED_PREFETCH_DIST) {
-                    prefetch_embed_row_l1(embed_table, ahead_id, row_bytes);
-                }
-                let uid = usize::try_from(id)
-                    .ok()
-                    .filter(|&u| u < vocab)
-                    .ok_or_else(|| format!("token id {id} is outside the embedding table"))?;
-                embed_token_row(embed_table, uid as i64, hidden_size, target);
-            }
-            Ok(())
-        };
-
-        if tokens < PARALLEL_TOKEN_THRESHOLD || self.gather_threads <= 1 {
-            if prefetch_madvise {
-                #[cfg(test)]
-                self.madvise_chunks.fetch_add(1, Ordering::Relaxed);
-                for &id in token_ids {
-                    prefetch_embed_row_madvise(embed_table, id, row_bytes);
-                }
-                if let Some((ple_host, ple_ids, _)) = &ple {
-                    ple_host.prefetch(ple_ids);
-                }
-            }
-            stage_embed_slice(token_ids, embed_1x_out)?;
-            if let Some((ple_host, ple_ids, ple_fp8_out)) = ple {
-                ple_host.gather_raw_prefetched(ple_ids, ple_fp8_out)?;
-            }
-            return Ok(());
-        }
-
-        let num_chunks = self.gather_threads.min(tokens / 2).max(2);
-        let base = tokens / num_chunks;
-        let rem = tokens % num_chunks;
-        let embed_ptr = SendMutPtr(embed_1x_out.as_mut_ptr());
-        let ple_parts = ple.map(|(ple_host, ple_ids, ple_fp8_out)| {
-            let (heads, ple_embed) = ple_meta.expect("ple metadata");
-            (
-                ple_host,
-                ple_ids,
-                SendMutPtr(ple_fp8_out.as_mut_ptr()),
-                heads,
-                ple_embed,
-            )
-        });
-        let first_error: Mutex<Option<((u8, usize), String)>> = Mutex::new(None);
-        let record_error = |phase: u8, chunk_idx: usize, err: String| {
-            let key = (phase, chunk_idx);
-            let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().is_none_or(|(prev, _)| key < *prev) {
-                *slot = Some((key, err));
-            }
-        };
-
-        self.run_parallel(num_chunks, |chunk_idx, _total_chunks| {
-            let tok_start = chunk_idx * base + chunk_idx.min(rem);
-            let tok_len = base + usize::from(chunk_idx < rem);
-            let tok_end = tok_start + tok_len;
-            if prefetch_madvise {
-                #[cfg(test)]
-                self.madvise_chunks.fetch_add(1, Ordering::Relaxed);
-                for &id in &token_ids[tok_start..tok_end] {
-                    prefetch_embed_row_madvise(embed_table, id, row_bytes);
-                }
-                if let Some((ple_host, ple_ids, _, heads, _)) = ple_parts {
-                    ple_host.prefetch(&ple_ids[tok_start * heads..tok_end * heads]);
-                }
-            }
-            let chunk_embed = unsafe {
-                std::slice::from_raw_parts_mut(
-                    embed_ptr.as_ptr().add(tok_start * hidden_size),
-                    tok_len * hidden_size,
-                )
-            };
-            if let Err(err) = stage_embed_slice(&token_ids[tok_start..tok_end], chunk_embed) {
-                record_error(0, chunk_idx, err);
-                return;
-            }
-            if let Some((ple_host, ple_ids, ple_ptr, heads, ple_embed)) = ple_parts {
-                let chunk_ple = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        ple_ptr.as_ptr().add(tok_start * ple_embed),
-                        tok_len * ple_embed,
-                    )
-                };
-                if let Err(err) = ple_host
-                    .gather_raw_prefetched(&ple_ids[tok_start * heads..tok_end * heads], chunk_ple)
+                if let Err(err) = gather(ple_host, &ple_ids[start * heads..end * heads], chunk_ple)
                 {
                     record_error(1, chunk_idx, err);
                 }
@@ -1486,39 +1153,27 @@ impl PleGatherPool {
         if out.len() != expected_len {
             return Err("PLE gather buffer has the wrong length".to_owned());
         }
-        if ids.len() < PARALLEL_PLE_ROW_THRESHOLD || self.gather_threads <= 1 {
-            if prefetch_madvise && !ids.is_empty() {
-                #[cfg(test)]
-                self.madvise_chunks.fetch_add(1, Ordering::Relaxed);
-                ple.prefetch(ids);
-            }
-            return ple.gather_dequant_into_prefetched(ids, out);
-        }
         let rows = ids.len();
-        let num_chunks = self.gather_threads.min(rows / 8).max(2);
-        let base = rows / num_chunks;
-        let rem = rows % num_chunks;
+        let num_chunks = if rows < PARALLEL_PLE_ROW_THRESHOLD || self.gather_threads <= 1 {
+            1
+        } else {
+            self.gather_threads.min(rows / 8).max(2)
+        };
         let out_ptr = SendMutPtr(out.as_mut_ptr());
         let first_error: Mutex<Option<(usize, String)>> = Mutex::new(None);
         self.run_parallel(num_chunks, |chunk_idx, _total_chunks| {
-            let row_start = chunk_idx * base + chunk_idx.min(rem);
-            let row_len = base + usize::from(chunk_idx < rem);
-            let row_end = row_start + row_len;
+            let Range { start, end } = chunk_range(rows, num_chunks, chunk_idx);
             if prefetch_madvise {
-                #[cfg(test)]
-                self.madvise_chunks.fetch_add(1, Ordering::Relaxed);
-                ple.prefetch(&ids[row_start..row_end]);
+                ple.prefetch(&ids[start..end]);
             }
             // SAFETY: chunks partition `0..rows` into strictly disjoint slices of `out`.
             let chunk_out = unsafe {
                 std::slice::from_raw_parts_mut(
-                    out_ptr.as_ptr().add(row_start * row_bytes),
-                    row_len * row_bytes,
+                    out_ptr.as_ptr().add(start * row_bytes),
+                    (end - start) * row_bytes,
                 )
             };
-            if let Err(err) =
-                ple.gather_dequant_into_prefetched(&ids[row_start..row_end], chunk_out)
-            {
+            if let Err(err) = ple.gather_dequant_into_prefetched(&ids[start..end], chunk_out) {
                 let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.as_ref().is_none_or(|(prev, _)| chunk_idx < *prev) {
                     *slot = Some((chunk_idx, err));
@@ -1529,109 +1184,6 @@ impl PleGatherPool {
             return Err(err);
         }
         Ok(())
-    }
-
-    /// Copies pre-gathered 1x BF16 embedding rows (`[tokens, hidden_size]`), broadcasting
-    /// each row `hc_streams` times into `inputs_out` (`[tokens, hidden_size * hc_streams]`),
-    /// together with optional pre-gathered PLE rows (`[tokens, ple_embed]`) into `ple_out`
-    /// in one single-wake parallel pass across `gather_threads` chunks (Wave Q16).
-    pub fn copy_prestaged_embed_and_ple_parallel(
-        &self,
-        embed_in: &[u16],
-        hidden_size: usize,
-        hc_streams: usize,
-        inputs_out: &mut [u16],
-        ple: Option<(&[u16], &mut [u16], usize)>,
-    ) -> Result<(), String> {
-        if hidden_size == 0 || hc_streams == 0 {
-            return Err("embedding dimensions must be non-zero".to_owned());
-        }
-        if !embed_in.len().is_multiple_of(hidden_size) {
-            return Err("pre-staged embedding buffer has the wrong length".to_owned());
-        }
-        let tokens = embed_in.len() / hidden_size;
-        let hc_width = hidden_size
-            .checked_mul(hc_streams)
-            .ok_or_else(|| "embedding HC width overflow".to_owned())?;
-        let expected_inputs_len = tokens
-            .checked_mul(hc_width)
-            .ok_or_else(|| "embedding staging buffer length overflow".to_owned())?;
-        if inputs_out.len() != expected_inputs_len {
-            return Err("embedding staging buffer has the wrong length".to_owned());
-        }
-        if let Some((ple_in, ref ple_out, ple_embed)) = ple {
-            if ple_embed == 0 {
-                return Err("PLE embedding width must be non-zero".to_owned());
-            }
-            let expected_ple = tokens
-                .checked_mul(ple_embed)
-                .ok_or_else(|| "PLE staging buffer length overflow".to_owned())?;
-            if ple_in.len() != expected_ple || ple_out.len() != expected_ple {
-                return Err("PLE staging buffer has the wrong length".to_owned());
-            }
-        }
-        if tokens == 0 {
-            return Ok(());
-        }
-        let copy_embed_slice = |src: &[u16], dst: &mut [u16]| {
-            for (row, target) in src
-                .chunks_exact(hidden_size)
-                .zip(dst.chunks_exact_mut(hc_width))
-            {
-                for stream in target.chunks_exact_mut(hidden_size) {
-                    stream.copy_from_slice(row);
-                }
-            }
-        };
-        if tokens < PARALLEL_TOKEN_THRESHOLD || self.gather_threads <= 1 {
-            copy_embed_slice(embed_in, inputs_out);
-            if let Some((ple_in, ple_out, _)) = ple {
-                ple_out.copy_from_slice(ple_in);
-            }
-            return Ok(());
-        }
-        let num_chunks = self.gather_threads.min(tokens / 2).max(2);
-        let base = tokens / num_chunks;
-        let rem = tokens % num_chunks;
-        let inputs_ptr = SendMutPtr(inputs_out.as_mut_ptr());
-        let ple_parts = ple.map(|(ple_in, ple_out, ple_embed)| {
-            (ple_in, SendMutPtr(ple_out.as_mut_ptr()), ple_embed)
-        });
-        self.run_parallel(num_chunks, |chunk_idx, _total_chunks| {
-            let tok_start = chunk_idx * base + chunk_idx.min(rem);
-            let tok_len = base + usize::from(chunk_idx < rem);
-            let tok_end = tok_start + tok_len;
-            // SAFETY: checked_mul verified `tokens * hc_width == inputs_out.len()` without
-            // overflow, and chunks strictly partition `0..tokens` into disjoint ranges.
-            let chunk_inputs = unsafe {
-                std::slice::from_raw_parts_mut(
-                    inputs_ptr.as_ptr().add(tok_start * hc_width),
-                    tok_len * hc_width,
-                )
-            };
-            copy_embed_slice(
-                &embed_in[tok_start * hidden_size..tok_end * hidden_size],
-                chunk_inputs,
-            );
-            if let Some((ple_in, ple_ptr, ple_embed)) = ple_parts {
-                // SAFETY: checked_mul verified `tokens * ple_embed == ple_out.len()` without
-                // overflow, and chunks strictly partition `0..tokens` into disjoint ranges.
-                let chunk_ple = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        ple_ptr.as_ptr().add(tok_start * ple_embed),
-                        tok_len * ple_embed,
-                    )
-                };
-                chunk_ple.copy_from_slice(&ple_in[tok_start * ple_embed..tok_end * ple_embed]);
-            }
-        });
-        Ok(())
-    }
-}
-
-impl Default for PleGatherPool {
-    fn default() -> Self {
-        Self::new(None, None)
     }
 }
 
@@ -1684,14 +1236,6 @@ impl PlePrefetcher {
     pub fn prefetch_async(&self, items: Vec<PrefetchRequest>) {
         self.0.prefetch_async(items);
     }
-
-    pub fn prefetch_batches_submitted(&self) -> u64 {
-        self.0.prefetch_batches_submitted()
-    }
-
-    pub fn prefetch_tokens_submitted(&self) -> u64 {
-        self.0.prefetch_tokens_submitted()
-    }
 }
 
 const _: () = {
@@ -1716,56 +1260,14 @@ mod tests {
             7,
         )
         .unwrap();
+        let mut ids = Vec::new();
+        hash.ids_into(&[3, 7, 5, 9], &[1, 2], &mut ids);
         assert_eq!(
-            hash.ids(&[3, 7, 5, 9], &[1, 2]),
+            ids,
             [1, 12, 36, 59, 6, 14, 33, 56, 0, 22, 35, 57, 5, 14, 26, 46]
         );
         assert_eq!(hash.advance(&[1, 2], &[3]), [2, 3]);
         assert_eq!(hash.advance(&[1, 2], &[3, 7, 5]), [7, 5]);
-    }
-
-    #[test]
-    fn ids_into_tree_matches_branch_by_branch_ids_into_including_eos_isolation() {
-        let hash = NgramHash::new(
-            vec![101, 203, 307],
-            vec![997, 991, 983, 977],
-            vec![0, 1000, 2000, 3000],
-            42, // EOS token id
-        )
-        .unwrap();
-        let context = [11i64, 22i64];
-
-        // 1. Linear chain parity with `ids_into`.
-        let chain_tokens = [10i64, 20, 42, 30, 40, 50, 60, 70];
-        let chain_parents = [-1i8, 0, 1, 2, 3, 4, 5, 6];
-        let mut linear_out = Vec::new();
-        let mut tree_out = Vec::new();
-        hash.ids_into(&chain_tokens, &context, &mut linear_out);
-        hash.ids_into_tree(&chain_tokens, &chain_parents, &context, &mut tree_out);
-        assert_eq!(tree_out, linear_out);
-
-        // 2. Branching tree (Fork2) with EOS placed ONLY on node 1: branch 0->6->7 must NOT
-        //    inherit EOS clamping from node 1, while node 2 (child of 1) MUST clamp at EOS.
-        let fork2_parents = [-1i8, 0, 1, 2, 3, 1, 0, 6];
-        let fork2_tokens = [100i64, 42, 200, 201, 202, 205, 300, 301];
-        let mut tree_ids = Vec::new();
-        hash.ids_into_tree(&fork2_tokens, &fork2_parents, &context, &mut tree_ids);
-        let heads = hash.heads();
-        for node in 0..fork2_tokens.len() {
-            // Reconstruct exact root-to-node path tokens and run scalar `ids_into`.
-            let mut path = Vec::new();
-            let mut cur = node as i8;
-            while cur >= 0 {
-                path.push(fork2_tokens[cur as usize]);
-                cur = fork2_parents[cur as usize];
-            }
-            path.reverse();
-            let mut expected = Vec::new();
-            hash.ids_into(&path, &context, &mut expected);
-            let expected_row = &expected[(path.len() - 1) * heads..path.len() * heads];
-            let actual_row = &tree_ids[node * heads..(node + 1) * heads];
-            assert_eq!(actual_row, expected_row, "node {node} mismatch");
-        }
     }
 
     fn make_test_ple(
@@ -1802,11 +1304,12 @@ mod tests {
             sha256: sha256(data),
         };
         let host = Arc::new(
-            HostTensors::open(
+            HostTensors::open_with_device(
                 &[
                     make_desc("s0", "s0.bin", &shard0),
                     make_desc("s1", "s1.bin", &shard1),
                 ],
+                &[],
                 &dir,
             )
             .unwrap(),
@@ -1823,7 +1326,6 @@ mod tests {
                 0,
             )
             .unwrap(),
-            scale,
             bf16: std::array::from_fn(|b| f32_to_bf16(decode_fp8_e4m3(b as u8) * scale)),
             shards: vec![
                 host.tensor_ref("s0").unwrap(),
@@ -1840,7 +1342,7 @@ mod tests {
     fn ple_prefetched_and_parallel_gather_match_serial() {
         let (dir, ple) = make_test_ple("gather-parity", 4, 16, 64);
         for threads in [1, 4] {
-            let pool = PleGatherPool::with_threads(threads);
+            let pool = PleGatherPool::with_hosts_and_threads(None, None, threads, 0);
             for count in [0, 1, 7, 8, 16, 17, 80, 129] {
                 let ids: Vec<_> = (0..count as i64).map(|i| (i * 19 + 7) % 128).collect();
                 let mut bytes = vec![0; count * 16];

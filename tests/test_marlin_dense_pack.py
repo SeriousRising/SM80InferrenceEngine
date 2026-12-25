@@ -25,8 +25,8 @@ class MarlinDenseManifestTests(unittest.TestCase):
         self.assertEqual(len(FAST_DECODE_GEMM_CONFIGS), 4)
         self.assertEqual(len(N32_DECODE_GEMM_CONFIGS), 3)
         self.assertEqual(len(SK4_DECODE_GEMM_CONFIGS), 1)
-        self.assertEqual(len(BATCH_DECODE_GEMM_CONFIGS), 8)
-        self.assertEqual(len(PREPROCESS_CONFIGS), 10)
+        self.assertEqual(len(BATCH_DECODE_GEMM_CONFIGS), 6)
+        self.assertEqual(len(PREPROCESS_CONFIGS), 9)
         preprocess_names = [cfg[0] for cfg in PREPROCESS_CONFIGS]
         self.assertIn(DEQUANT_BF16, preprocess_names)
 
@@ -64,8 +64,6 @@ class MarlinDenseManifestTests(unittest.TestCase):
             "marlin_dense_u8_m16_k128_n64_t128_s3_sk4": 37_248,
             "marlin_dense_u8_m32_k128_n64_t128_s3_sk4": 49_536,
             "marlin_dense_u8_m48_k128_n64_t128_s3_sk4": 61_824,
-            "marlin_dense_u8_m64_k64_n128_t128_s3": 49_920,
-            "marlin_dense_u8_m64_k128_n64_t128_s3_sk4": 74_112,
         }
         wide_c_tmp_floats = 74 * 64 * 256  # 1,212,416 floats (~4.625 MiB) on 74-SM CMP 170HX
         for name, thread_k, thread_n, threads, m8, m_blocks, stages in BATCH_DECODE_GEMM_CONFIGS:
@@ -74,7 +72,6 @@ class MarlinDenseManifestTests(unittest.TestCase):
             self.assertEqual(stages, 3, name)
             smem = kernel_cache_size(thread_k, thread_n, m_blocks, stages)
             self.assertEqual(smem, expected_smem[name], name)
-            self.assertLessEqual(smem, 74_112, name)
             # Every Wave P1b kernel fits >= 2 CTAs/SM on SM80 (166,912 B max shared).
             granule = ((smem + 1023) // 1024) * 1024
             self.assertGreaterEqual(166_912 // granule, 2, name)
@@ -82,8 +79,6 @@ class MarlinDenseManifestTests(unittest.TestCase):
                 # N=2560 (40 tiles) * split_k=4 * (16*m_blocks) * 64 fits existing Wide c_tmp (0 B extra VRAM).
                 sk4_floats = 40 * 4 * (16 * m_blocks) * 64
                 self.assertLessEqual(sk4_floats, wide_c_tmp_floats, name)
-                if m_blocks == 4:
-                    self.assertEqual(sk4_floats, 655_360)
 
     def test_grouped_tile_resources(self):
         sizes = [kernel_cache_size(k, n, mb, stages, bits=4)

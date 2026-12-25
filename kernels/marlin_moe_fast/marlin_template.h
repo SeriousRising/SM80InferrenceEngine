@@ -27,191 +27,10 @@
 // csrc/libtorch_stable/moe/marlin_moe_wna16/marlin_template.h.
 // Torch dispatch was removed; the compute body is called by extern-C SM80 entries.
 #ifndef MARLIN_MOE_M64
-#include "marlin.cuh"
-#include "../marlin_common/marlin_dtypes.cuh"
-#include "../marlin_common/dequant.h"
-#include "../marlin_common/marlin_mma.h"
-#include "../marlin_common/scalar_type.hpp"
+#include "marlin_template_common.h"
 #endif
-
-#define STATIC_ASSERT_SCALAR_TYPE_VALID(scalar_t)               \
-  static_assert(std::is_same<scalar_t, half>::value ||          \
-                    std::is_same<scalar_t, nv_bfloat16>::value, \
-                "only float16 and bfloat16 is supported");
 
 namespace MARLIN_NAMESPACE_NAME {
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-
-template <typename scalar_t,  // compute dtype, half or nv_float16
-          const vllm::ScalarTypeId b_type_id,  // weight MarlinScalarType id
-          const int threads,          // number of threads in a threadblock
-          const int thread_m_blocks,  // number of 16x16 blocks in the m
-                                      // dimension (batchsize) of the
-                                      // threadblock
-          const int thread_n_blocks,  // same for n dimension (output)
-          const int thread_k_blocks,  // same for k dimension (reduction)
-          const bool m_block_size_8,  // whether m_block_size == 8
-                                      // only works when thread_m_blocks == 1
-          const int stages,  // number of stages for the async global->shared
-                             // fetch pipeline
-          const int group_blocks,  // number of consecutive 16x16 blocks
-                                   // with a separate quantization scale
-          const bool is_zp_float,  // is zero point of float16 type?
-          const bool fuse_swiglu = false,
-          const bool zero_lock_dp = false
-          >
-__device__ inline void MarlinDevice(
-    const int4* __restrict__ A,  // fp16 input matrix of shape mxk
-    const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
-    int4* __restrict__ C,        // fp16 output buffer of shape mxn
-    int4* __restrict__ C_tmp,    // fp32 tmp output buffer (for reduce)
-    const int4* __restrict__ scales_ptr,  // fp16 quantization scales of shape
-                                          // (k/groupsize)xn
-    const int4* __restrict__ zp_ptr,      // 4bit packed zero-points of shape
-                                          // (k/groupsize)x(n/pack_factor)
-    const int32_t* __restrict__ sorted_token_ids_ptr,        // moe sorted_ids
-    const int32_t* __restrict__ expert_ids_ptr,              // moe expert ids
-    const int32_t* __restrict__ num_tokens_past_padded_ptr,  // moe num tokens
-    const float* __restrict__ topk_weights_ptr,              // moe top weights
-    int top_k,              // num of experts per token
-    bool mul_topk_weights,  // mul topk weights or not
-    int prob_m,             // batch dimension m
-    int prob_n,             // output dimension n
-    int prob_k,             // reduction dimension k
-    int* locks,             // extra global storage for barrier synchronization
-    bool use_atomic_add,    // whether to use atomic add to reduce
-    bool use_fp32_reduce    // whether to use fp32 global reduce
-) {}
-
-}  // namespace MARLIN_NAMESPACE_NAME
-
-#else
-
-#ifndef MARLIN_MOE_M64
-// Instruction for loading a full 16x16 matrix fragment of operand A from shared
-// memory, directly in tensor core layout.
-template <int count, vllm::ScalarTypeId type_id>
-__device__ inline void ldsm(typename MarlinScalarType<type_id>::FragA& frag_a,
-                            const void* smem_ptr) {
-  uint32_t* a = reinterpret_cast<uint32_t*>(&frag_a);
-  uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  if constexpr (count == 4) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-        : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
-        : "r"(smem));
-  } else if constexpr (count == 2) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                 : "=r"(a[0]), "=r"(a[1])
-                 : "r"(smem));
-  } else if constexpr (count == 1) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
-                 : "=r"(a[0])
-                 : "r"(smem));
-  } else {
-    static_assert(count == 1 || count == 2 || count == 4, "invalid count");
-  }
-}
-
-// Multiply dequantized values by the corresponding quantization scale; used
-// only for grouped quantization.
-template <vllm::ScalarTypeId type_id>
-__device__ inline void scale(typename MarlinScalarType<type_id>::FragB& frag_b,
-                             typename MarlinScalarType<type_id>::FragS& frag_s,
-                             int i) {
-  using scalar_t = typename MarlinScalarType<type_id>::scalar_t;
-  using scalar_t2 = typename MarlinScalarType<type_id>::scalar_t2;
-  scalar_t2 s = MarlinScalarType<type_id>::num2num2(
-      reinterpret_cast<scalar_t*>(&frag_s)[i]);
-  frag_b[0] = __hmul2(frag_b[0], s);
-  frag_b[1] = __hmul2(frag_b[1], s);
-}
-
-template <vllm::ScalarTypeId type_id>
-__device__ inline void scale_and_sub(
-    typename MarlinScalarType<type_id>::FragB& frag_b,
-    typename MarlinScalarType<type_id>::scalar_t s,
-    typename MarlinScalarType<type_id>::scalar_t zp) {
-  using scalar_t = typename MarlinScalarType<type_id>::scalar_t;
-  using scalar_t2 = typename MarlinScalarType<type_id>::scalar_t2;
-  scalar_t2 s2 = MarlinScalarType<type_id>::num2num2(s);
-  scalar_t2 zp2 = MarlinScalarType<type_id>::num2num2(zp);
-  frag_b[0] = __hfma2(frag_b[0], s2, __hneg2(zp2));
-  frag_b[1] = __hfma2(frag_b[1], s2, __hneg2(zp2));
-}
-
-template <vllm::ScalarTypeId type_id>
-__device__ inline void sub_zp(
-    typename MarlinScalarType<type_id>::FragB& frag_b,
-    typename MarlinScalarType<type_id>::scalar_t2& frag_zp, int i) {
-  using scalar_t = typename MarlinScalarType<type_id>::scalar_t;
-  using scalar_t2 = typename MarlinScalarType<type_id>::scalar_t2;
-  scalar_t2 zp = MarlinScalarType<type_id>::num2num2(
-      reinterpret_cast<scalar_t*>(&frag_zp)[i]);
-  frag_b[0] = __hsub2(frag_b[0], zp);
-  frag_b[1] = __hsub2(frag_b[1], zp);
-}
-
-// Given 2 floats multiply by 2 scales (halves)
-template <vllm::ScalarTypeId type_id>
-__device__ inline void scale_float(
-    float* c, typename MarlinScalarType<type_id>::FragS& s) {
-  using scalar_t = typename MarlinScalarType<type_id>::scalar_t;
-  scalar_t* s_ptr = reinterpret_cast<scalar_t*>(&s);
-  c[0] = __fmul_rn(c[0], MarlinScalarType<type_id>::num2float(s_ptr[0]));
-  c[1] = __fmul_rn(c[1], MarlinScalarType<type_id>::num2float(s_ptr[1]));
-}
-
-// Wait until barrier reaches `count`, then lock for current threadblock.
-__device__ inline void barrier_acquire(int* lock, int count) {
-  if (threadIdx.x == 0) {
-    int state = -1;
-    do
-      // Guarantee that subsequent writes by this threadblock will be visible
-      // globally.
-      asm volatile("ld.global.acquire.gpu.b32 %0, [%1];\n"
-                   : "=r"(state)
-                   : "l"(lock));
-    while (state != count);
-  }
-  __syncthreads();
-}
-
-// Release barrier and increment visitation count.
-__device__ inline void barrier_release(int* lock, bool reset = false) {
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    if (reset) {
-      lock[0] = 0;
-      return;
-    }
-    int val = 1;
-    // Make sure that all writes since acquiring this barrier are visible
-    // globally, while releasing the barrier.
-    asm volatile("fence.acq_rel.gpu;\n");
-    asm volatile("red.relaxed.gpu.global.add.s32 [%0], %1;\n"
-                 :
-                 : "l"(lock), "r"(val));
-  }
-}
-
-// Wait until value of lock to be negative, and then add 1
-__device__ inline void wait_negative_and_add(int* lock) {
-  if (threadIdx.x == 0) {
-    int state = 0;
-    do
-      // Guarantee that subsequent writes by this threadblock will be visible
-      // globally.
-      asm volatile("ld.global.acquire.gpu.b32 %0, [%1];\n"
-                   : "=r"(state)
-                   : "l"(lock));
-    while (state >= 0);
-    atomicAdd(lock, 1);
-  }
-  __syncthreads();
-}
-#endif
 
 // Keep the legacy preprocessed expressions intact for byte-identical SASS.
 #undef MARLIN_MOE_DEVICE
@@ -235,11 +54,7 @@ __device__ inline void wait_negative_and_add(int* lock) {
 #define MARLIN_B_LOAD_ITERS b_sh_wr_iters
 #endif
 
-template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
-          const vllm::ScalarTypeId b_type_id,  // B ScalarType id
-          const vllm::ScalarTypeId c_type_id,  // C ScalarType id
-          const vllm::ScalarTypeId s_type_id,  // B_SCALE ScalarType id
-          const int threads,          // number of threads in a threadblock
+template <const int threads,          // number of threads in a threadblock
           const int thread_m_blocks,  // number of 16x16 blocks in the m
                                       // dimension (batchsize) of the
                                       // threadblock
@@ -249,9 +64,6 @@ template <const vllm::ScalarTypeId a_type_id,  // A ScalarType id
                                       // only works when thread_m_blocks == 1
           const int stages,  // number of stages for the async global->shared
                              // fetch pipeline
-          const int group_blocks,  // number of consecutive 16x16 blocks
-                                   // with a separate quantization scale
-          const bool is_zp_float,  // is zero point of float16 type?
           const bool fuse_swiglu = false,
           const bool zero_lock_dp = false
           >
@@ -261,15 +73,12 @@ __device__ inline void MARLIN_MOE_DEVICE(
     int4* __restrict__ C,        // fp16 output buffer of shape mxn
     int4* __restrict__ C_tmp,    // fp32 tmp output buffer (for reduce)
     const int4* __restrict__ b_bias_ptr,
-    // Input scales for 8-bit A, or [gate_cap, up_cap] for fused BF16 w13.
+    // [gate_cap, up_cap] for fused w13, or null
     const float* __restrict__ a_scales_ptr,
     // fp16 quantization scales. shape (k/groupsize, n)
     const int4* __restrict__ scales_ptr,
     // fp16 global scale (for nvfp4// only)
     const float* __restrict__ global_scale_ptr,
-    // 4bit packed zero-points of shape
-    // (k/groupsize, n/pack_factor)
-    const int4* __restrict__ zp_ptr,
     const int32_t* __restrict__ sorted_token_ids_ptr,        // moe sorted_ids
     const int32_t* __restrict__ expert_ids_ptr,              // moe expert ids
     const int32_t* __restrict__ num_tokens_past_padded_ptr,  // moe num tokens
@@ -296,103 +105,26 @@ __device__ inline void MARLIN_MOE_DEVICE(
   // configurations, while requiring as few slow global cross-threadblock
   // reductions as possible.
 
-  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-  // FP8 computation is only supported for Ada Lovelace or newer architectures.
-  if constexpr (a_type_id == vllm::kFE4M3fn.id()) return;
-  #endif
-
-  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-  // Turing TensorCore only supports fp16 and int8
-  if constexpr (a_type_id != vllm::kFloat16.id() && a_type_id != vllm::kS8.id())
-    return;
-  #endif
-
   int num_tokens_past_padded = num_tokens_past_padded_ptr[0];
   constexpr int moe_block_size = m_block_size_8 ? 8 : (16 * thread_m_blocks);
 
-  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-  static constexpr auto num_bits =
-      vllm::ScalarType::from_id(b_type_id).size_bits();
-  // Disable use_fp16_accum for NVFP4 and cases when group_size == -1 &&
-  // num_bits == 4
-  constexpr bool use_fp16_accum =
-      a_type_id == vllm::kFloat16.id() &&
-      (!(b_type_id == vllm::kFE2M1f.id() && s_type_id == vllm::kFE4M3fn.id()) &&
-       !(group_blocks == -1 && num_bits == 4));
-  #else
-  constexpr bool use_fp16_accum = false;
-  #endif
-  using Adtype = MarlinScalarType<a_type_id>;
-  using Cdtype = MarlinScalarType<c_type_id>;
-
-  using scalar_t = typename MarlinScalarType<a_type_id>::scalar_t;
-  using scalar_t2 = typename MarlinScalarType<a_type_id>::scalar_t2;
-  using scalar_32bit_t = typename MarlinScalarType<a_type_id>::scalar_32bit_t;
-
-  using c_scalar_t = typename MarlinScalarType<c_type_id>::scalar_t;
-  using c_scalar_t2 = typename MarlinScalarType<c_type_id>::scalar_t2;
-
-  using FragA = typename MarlinScalarType<a_type_id>::FragA;
-  using FragB = typename MarlinScalarType<a_type_id>::FragB;
-  using FragC = typename MarlinScalarType<a_type_id>::FragC;
-  using FragS = typename MarlinScalarType<c_type_id>::FragS;
-  using FragZP = typename MarlinScalarType<c_type_id>::FragZP;
-
   extern __shared__ int4 sh[];
-  static constexpr auto a_type = vllm::ScalarType::from_id(a_type_id);
-  static constexpr auto b_type = vllm::ScalarType::from_id(b_type_id);
-  static constexpr auto c_type = vllm::ScalarType::from_id(c_type_id);
-  static constexpr auto s_type = vllm::ScalarType::from_id(s_type_id);
-  if constexpr (b_type == vllm::kFE2M1f) {
-    static_assert(s_type == vllm::kFE4M3fn && group_blocks == 1 ||
-                  s_type == vllm::kFE8M0fnu && group_blocks == 2);
-  } else if constexpr (b_type == vllm::kFE4M3fn && s_type == vllm::kFE8M0fnu) {
-    static_assert(group_blocks == 2);
-  } else if constexpr (std::is_same<scalar_t, nv_bfloat16>::value) {
-    static_assert(s_type == vllm::kBFloat16);
-  } else if constexpr (std::is_same<scalar_t, half>::value) {
-    static_assert(s_type == vllm::kFloat16);
-  }
-
-  constexpr bool is_a_8bit = a_type.size_bits() == 8;
   const bool has_caps = fuse_swiglu && (a_scales_ptr != nullptr);
   const float gate_cap = has_caps ? a_scales_ptr[0] : 0.0f;
   const float up_cap = has_caps ? a_scales_ptr[1] : 0.0f;
   if constexpr (fuse_swiglu) {
-    static_assert(!is_a_8bit && thread_n_blocks % 2 == 0 && c_type == vllm::kBFloat16);
+    static_assert(thread_n_blocks % 2 == 0);
     if ((prob_n & 15) || mul_topk_weights || use_atomic_add ||
         (has_caps && (!(gate_cap > 0.0f) || !(up_cap > 0.0f)))) __trap();
   }
-  if constexpr (!is_a_8bit) {
-    static_assert(std::is_same<scalar_t, c_scalar_t>::value);
-  }
-  constexpr bool has_zp = b_type == vllm::kU4 || b_type == vllm::kU8;
-  constexpr bool is_int_type = b_type == vllm::kU4 || b_type == vllm::kU8 ||
-                               b_type == vllm::kS4 || b_type == vllm::kS8 ||
-                               b_type == vllm::kU4B8 || b_type == vllm::kU8B128;
-  constexpr bool is_8bit_scale = s_type.size_bits() == 8;
-  // see comments of dequant.h for more details
-  constexpr bool dequant_skip_flop =
-      is_a_8bit || (b_type == vllm::kFE4M3fn && !(s_type == vllm::kFE8M0fnu)) ||
-      b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn ||
-      has_zp && !is_zp_float && !std::is_same<scalar_t, nv_bfloat16>::value ||
-      has_zp && !is_zp_float && !(b_type == vllm::kU8);
-
   // Global scales are loaded from constant-memory `global_scale_ptr` at point
   // of use (`read_moe_block_data` for w2, `write_result` for w13) so neither
   // scale occupies a live register across the K-loop (keeps m64 at 0 spills).
 
-  static_assert(group_blocks != 0,
-                "runtime activation ordering is not supported");
-
-  constexpr int pack_factor = 32 / b_type.size_bits();
+  constexpr int pack_factor = 8;  // 4-bit weights in an int32
   static_assert(thread_m_blocks == 1 || !m_block_size_8);
-  const int group_size = group_blocks == -1 ? prob_k : group_blocks * 16;
-  const int scales_expert_stride =
-      prob_n * prob_k / group_size / (is_8bit_scale ? 16 : 8);
-  const int zp_expert_stride =
-      is_zp_float ? prob_n * prob_k / group_size / 8
-                  : prob_n * prob_k / group_size / (pack_factor * 4);
+  // One FE4M3 scale per 16 rows, 16 scales per int4.
+  const int scales_expert_stride = prob_n * prob_k / 16 / 16;
   const int b_bias_expert_stride = prob_n / 8;
 
   // parallel: num valid moe blocks
@@ -431,16 +163,6 @@ __device__ inline void MARLIN_MOE_DEVICE(
     }
 
     iters = div_ceil(k_tiles * part2_mn_tiles, gridDim.x);
-
-    if constexpr (group_blocks != -1) {
-      if (group_blocks >= thread_k_blocks) {
-        // Ensure that the number of tiles in each stripe is a multiple of the
-        // groupsize; this avoids an annoying special case where a stripe starts
-        // in the middle of group.
-        iters = (group_blocks / thread_k_blocks) *
-                div_ceil(iters, (group_blocks / thread_k_blocks));
-      }
-    }
   }
 
   int slice_row = 0;
@@ -463,8 +185,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
   int old_expert_id = 0;
   int64_t B_expert_off = 0;
 
-  float* sh_a_s = reinterpret_cast<float*>(sh);
-  int4* sh_block_sorted_ids_int4 = sh + (is_a_8bit ? (4 * thread_m_blocks) : 0);
+  int4* sh_block_sorted_ids_int4 = sh;
   int4* sh_rd_block_sorted_ids_int4 =
       sh_block_sorted_ids_int4 + moe_block_size / 4;
   int4* sh_block_topk_weights_int4 =
@@ -476,8 +197,8 @@ __device__ inline void MARLIN_MOE_DEVICE(
       reinterpret_cast<int*>(sh_block_sorted_ids_int4);
   int32_t* sh_rd_block_sorted_ids =
       reinterpret_cast<int*>(sh_rd_block_sorted_ids_int4);
-  c_scalar_t2* sh_block_topk_weights =
-      reinterpret_cast<c_scalar_t2*>(sh_block_topk_weights_int4);
+  nv_bfloat162* sh_block_topk_weights =
+      reinterpret_cast<nv_bfloat162*>(sh_block_topk_weights_int4);
 
   int32_t block_num_valid_tokens = 0;
   int32_t locks_off = 0;
@@ -531,22 +252,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
         }
       }
 
-  #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-
-      if constexpr (moe_block_size >= 16)
-        local_count += __shfl_down_sync(0xFFFFFFFF, local_count, 16);
-      if constexpr (moe_block_size >= 8)
-        local_count += __shfl_down_sync(0xFFFFFFFF, local_count, 8);
-      if constexpr (moe_block_size >= 4)
-        local_count += __shfl_down_sync(0xFFFFFFFF, local_count, 4);
-      if constexpr (moe_block_size >= 2)
-        local_count += __shfl_down_sync(0xFFFFFFFF, local_count, 2);
-
-      local_count += __shfl_down_sync(0xFFFFFFFF, local_count, 1);
-      block_num_valid_tokens = local_count;
-  #else
       block_num_valid_tokens = __reduce_add_sync(0xffffffff, local_count);
-  #endif
 
       if (lane_id == 0)
         reinterpret_cast<int*>(sh_new)[0] = block_num_valid_tokens;
@@ -559,11 +265,9 @@ __device__ inline void MARLIN_MOE_DEVICE(
       if (mul_topk_weights) {
         idx = idx < prob_m_top_k ? idx : 0;
         float topk_weight_tmp = topk_weights_ptr[idx];
-        if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
-          topk_weight_tmp *= global_scale_ptr[2 * expert_id];
-        }
-        c_scalar_t2 topk_weight_val =
-            Cdtype::num2num2(Cdtype::float2num(topk_weight_tmp));
+        topk_weight_tmp *= global_scale_ptr[2 * expert_id];
+        nv_bfloat162 topk_weight_val =
+            Bf16::num2num2(Bf16::float2num(topk_weight_tmp));
         sh_block_topk_weights[threadIdx.x] = topk_weight_val;
       }
     }
@@ -586,9 +290,6 @@ __device__ inline void MARLIN_MOE_DEVICE(
 
     B_expert_off = expert_id * prob_n * prob_k / (pack_factor * 4);
     scales_ptr += (expert_id - old_expert_id) * scales_expert_stride;
-    if constexpr (has_zp) {
-      zp_ptr += (expert_id - old_expert_id) * zp_expert_stride;
-    }
     if (has_bias) {
       b_bias_ptr += (expert_id - old_expert_id) * b_bias_expert_stride;
     }
@@ -605,21 +306,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
     if (slice_iters < 0 || slice_col_par >= part2_mn_tiles) slice_iters = 0;
     if (slice_iters == 0) return;
     if (slice_row + slice_iters > k_tiles) slice_iters = k_tiles - slice_row;
-    slice_count = 1;
-    slice_idx = 0;
-    int col_first = iters * div_ceil(k_tiles * slice_col_par, iters);
-    if (col_first <= k_tiles * (slice_col_par + 1)) {
-      int col_off = col_first - k_tiles * slice_col_par;
-      slice_count = div_ceil(k_tiles - col_off, iters);
-      if (col_off > 0) slice_count++;
-      int delta_first = iters * blockIdx.x - col_first;
-      if (delta_first < 0 || (col_off == 0 && delta_first == 0))
-        slice_idx = slice_count - 1;
-      else {
-        slice_idx = slice_count - 1 - delta_first / iters;
-        if (col_off > 0) slice_idx--;
-      }
-    }
+    find_slice_sharers(iters, k_tiles, slice_col_par, slice_count, slice_idx);
     if constexpr (fuse_swiglu) {
       if (slice_count > 1 && !use_fp32_reduce) __trap();
     }
@@ -632,36 +319,15 @@ __device__ inline void MARLIN_MOE_DEVICE(
     }
 
     if (first_init && use_atomic_add && slice_count > 1 && slice_idx == 0) {
-      constexpr int threads_per_m = 16 * thread_n_blocks / 8;
-      int m_per_thread =
-          div_ceil(block_num_valid_tokens, threads / threads_per_m);
-      for (int i = 0; i < m_per_thread; i++) {
-        int row = threads / threads_per_m * i + threadIdx.x / threads_per_m;
-        if (row < block_num_valid_tokens) {
-          int64_t sorted_row = sh_block_sorted_ids[row];
-          int col = slice_col * 16 * thread_n_blocks / 8 +
-                    threadIdx.x % threads_per_m;
-          C[sorted_row * prob_n / 8 + col] = {0, 0, 0, 0};
-        }
-      }
-      // After write zero to output, write a negative value to lock.
-      // Every SM that processes the same slice would wait for
-      // the negative value, and then atomicAdd 1 to it.
-      // After all SMs are processed, the lock value would back to 0 again.
-      __syncthreads();
-      if (threadIdx.x == 0) locks[locks_off] = 1 - slice_count;
+      zero_slice<threads, thread_n_blocks>(
+          C, prob_n, slice_col, sh_block_sorted_ids, block_num_valid_tokens,
+          &locks[locks_off], slice_count);
     }
 
     if (slice_col == n_tiles) {
       slice_col = 0;
       par_id++;
       update_next_moe_block_data();
-    }
-    if (is_a_8bit && (first_init || slice_col == 0)) {
-      __syncthreads();
-      cp_async1_ca_pred(&sh_a_s[threadIdx.x],
-                        &a_scales_ptr[sh_rd_block_sorted_ids[threadIdx.x]],
-                        threadIdx.x < block_num_valid_tokens);
     }
   };
 
@@ -672,12 +338,6 @@ __device__ inline void MARLIN_MOE_DEVICE(
       slice_col = slice_col_par % n_tiles;
       slice_iters = k_tiles;
       update_next_moe_block_data();
-      if (is_a_8bit) {
-        __syncthreads();
-        cp_async1_ca_pred(&sh_a_s[threadIdx.x],
-                          &a_scales_ptr[sh_rd_block_sorted_ids[threadIdx.x]],
-                          threadIdx.x < block_num_valid_tokens);
-      }
     }
   };
 
@@ -690,12 +350,6 @@ __device__ inline void MARLIN_MOE_DEVICE(
         slice_iters = k_tiles;
         dp_mn_tile++;
         update_next_moe_block_data();
-        if constexpr (is_a_8bit) {
-          __syncthreads();
-          cp_async1_ca_pred(&sh_a_s[threadIdx.x],
-                            &a_scales_ptr[sh_rd_block_sorted_ids[threadIdx.x]],
-                            threadIdx.x < block_num_valid_tokens);
-        }
       } else {
         slice_iters = 0;
       }
@@ -722,11 +376,11 @@ __device__ inline void MARLIN_MOE_DEVICE(
   // A sizes/strides
 
   // stride of the A matrix in global memory
-  int a_gl_stride = prob_k / (is_a_8bit ? 16 : 8);
+  int a_gl_stride = prob_k / 8;
   // stride of an A matrix tile in shared memory
-  constexpr int a_sh_stride = 16 * thread_k_blocks / (is_a_8bit ? 16 : 8);
+  constexpr int a_sh_stride = 16 * thread_k_blocks / 8;
   // delta between subsequent A tiles in global memory
-  constexpr int a_gl_rd_delta_o = 16 * thread_k_blocks / (is_a_8bit ? 16 : 8);
+  constexpr int a_gl_rd_delta_o = 16 * thread_k_blocks / 8;
   // between subsequent accesses within a tile
   int a_gl_rd_delta_i = a_gl_stride * (threads / a_gl_rd_delta_o);
   // between shared memory writes
@@ -741,16 +395,12 @@ __device__ inline void MARLIN_MOE_DEVICE(
   constexpr int a_sh_wr_iters = div_ceil(a_sh_stage, a_sh_wr_delta);
 
   // B sizes/strides
-  int b_gl_stride = 16 * prob_n / (pack_factor * (is_a_8bit ? 2 : 4));
-  constexpr int b_sh_stride =
-      ((thread_n_blocks * 16) * 16 / pack_factor) / (is_a_8bit ? 2 : 4);
-  constexpr int b_thread_vecs = b_type.size_bits() == 4 ? 1 : 2;
-  constexpr int b_sh_stride_threads = b_sh_stride / b_thread_vecs;
+  int b_gl_stride = 16 * prob_n / (pack_factor * 4);
+  constexpr int b_sh_stride = ((thread_n_blocks * 16) * 16 / pack_factor) / 4;
 
-  int b_gl_rd_delta_o = b_gl_stride * thread_k_blocks / (is_a_8bit ? 2 : 1);
-  constexpr int b_sh_wr_delta = threads * b_thread_vecs;
-  constexpr int b_sh_stage =
-      b_sh_stride * thread_k_blocks / (is_a_8bit ? 2 : 1);
+  int b_gl_rd_delta_o = b_gl_stride * thread_k_blocks;
+  constexpr int b_sh_wr_delta = threads;
+  constexpr int b_sh_stage = b_sh_stride * thread_k_blocks;
 #ifdef MARLIN_MOE_M64
   constexpr int b_sh_load_iters = b_sh_stage / b_sh_wr_delta;
   constexpr int b_sh_wr_iters = 2 * b_sh_load_iters;
@@ -759,34 +409,19 @@ __device__ inline void MARLIN_MOE_DEVICE(
 #endif
 
   // Scale sizes/strides
-  int s_gl_stride = prob_n / (is_8bit_scale ? 16 : 8);
-  constexpr int s_sh_stride = 16 * thread_n_blocks / (is_8bit_scale ? 16 : 8);
-  constexpr int s_tb_groups =
-      group_blocks != -1 && group_blocks < thread_k_blocks
-          ? thread_k_blocks / group_blocks
-          : 1;
-  constexpr int s_sh_stage = s_tb_groups * s_sh_stride;
-  int s_gl_rd_delta = s_gl_stride;
+  int s_gl_stride = prob_n / 16;
+  constexpr int s_sh_stride = thread_n_blocks;
+  constexpr int s_sh_stage = thread_k_blocks * s_sh_stride;
 
-  constexpr int tb_n_warps = thread_n_blocks / (is_a_8bit ? 2 : 4);
+  constexpr int tb_n_warps = thread_n_blocks / 4;
 #ifdef MARLIN_MOE_M64
   // Two groups of warps share each staged B tile and own distinct halves of m64.
   constexpr int warp_m_blocks = thread_m_blocks / 2;
   constexpr int warp_group_threads = threads / 2;
-  static_assert(thread_m_blocks == 4 && !is_a_8bit && !has_zp &&
-                group_blocks > 0 && warp_group_threads == 32 * tb_n_warps);
+  static_assert(thread_m_blocks == 4 && warp_group_threads == 32 * tb_n_warps);
   const int mma_thread = threadIdx.x % warp_group_threads;
   const int mma_row = threadIdx.x / warp_group_threads * (16 * warp_m_blocks);
 #endif
-
-  // Zero-points sizes/strides
-  int zp_gl_stride = is_zp_float ? prob_n / 8 : (prob_n / pack_factor) / 4;
-  constexpr int zp_sh_stride = is_zp_float
-                                   ? 16 * thread_n_blocks / 8
-                                   : ((16 * thread_n_blocks) / pack_factor) / 4;
-  constexpr int zp_tb_groups = s_tb_groups;
-  constexpr int zp_sh_stage = has_zp ? zp_tb_groups * zp_sh_stride : 0;
-  int zp_gl_rd_delta = zp_gl_stride;
 
   // Global A read index of current thread.
   int a_gl_rd_row = threadIdx.x / a_gl_rd_delta_o;
@@ -814,111 +449,43 @@ __device__ inline void MARLIN_MOE_DEVICE(
 
   b_gl_rd += B_expert_off + b_sh_stride * slice_col;
   b_gl_rd += b_gl_rd_delta_o * slice_row;
-  auto b_sh_rd = MARLIN_MMA_THREAD * b_thread_vecs;
+  auto b_sh_rd = MARLIN_MMA_THREAD;
   b_sh_rd += b_sh_rd / b_sh_stride * (b_sh_stride * (b_sh_wr_iters - 1));
 
-  int s_gl_rd;
-  if constexpr (group_blocks == -1) {
-    s_gl_rd = s_sh_stride * slice_col + threadIdx.x;
-  } else if constexpr (group_blocks >= thread_k_blocks) {
-    s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) +
-              s_sh_stride * slice_col + threadIdx.x;
-  } else {
-    s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
-                             threadIdx.x / s_sh_stride) +
-              s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
-  }
+  int s_gl_rd =
+      s_gl_stride * (thread_k_blocks * slice_row + threadIdx.x / s_sh_stride) +
+      s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
   auto s_sh_wr = threadIdx.x;
   bool s_sh_wr_pred = threadIdx.x < s_sh_stage;
 
-  // Zero-points
-  int zp_gl_rd;
-  if constexpr (has_zp) {
-    if constexpr (group_blocks == -1) {
-      zp_gl_rd = zp_sh_stride * slice_col + threadIdx.x;
-    } else if constexpr (group_blocks >= thread_k_blocks) {
-      zp_gl_rd = zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) +
-                 zp_sh_stride * slice_col + threadIdx.x;
-    } else {
-      zp_gl_rd = zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
-                                 threadIdx.x / zp_sh_stride) +
-                 zp_sh_stride * slice_col + threadIdx.x % zp_sh_stride;
-    }
-  }
-  auto zp_sh_wr = threadIdx.x;
-  bool zp_sh_wr_pred = zp_sh_stage > 0 && threadIdx.x < zp_sh_stage;
-
-  // We use a different scale layout for grouped and column-wise quantization as
-  // we scale a `half2` tile in column-major layout in the former and in
-  // row-major in the latter case.
-  int s_sh_rd;
-  if constexpr (is_a_8bit) {
-    s_sh_rd = 4 * ((threadIdx.x / 32) % tb_n_warps) + (threadIdx.x % 4);
-  } else if constexpr (group_blocks != -1)
-    s_sh_rd = 8 * ((threadIdx.x / 32) % tb_n_warps) + (threadIdx.x % 32) / 4;
-  else if constexpr (group_blocks == -1 &&
-                     (m_block_size_8 || (has_zp && !dequant_skip_flop)))
-    s_sh_rd = 8 * ((threadIdx.x / 32) % tb_n_warps) + (threadIdx.x % 32) / 8;
-  else
-    s_sh_rd = 8 * ((threadIdx.x / 32) % tb_n_warps) + (threadIdx.x % 32) % 4;
+  int s_sh_rd =
+      8 * ((threadIdx.x / 32) % tb_n_warps) + (threadIdx.x % 32) / 4;
 
   int bias_sh_rd;
   if constexpr (m_block_size_8) {
     bias_sh_rd = 8 * ((threadIdx.x / 32) % tb_n_warps) + (threadIdx.x % 32) / 8;
   } else {
-    bias_sh_rd = (is_a_8bit ? 4 : 8) * ((threadIdx.x / 32) % tb_n_warps) +
+    bias_sh_rd = 8 * ((threadIdx.x / 32) % tb_n_warps) +
                  (threadIdx.x % 32) % 4;
   }
 
   int bias_sh_wr = threadIdx.x;
   int bias_gl_rd = (thread_n_blocks * 16 / 8) * slice_col + threadIdx.x;
 
-  // Zero-points have the same read layout as the scales
-  // (without column-wise case)
-  constexpr int num_col_threads = 8;
-  constexpr int num_row_threads = 4;
-  constexpr int num_ints_per_thread = 8 / pack_factor;
-  int zp_sh_rd;
-  if constexpr (has_zp) {
-    if constexpr (is_zp_float) {
-      if constexpr (group_blocks != -1) {
-        zp_sh_rd =
-            8 * ((threadIdx.x / 32) % tb_n_warps) + (threadIdx.x % 32) / 4;
-      }
-    } else if (is_a_8bit) {
-      zp_sh_rd = num_ints_per_thread * num_col_threads *
-                     ((threadIdx.x / 32) % tb_n_warps / 2) +
-                 num_ints_per_thread * ((threadIdx.x % 32) / num_row_threads);
-    } else {
-      zp_sh_rd = num_ints_per_thread * num_col_threads *
-                     ((threadIdx.x / 32) % tb_n_warps) +
-                 num_ints_per_thread * ((threadIdx.x % 32) / num_row_threads);
-    }
-  }
-
-  // To ensure that writing and reading A tiles to/from shared memory, the
-  // latter in fragment format, is fully bank conflict free, we need to use a
-  // rather fancy XOR-based layout. The key here is that neither reads nor
-  // writes of the 16-byte `int4` blocks of 8 consecutive threads involve the
-  // same shared memory banks. Further, it seems (based on NSight-Compute) that
-  // each warp must also write a consecutive memory segment?
-  auto transform_a = [&](int i) {
-    int row = i / a_gl_rd_delta_o;
-    return a_gl_rd_delta_o * row + (i % a_gl_rd_delta_o) ^ (row % 8);
-  };
   // Since the computation of this remapping is non-trivial and, due to our main
   // loop unrolls, all shared memory accesses are static, we simply precompute
   // both transformed reads and writes.
   int a_sh_wr_trans[a_sh_wr_iters];
   #pragma unroll
   for (int i = 0; i < a_sh_wr_iters; i++)
-    a_sh_wr_trans[i] = transform_a(a_sh_wr_delta * i + a_sh_wr);
+    a_sh_wr_trans[i] = transform_a<a_sh_stride>(a_sh_wr_delta * i + a_sh_wr);
   int a_sh_rd_trans[b_sh_wr_iters][MARLIN_MMA_M_BLOCKS];
   #pragma unroll
   for (int i = 0; i < b_sh_wr_iters; i++) {
   #pragma unroll
     for (int j = 0; j < MARLIN_MMA_M_BLOCKS; j++)
-      a_sh_rd_trans[i][j] = transform_a(2 * i + a_sh_rd_delta_i * j + a_sh_rd);
+      a_sh_rd_trans[i][j] =
+          transform_a<a_sh_stride>(2 * i + a_sh_rd_delta_i * j + a_sh_rd);
   }
 
   // Since B-accesses have non-constant stride they have to be computed at
@@ -943,46 +510,16 @@ __device__ inline void MARLIN_MOE_DEVICE(
           : (sh_size_b_red_min + sh_bias_size);
 
   int4* sh_bias = sh_new + sh_size_b_red_min;
-  int4* sh_zp = sh_new + sh_b_red_bias_size;
   constexpr int sh_s_size = stages * s_sh_stage;
-  int4* sh_s = sh_zp + (stages * zp_sh_stage);
+  int4* sh_s = sh_new + sh_b_red_bias_size;
   int4* sh_a = sh_s + sh_s_size;
 
   // Register storage for double buffer of shared memory reads.
   FragA frag_a[2][MARLIN_MMA_M_BLOCKS];
-  I4 frag_b_quant[2][b_thread_vecs];
-  FragC frag_c[MARLIN_MMA_M_BLOCKS][is_a_8bit ? 2 : 4][2];
-  FragC frag_c_tmp[MARLIN_MMA_M_BLOCKS][is_a_8bit ? 2 : 4][2];
+  I4 frag_b_quant[2];
+  FragC frag_c[MARLIN_MMA_M_BLOCKS][4][2];
   FragS frag_s[2][4];
   FragS frag_bias[2][4];
-  int frag_qzp[2][num_ints_per_thread];  // Zero-points
-  FragZP frag_zp;                        // Zero-points in fp16
-  FragZP frag_zpf[2];                    // Zero-points in fp16 in HQQ
-
-  if constexpr (is_a_8bit && group_blocks != -1) {
-  #pragma unroll
-    for (int j = 0; j < 2; j++) {
-  #pragma unroll
-      for (int i = 0; i < thread_m_blocks; i++) {
-  #pragma unroll
-        for (int g = 0; g < 4; g++) {
-          frag_c_tmp[i][j][0][g] = 0.0f;
-        }
-
-  #pragma unroll
-        for (int g = 0; g < 4; g++) {
-          frag_c_tmp[i][j][1][g] = 0.0f;
-        }
-      }
-    }
-  }
-
-  // Zero accumulators.
-  auto zero_accums = [&]() {
-  #pragma unroll
-    for (int i = 0; i < MARLIN_MMA_M_BLOCKS * 4 * 2 * 4; i++)
-      reinterpret_cast<float*>(frag_c)[i] = 0;
-  };
 
   // Asynchronously fetch the next A, B and s tile from global to the next
   // shared memory pipeline location.
@@ -1003,7 +540,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
 
       int4* sh_b_stage = sh_b + b_sh_stage * pipe;
   #pragma unroll
-      for (int i = 0; i < (MARLIN_B_LOAD_ITERS * b_thread_vecs); i++) {
+      for (int i = 0; i < MARLIN_B_LOAD_ITERS; i++) {
         constexpr int count = div_ceil(b_sh_stride, threads);
         int b_gl_idx =
             b_gl_rd + (i % count) * threads +
@@ -1014,45 +551,15 @@ __device__ inline void MARLIN_MOE_DEVICE(
 
       b_gl_rd += b_gl_rd_delta_o;
 
-      if constexpr (group_blocks != -1) {
-        int4* sh_s_stage = sh_s + s_sh_stage * pipe;
-
-        // Only fetch scales if this tile starts a new group
-        if (pipe % div_ceil(group_blocks, thread_k_blocks) == 0) {
-          if (s_sh_wr_pred) {
-            cp_async4(&sh_s_stage[s_sh_wr], &scales_ptr[s_gl_rd]);
-          }
-          s_gl_rd += s_gl_rd_delta * s_tb_groups;
-        }
+      int4* sh_s_stage = sh_s + s_sh_stage * pipe;
+      if (s_sh_wr_pred) {
+        cp_async4(&sh_s_stage[s_sh_wr], &scales_ptr[s_gl_rd]);
       }
-
-      if constexpr (has_zp && group_blocks != -1) {
-        int4* sh_zp_stage = sh_zp + zp_sh_stage * pipe;
-
-        // Only fetch zero points if this tile starts a new group
-        if (pipe % div_ceil(group_blocks, thread_k_blocks) == 0) {
-          if (zp_sh_wr_pred) {
-            cp_async4(&sh_zp_stage[zp_sh_wr], &zp_ptr[zp_gl_rd]);
-          }
-          zp_gl_rd += zp_gl_rd_delta * zp_tb_groups;
-        }
-      }
+      s_gl_rd += s_gl_stride * thread_k_blocks;
     }
     // Insert a fence even when we are winding down the pipeline to ensure that
     // waiting is also correct at this point.
     cp_async_fence();
-  };
-
-  auto fetch_col_zp_to_shared = [&]() {
-    if (zp_sh_wr_pred) {
-      cp_async4(&sh_zp[zp_sh_wr], &zp_ptr[zp_gl_rd]);
-    }
-  };
-
-  auto fetch_col_scale_to_shared = [&]() {
-    if (s_sh_wr_pred) {
-      cp_async4(&sh_s[s_sh_wr], &scales_ptr[s_gl_rd]);
-    }
   };
 
   // Wait until the next thread tile has been loaded to shared memory.
@@ -1071,432 +578,29 @@ __device__ inline void MARLIN_MOE_DEVICE(
     int4* sh_a_stage = sh_a + moe_block_size * a_sh_stride * pipe;
   #pragma unroll
     for (int i = 0; i < MARLIN_MMA_M_BLOCKS; i++)
-      ldsm<m_block_size_8 ? 2 : 4, a_type_id>(
+      ldsm<m_block_size_8 ? 2 : 4>(
           frag_a[k % 2][i], &sh_a_stage[a_sh_rd_trans[k % b_sh_wr_iters][i]]);
     int4* sh_b_stage = sh_b + b_sh_stage * pipe;
 
+    // One pass: as a plain statement nvcc schedules this load differently.
   #pragma unroll
-    for (int i = 0; i < b_thread_vecs; i++) {
-      frag_b_quant[k % 2][i] = *reinterpret_cast<I4*>(
-          &sh_b_stage[b_sh_stride * (k % b_sh_wr_iters) + b_sh_rd + i]);
+    for (int i = 0; i < 1; i++) {
+      frag_b_quant[k % 2] = *reinterpret_cast<I4*>(
+          &sh_b_stage[b_sh_stride * (k % b_sh_wr_iters) + b_sh_rd]);
     }
   };
 
   auto fetch_scales_to_registers = [&](int k, int full_pipe) {
     int pipe = full_pipe % stages;
-    using IT1 = typename std::conditional_t<is_a_8bit, int2, int4>;
-    using IT0 = typename std::conditional_t<is_a_8bit, int, int2>;
-    constexpr int group_blocks2 = div_ceil(group_blocks, is_a_8bit ? 2 : 1);
+    auto warp_id = MARLIN_MMA_THREAD / 32;
+    int warp_row = warp_id / tb_n_warps;
 
-    if constexpr (group_blocks == -1) {
-      // Load only when starting a new slice.
-      if (k == 0 && full_pipe == 0 && dequant_skip_flop) {
-        reinterpret_cast<int4*>(&frag_s)[0] = sh_s[s_sh_rd];
-        reinterpret_cast<int4*>(&frag_s)[1] = sh_s[s_sh_rd + 4];
-      }
-    } else if constexpr (group_blocks >= thread_k_blocks) {
-      constexpr int g = group_blocks / thread_k_blocks;
-      if (pipe % g == 0) {
-        if (k % b_sh_wr_iters == 0) {
-          int4* sh_s_stage = sh_s + s_sh_stage * (g * (pipe / g));
-          reinterpret_cast<int4*>(&frag_s[k % 2])[0] = sh_s_stage[s_sh_rd];
-        } else {
-          reinterpret_cast<int4*>(&frag_s[1])[0] =
-              reinterpret_cast<int4*>(&frag_s[0])[0];
-        }
-      }
-    } else if (group_blocks2 < b_sh_wr_iters || k % b_sh_wr_iters == 0) {
-      auto warp_id = MARLIN_MMA_THREAD / 32;
-      int warp_row = warp_id / tb_n_warps;
+    int k_blocks = b_sh_wr_iters * warp_row + k % b_sh_wr_iters;
 
-      int k_blocks = b_sh_wr_iters * warp_row + k % b_sh_wr_iters;
-      int cur_group_id = k_blocks / group_blocks2;
+    int4* sh_s_stage = sh_s + s_sh_stage * pipe;
 
-      int4* sh_s_stage = sh_s + s_sh_stage * pipe;
-
-      if constexpr (!is_8bit_scale) {
-        reinterpret_cast<int4*>(&frag_s[k % 2])[0] =
-            sh_s_stage[s_sh_rd + cur_group_id * s_sh_stride];
-      } else {
-        reinterpret_cast<int2*>(&frag_s[k % 2])[0] = reinterpret_cast<int2*>(
-            sh_s_stage)[s_sh_rd + cur_group_id * (2 * s_sh_stride)];
-      }
-    } else if (group_blocks >= b_sh_wr_iters) {
-      if constexpr (!is_8bit_scale) {
-        reinterpret_cast<int4*>(&frag_s[1])[0] =
-            reinterpret_cast<int4*>(&frag_s[0])[0];
-      } else {
-        reinterpret_cast<int2*>(&frag_s[1])[0] =
-            reinterpret_cast<int2*>(&frag_s[0])[0];
-      }
-    }
-  };
-
-  auto fetch_zp_to_registers = [&](int k, int full_pipe) {
-    static_assert(!has_zp || group_blocks != 0);
-
-    if constexpr (has_zp && !is_zp_float) {
-      int pipe = full_pipe % stages;
-
-      if constexpr (group_blocks == -1) {
-        // load only when starting a new slice
-        if (k == 0 && full_pipe == 0 || is_a_8bit) {
-  #pragma unroll
-          for (int i = 0; i < num_ints_per_thread; i++) {
-            frag_qzp[k % 2][i] = (reinterpret_cast<int*>(sh_zp))[zp_sh_rd + i];
-          }
-        }
-      } else if constexpr (group_blocks >= thread_k_blocks) {
-        constexpr int g = group_blocks / thread_k_blocks;
-        if (pipe % g == 0 && k % b_sh_wr_iters == 0 || is_a_8bit) {
-          int4* sh_zp_stage = sh_zp + zp_sh_stage * (g * (pipe / g));
-  #pragma unroll
-          for (int i = 0; i < num_ints_per_thread; i++) {
-            frag_qzp[k % 2][i] =
-                (reinterpret_cast<int*>(sh_zp_stage))[zp_sh_rd + i];
-          }
-        }
-      } else {
-        auto warp_id = threadIdx.x / 32;
-
-        int warp_row = warp_id / tb_n_warps;
-
-        int k_blocks = b_sh_wr_iters * warp_row + k % b_sh_wr_iters;
-        int cur_group_id = k_blocks / div_ceil(group_blocks, is_a_8bit ? 2 : 1);
-
-        int4* sh_zp_stage = sh_zp + zp_sh_stage * pipe;
-
-        sh_zp_stage += cur_group_id * zp_sh_stride;
-
-  #pragma unroll
-        for (int i = 0; i < num_ints_per_thread; i++) {
-          frag_qzp[k % 2][i] =
-              (reinterpret_cast<int*>(sh_zp_stage))[zp_sh_rd + i];
-        }
-      }
-    }
-
-    else if constexpr (has_zp && is_zp_float) {
-      int pipe = full_pipe % stages;
-
-      if constexpr (group_blocks != -1) {
-        if constexpr (group_blocks >= thread_k_blocks) {
-          constexpr int g = group_blocks / thread_k_blocks;
-          if (pipe % g == 0 && k % b_sh_wr_iters == 0) {
-            int4* sh_zp_stage = sh_zp + zp_sh_stage * (g * (pipe / g));
-            reinterpret_cast<int4*>(&frag_zpf[k % 2])[0] =
-                sh_zp_stage[zp_sh_rd];
-          }
-        } else if (group_blocks < b_sh_wr_iters || k % b_sh_wr_iters == 0) {
-          auto warp_id = threadIdx.x / 32;
-
-          int warp_row = warp_id / tb_n_warps;
-          int k_blocks = b_sh_wr_iters * warp_row + k % b_sh_wr_iters;
-          int cur_group_id = k_blocks / group_blocks;
-
-          int4* sh_zp_stage = sh_zp + zp_sh_stage * pipe;
-
-          reinterpret_cast<int4*>(&frag_zpf[k % 2])[0] =
-              sh_zp_stage[zp_sh_rd + cur_group_id * zp_sh_stride];
-        }
-      }
-    }
-  };
-
-  auto dequant_data = [&](int q, scalar_32bit_t* frag_b_ptr, int zp = 0) {
-    if constexpr (a_type.size_bits() != b_type.size_bits()) {
-      if constexpr (is_a_8bit && has_zp) {
-        sub_zp_and_dequant<scalar_32bit_t, b_type_id, dequant_skip_flop>(
-            q, frag_b_ptr, zp);
-      } else {
-        dequant<scalar_32bit_t, b_type_id, dequant_skip_flop>(q, frag_b_ptr);
-      }
-    }
-  };
-
-  // Execute the actual tensor core matmul of a sub-tile.
-  bool is_first_matmul_in_slice = true;
-  auto matmul = [&](int k, int pipe) {
-    if (is_a_8bit) return;
-    int k2 = k % 2;
-    constexpr int g =
-        group_blocks > 0 ? div_ceil(group_blocks, thread_k_blocks) : 1;
-    const bool is_new_zp =
-        (group_blocks > 0 && (group_blocks < b_sh_wr_iters || k == 0)) &&
-            (pipe % g == 0) ||
-        (group_blocks == -1 && is_first_matmul_in_slice);
-    if constexpr (has_zp && !is_zp_float) {
-      if (is_new_zp) {
-        if constexpr (group_blocks == -1) is_first_matmul_in_slice = false;
-        int zp_quant_0, zp_quant_1;
-
-        if constexpr (b_type.size_bits() == 4) {
-          zp_quant_0 = frag_qzp[k2][0];
-          zp_quant_1 = zp_quant_0 >> 8;
-        } else {
-          static_assert(b_type.size_bits() == 8);
-          zp_quant_0 = frag_qzp[k2][0];
-          zp_quant_1 = frag_qzp[k2][1];
-        }
-
-        dequant_data(zp_quant_0, reinterpret_cast<scalar_32bit_t*>(&frag_zp));
-        dequant_data(zp_quant_1,
-                     reinterpret_cast<scalar_32bit_t*>(&frag_zp) + 2);
-      }
-    }
-    if constexpr (!dequant_skip_flop && has_zp && is_zp_float) {
-      if (is_new_zp) {
-        reinterpret_cast<int4*>(&frag_zp)[0] =
-            reinterpret_cast<int4*>(&frag_zpf[k2])[0];
-      }
-    }
-
-    if constexpr (s_type == vllm::kFE4M3fn || s_type == vllm::kFE8M0fnu) {
-      int s_quant_0 = reinterpret_cast<int*>(frag_s[k2])[0];
-      int s_quant_1 = reinterpret_cast<int*>(frag_s[k2])[1];
-
-      dequant_fp8_scales<c_scalar_t2, s_type_id>(
-          s_quant_0, reinterpret_cast<c_scalar_t2*>(&frag_s[k2]));
-      dequant_fp8_scales<c_scalar_t2, s_type_id>(
-          s_quant_1, reinterpret_cast<c_scalar_t2*>(&frag_s[k2]) + 2);
-    }
-
-  // We have the m dimension as the inner loop in order to encourage overlapping
-  // dequantization and matmul operations.
-  #pragma unroll
-    for (int j = 0; j < 4; j++) {
-      FragB frag_b0;
-      FragB frag_b1;
-      int b_quant_0, b_quant_1;
-
-      if constexpr (b_type_id == vllm::kFE2M1f.id()) {
-        b_quant_1 = frag_b_quant[k2][0][j];
-        b_quant_0 = b_quant_1 << 8;
-      } else if constexpr (b_type.size_bits() == 4) {
-        b_quant_0 = frag_b_quant[k2][0][j];
-        b_quant_1 = b_quant_0 >> 8;
-      } else {
-        static_assert(b_type.size_bits() == 8);
-        int* frag_b_quant_ptr = reinterpret_cast<int*>(frag_b_quant[k2]);
-        b_quant_0 = frag_b_quant_ptr[j * 2 + 0];
-        b_quant_1 = frag_b_quant_ptr[j * 2 + 1];
-      }
-
-      dequant_data(b_quant_0, reinterpret_cast<scalar_32bit_t*>(&frag_b0));
-      dequant_data(b_quant_1, reinterpret_cast<scalar_32bit_t*>(&frag_b1));
-
-      if constexpr (dequant_skip_flop && has_zp && !is_zp_float && !is_a_8bit) {
-        sub_zp<a_type_id>(frag_b0, frag_zp[j], 0);
-        sub_zp<a_type_id>(frag_b1, frag_zp[j], 1);
-      }
-
-      if constexpr (!dequant_skip_flop && has_zp && !is_zp_float &&
-                    group_blocks == -1 && !is_a_8bit) {
-        int idx = (threadIdx.x / 4) % 2;
-        scalar_t2 s2 = Adtype::nums2num2(
-            reinterpret_cast<scalar_t*>(&frag_s[j / 2][j % 2 * 2 + 0])[idx],
-            reinterpret_cast<scalar_t*>(&frag_s[j / 2][j % 2 * 2 + 1])[idx]);
-        if (is_new_zp) frag_zp[j] = __hmul2(frag_zp[j], s2);
-        scale_and_sub<a_type_id>(frag_b0, s2.x, frag_zp[j].x);
-        scale_and_sub<a_type_id>(frag_b1, s2.y, frag_zp[j].y);
-      } else if constexpr (!dequant_skip_flop && has_zp && group_blocks != -1 &&
-                           !is_a_8bit) {
-        if (is_new_zp)
-          frag_zp[j] = __hmul2(frag_zp[j],
-                               *reinterpret_cast<scalar_t2*>(&frag_s[k2][j]));
-        scale_and_sub<a_type_id>(frag_b0, frag_s[k2][j][0].x, frag_zp[j].x);
-        scale_and_sub<a_type_id>(frag_b1, frag_s[k2][j][0].y, frag_zp[j].y);
-      } else if constexpr (group_blocks != -1 && !is_a_8bit) {
-        scale<a_type_id>(frag_b0, frag_s[k2][j], 0);
-        scale<a_type_id>(frag_b1, frag_s[k2][j], 1);
-      }
-
-  #pragma unroll
-      for (int i = 0; i < MARLIN_MMA_M_BLOCKS; i++) {
-        if constexpr (m_block_size_8) {
-          mma_trans<a_type_id, use_fp16_accum>(frag_a[k2][i], frag_b0, frag_b1,
-                                               frag_c[i][j][0]);
-        } else {
-          mma<a_type_id, use_fp16_accum>(frag_a[k2][i], frag_b0,
-                                         frag_c[i][j][0]);
-          mma<a_type_id, use_fp16_accum>(frag_a[k2][i], frag_b1,
-                                         frag_c[i][j][1]);
-        }
-      }
-    }
-  };
-
-  auto matmul_a8 = [&](int k) {
-    int k2 = k % 2;
-  #pragma unroll
-    for (int j = 0; j < 2; j++) {
-      FragB frag_b[2];
-
-      if (is_a_8bit && b_type.size_bits() == 4 && !has_zp) {
-        dequant_data(frag_b_quant[k2][0][j * 2],
-                     reinterpret_cast<scalar_32bit_t*>(&frag_b));
-        dequant_data(frag_b_quant[k2][0][j * 2 + 1],
-                     reinterpret_cast<scalar_32bit_t*>(&frag_b) + 2);
-      } else if (is_a_8bit && b_type.size_bits() == 4 && has_zp) {
-        int off = (threadIdx.x / 32) % 2 * 2 + j;
-        int zp = (frag_qzp[k2][0] >> (off * 8)) & 0xF;
-        dequant_data(frag_b_quant[k2][0][j * 2],
-                     reinterpret_cast<scalar_32bit_t*>(&frag_b), zp);
-        zp = (frag_qzp[k2][0] >> (off * 8 + 4)) & 0xF;
-        dequant_data(frag_b_quant[k2][0][j * 2 + 1],
-                     reinterpret_cast<scalar_32bit_t*>(&frag_b) + 2, zp);
-      } else {
-        reinterpret_cast<int2*>(&frag_b)[0] =
-            reinterpret_cast<int2*>(&frag_b_quant[k2][j])[0];
-        reinterpret_cast<int2*>(&frag_b)[1] =
-            reinterpret_cast<int2*>(&frag_b_quant[k2][j])[1];
-      }
-
-  #pragma unroll
-      for (int i = 0; i < thread_m_blocks; i++) {
-        mma<a_type_id, false, 32>(
-            frag_a[k2][i], frag_b[0],
-            (group_blocks == -1 ? frag_c : frag_c_tmp)[i][j][0]);
-        mma<a_type_id, false, 32>(
-            frag_a[k2][i], frag_b[1],
-            (group_blocks == -1 ? frag_c : frag_c_tmp)[i][j][1]);
-      }
-
-      if constexpr (group_blocks != -1) {
-        if (group_blocks == 2 || k == 1) {
-          if constexpr (a_type == vllm::kS8) {
-            int2 s_vals[2];
-            s_vals[0] = {
-                (int)reinterpret_cast<uint16_t*>(&frag_s[k2][j * 2][0])[0],
-                (int)reinterpret_cast<uint16_t*>(&frag_s[k2][j * 2][0])[1]};
-            s_vals[1] = {
-                (int)reinterpret_cast<uint16_t*>(&frag_s[k2][j * 2 + 1][0])[0],
-                (int)reinterpret_cast<uint16_t*>(&frag_s[k2][j * 2 + 1][0])[1]};
-
-  #pragma unroll
-            for (int i = 0; i < thread_m_blocks; i++) {
-  #pragma unroll
-              for (int g = 0; g < 4; g++) {
-                int scale = reinterpret_cast<int*>(&s_vals[0])[g % 2];
-                *reinterpret_cast<int32_t*>(&frag_c[i][j][0][g]) +=
-                    *reinterpret_cast<int32_t*>(&frag_c_tmp[i][j][0][g]) *
-                    scale;
-                frag_c_tmp[i][j][0][g] = 0.0f;
-              }
-
-  #pragma unroll
-              for (int g = 0; g < 4; g++) {
-                int scale = reinterpret_cast<int*>(&s_vals[1])[g % 2];
-                *reinterpret_cast<int32_t*>(&frag_c[i][j][1][g]) +=
-                    *reinterpret_cast<int32_t*>(&frag_c_tmp[i][j][1][g]) *
-                    scale;
-                frag_c_tmp[i][j][1][g] = 0.0f;
-              }
-            }
-          } else {
-            float2 s_vals[2];
-            if constexpr (s_type_id != vllm::kFE8M0fnu.id()) {
-              static_assert(a_type.size_bits() == 16 ||
-                            s_type.size_bits() == 16);
-              s_vals[0] = Cdtype::num22float2(frag_s[k2][j * 2][0]);
-              s_vals[1] = Cdtype::num22float2(frag_s[k2][j * 2 + 1][0]);
-            } else {
-              int32_t* s_vals_int = reinterpret_cast<int32_t*>(&s_vals[0]);
-              int32_t s_vals_e8m0 =
-                  *reinterpret_cast<int32_t*>(&frag_s[k2][j][0]);
-
-              s_vals_int[0] = (s_vals_e8m0 & 0xFF) << 23;
-              s_vals_int[1] = (s_vals_e8m0 & 0xFF00) << 15;
-              s_vals_int[2] = (s_vals_e8m0 & 0xFF0000) << 7;
-              s_vals_int[3] = (s_vals_e8m0 & 0xFF000000) >> 1;
-            }
-
-  #pragma unroll
-            for (int i = 0; i < thread_m_blocks; i++) {
-  #pragma unroll
-              for (int g = 0; g < 4; g++) {
-                float scale = reinterpret_cast<float*>(&s_vals[0])[g % 2];
-                frag_c[i][j][0][g] += frag_c_tmp[i][j][0][g] * scale;
-                frag_c_tmp[i][j][0][g] = 0.0f;
-              }
-
-  #pragma unroll
-              for (int g = 0; g < 4; g++) {
-                float scale = reinterpret_cast<float*>(&s_vals[1])[g % 2];
-                frag_c[i][j][1][g] += frag_c_tmp[i][j][1][g] * scale;
-                frag_c_tmp[i][j][1][g] = 0.0f;
-              }
-            }
-          }
-        }
-      }
-    }
-  };
-
-  // Since we slice across the k dimension of a tile in order to increase the
-  // number of warps while keeping the n dimension of a tile reasonable, we have
-  // multiple warps that accumulate their partial sums of the same output
-  // location; which we have to reduce over in the end. We do in shared memory.
-  auto thread_block_reduce = [&]() {
-    constexpr int red_off = MARLIN_MMA_THREADS / b_sh_stride_threads / 2;
-    if constexpr (red_off >= 1) {
-      auto red_idx = threadIdx.x / b_sh_stride_threads;
-      constexpr int red_sh_stride =
-          b_sh_stride_threads * (is_a_8bit ? 2 : 4) * 2;
-      constexpr int red_sh_delta = b_sh_stride_threads;
-      int red_sh_rd = red_sh_stride * (threadIdx.x / b_sh_stride_threads) +
-                      (threadIdx.x % b_sh_stride_threads);
-
-      // Parallel logarithmic shared memory reduction. We make sure to avoid any
-      // unnecessary read or write iterations, e.g., for two warps we write only
-      // once by warp 1 and read only once by warp 0.
-
-  #pragma unroll
-      for (int m_block = 0; m_block < thread_m_blocks; m_block++) {
-  #pragma unroll
-        for (int i = red_off; i > 0; i /= 2) {
-          if (i <= red_idx && red_idx < 2 * i) {
-  #pragma unroll
-            for (int j = 0; j < (is_a_8bit ? 2 : 4) * 2;
-                 j += (m_block_size_8 ? 2 : 1)) {
-              int red_sh_wr =
-                  red_sh_delta * j + (red_sh_rd - red_sh_stride * i);
-              if (i < red_off) {
-                float* c_rd = reinterpret_cast<float*>(
-                    &sh_red[red_sh_delta * j + red_sh_rd]);
-                float* c_wr = reinterpret_cast<float*>(&sh_red[red_sh_wr]);
-  #pragma unroll
-                for (int k = 0; k < 4; k++)
-                  reinterpret_cast<FragC*>(
-                      frag_c)[(is_a_8bit ? 2 : 4) * 2 * m_block + j][k] +=
-                      c_rd[k] + c_wr[k];
-              }
-              sh_red[red_sh_wr] = reinterpret_cast<int4*>(
-                  &frag_c)[(is_a_8bit ? 2 : 4) * 2 * m_block + j];
-            }
-          }
-          __syncthreads();
-        }
-        if (red_idx == 0) {
-  #pragma unroll
-          for (int i = 0; i < (is_a_8bit ? 2 : 4) * 2;
-               i += (m_block_size_8 ? 2 : 1)) {
-            float* c_rd =
-                reinterpret_cast<float*>(&sh_red[red_sh_delta * i + red_sh_rd]);
-  #pragma unroll
-            for (int j = 0; j < 4; j++)
-              reinterpret_cast<FragC*>(
-                  frag_c)[(is_a_8bit ? 2 : 4) * 2 * m_block + i][j] += c_rd[j];
-          }
-        }
-        __syncthreads();
-      }
-    } else {
-      // Single-K-warp configs (red_off == 0, e.g. k64_n256_t128, k64_n64_t32) skip the
-      // shared-memory reduction, but still need a barrier before write_result reuses
-      // sh_red (which aliases sh_b).
-      sync_tb();
-    }
+    reinterpret_cast<int2*>(&frag_s[k % 2])[0] = reinterpret_cast<int2*>(
+        sh_s_stage)[s_sh_rd + k_blocks * (2 * s_sh_stride)];
   };
 
   // Since multiple threadblocks may process parts of the same column slice, we
@@ -1513,7 +617,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
       return;
     }
 
-    int c_gl_stride = prob_n / 8 * (is_a_8bit ? 2 : 1);
+    int c_gl_stride = prob_n / 8;
     int c_gl_wr_delta_o = 8 * c_gl_stride;
 #ifdef MARLIN_MOE_M64
     int c_gl_wr_delta_i = 4 * tb_n_warps;
@@ -1528,7 +632,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
     } else {
       c_gl_wr = c_gl_stride * (MARLIN_MMA_ROW((threadIdx.x % 32) / 4)) +
                 4 * (MARLIN_MMA_THREAD / 32) + threadIdx.x % 4;
-      c_gl_wr += (2 * thread_n_blocks) * slice_col * (is_a_8bit ? 2 : 1);
+      c_gl_wr += (2 * thread_n_blocks) * slice_col;
     }
     constexpr int c_sh_wr_delta = active_threads;
     int c_sh_wr = threadIdx.x;
@@ -1547,52 +651,37 @@ __device__ inline void MARLIN_MOE_DEVICE(
         if (c_idx / c_gl_stride < block_num_valid_tokens) {
           int64_t sorted_row = sh_block_sorted_ids[c_idx / c_gl_stride];
           int64_t true_idx = sorted_row * c_gl_stride + c_idx % c_gl_stride;
-          if constexpr (is_a_8bit) {
-            int2* sh_red_int2 = reinterpret_cast<int2*>(sh_red);
-            int2* c_int2 = reinterpret_cast<int2*>(C);
-            sh_red_int2[c_sh_wr + c_sh_wr_delta * i] = c_int2[true_idx];
-          } else {
-            sh_red[c_sh_wr + c_sh_wr_delta * i] = C[true_idx];
-          }
+          sh_red[c_sh_wr + c_sh_wr_delta * i] = C[true_idx];
         }
       }
     }
 
   #pragma unroll
     for (int i = 0; i < (m_block_size_8 ? 2 : MARLIN_MMA_M_BLOCKS * 4); i++) {
-      int2 tmp2;
-      int4 tmp4;
       if (!first) {
-        c_scalar_t* c_red_f16;
-        if constexpr (is_a_8bit) {
-          tmp2 =
-              reinterpret_cast<int2*>(sh_red)[c_sh_wr + i * c_sh_wr_delta];
-          c_red_f16 = reinterpret_cast<c_scalar_t*>(&tmp2);
-        } else {
-          tmp4 = sh_red[c_sh_wr + i * c_sh_wr_delta];
-          c_red_f16 = reinterpret_cast<c_scalar_t*>(&tmp4);
-        }
+        int4 tmp = sh_red[c_sh_wr + i * c_sh_wr_delta];
+        nv_bfloat16* c_red_f16 = reinterpret_cast<nv_bfloat16*>(&tmp);
   #pragma unroll
-        for (int j = 0; j < 2 * (is_a_8bit ? 2 : 4); j++) {
+        for (int j = 0; j < 2 * 4; j++) {
           int delta = 0;
           if constexpr (m_block_size_8) {
             delta = j % 2 == 1 ? -2 : 0;
           }
           reinterpret_cast<float*>(
-              &frag_c)[(is_a_8bit ? 2 : 4) * 2 * 4 * (i / 4) + 4 * j + (i % 4) +
-                       delta] += Cdtype::num2float(c_red_f16[j]);
+              &frag_c)[4 * 2 * 4 * (i / 4) + 4 * j + (i % 4) +
+                       delta] += Bf16::num2float(c_red_f16[j]);
         }
       }
       if (!last) {
-        c_scalar_t c_f16[is_a_8bit ? 4 : 8];
+        nv_bfloat16 c_f16[8];
   #pragma unroll
-        for (int j = 0; j < 2 * (is_a_8bit ? 2 : 4); j++) {
+        for (int j = 0; j < 2 * 4; j++) {
           int delta = 0;
           if constexpr (m_block_size_8) {
             delta = j % 2 == 1 ? -2 : 0;
           }
-          c_f16[j] = Cdtype::float2num(reinterpret_cast<float*>(
-              &frag_c)[(is_a_8bit ? 2 : 4) * 2 * 4 * (i / 4) + 4 * j + (i % 4) +
+          c_f16[j] = Bf16::float2num(reinterpret_cast<float*>(
+              &frag_c)[4 * 2 * 4 * (i / 4) + 4 * j + (i % 4) +
                        delta]);
         }
 
@@ -1606,12 +695,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
         if (c_idx / c_gl_stride < block_num_valid_tokens) {
           int64_t sorted_row = sh_block_sorted_ids[c_idx / c_gl_stride];
           int64_t true_idx = sorted_row * c_gl_stride + c_idx % c_gl_stride;
-          if constexpr (is_a_8bit) {
-            int2* c_int2 = reinterpret_cast<int2*>(C);
-            c_int2[true_idx] = *reinterpret_cast<int2*>(c_f16);
-          } else {
-            C[true_idx] = *reinterpret_cast<int4*>(c_f16);
-          }
+          C[true_idx] = *reinterpret_cast<int4*>(c_f16);
         }
       }
     }
@@ -1628,7 +712,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
     constexpr int active_threads = MARLIN_MMA_ACTIVE_THREADS;
     bool is_th_active = threadIdx.x < active_threads;
 
-    constexpr int num_floats = MARLIN_MMA_M_BLOCKS * (is_a_8bit ? 2 : 4) * 2 * 4;
+    constexpr int num_floats = MARLIN_MMA_M_BLOCKS * 4 * 2 * 4;
     constexpr int th_size = num_floats * sizeof(float) / 16;
 
     int c_cur_offset = locks_off * c_size;
@@ -1696,7 +780,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
     } else {
       c_sh_wr =
           (4 * c_sh_stride) * (MARLIN_MMA_ROW((threadIdx.x % 32) / 4)) + (threadIdx.x % 32) % 4;
-      c_sh_wr += (is_a_8bit ? 16 : 32) * (MARLIN_MMA_THREAD / 32);
+      c_sh_wr += 32 * (MARLIN_MMA_THREAD / 32);
     }
 
     int c_sh_rd = c_sh_stride * (threadIdx.x / (2 * thread_n_blocks)) +
@@ -1707,67 +791,49 @@ __device__ inline void MARLIN_MOE_DEVICE(
         slice_col * (16 * thread_n_blocks) + 64 * (MARLIN_MMA_THREAD / 32);
     float global_scale_gate_f32 = 1.0f;
     float global_scale_up_f32 = 1.0f;
-    if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
-      if (!mul_topk_weights) {
-        const float2 gs =
-            reinterpret_cast<const float2*>(global_scale_ptr)[expert_id];
-        global_scale_gate_f32 = gs.x;
-        global_scale_up_f32 = gs.y;
-      }
+    if (!mul_topk_weights) {
+      const float2 gs =
+          reinterpret_cast<const float2*>(global_scale_ptr)[expert_id];
+      global_scale_gate_f32 = gs.x;
+      global_scale_up_f32 = gs.y;
     }
 
     // We first reorder in shared memory to guarantee the most efficient final
     // global write patterns
     auto write = [&](int idx, float c0, float c1, int group, int pair,
                      int out_col) {
-      if constexpr (b_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn) {
-        if (!mul_topk_weights) {
-          if constexpr (fuse_swiglu) {
-            if constexpr (m_block_size_8) {
-              const float gs = ((threadIdx.x >> 2) & 1)
-                                   ? global_scale_up_f32
-                                   : global_scale_gate_f32;
-              c0 *= gs;
-              c1 *= gs;
-            } else {
-              c0 *= global_scale_gate_f32;
-              c1 *= global_scale_up_f32;
-            }
-          } else {
-            const float gs = (out_col < half_n) ? global_scale_gate_f32
-                                                : global_scale_up_f32;
+      if (!mul_topk_weights) {
+        if constexpr (fuse_swiglu) {
+          if constexpr (m_block_size_8) {
+            const float gs = ((threadIdx.x >> 2) & 1)
+                                 ? global_scale_up_f32
+                                 : global_scale_gate_f32;
             c0 *= gs;
             c1 *= gs;
+          } else {
+            c0 *= global_scale_gate_f32;
+            c1 *= global_scale_up_f32;
           }
+        } else {
+          const float gs = (out_col < half_n) ? global_scale_gate_f32
+                                              : global_scale_up_f32;
+          c0 *= gs;
+          c1 *= gs;
         }
       }
 
-      c_scalar_t2 res =
-          Cdtype::nums2num2(Cdtype::float2num(c0), Cdtype::float2num(c1));
-
-      // For per-column quantization we finally apply the scale here (only for
-      // 4-bit)
-      if constexpr (group_blocks == -1 && !is_a_8bit &&
-                    b_type.size_bits() == 4 &&
-                    (has_zp && dequant_skip_flop || !has_zp)) {
-        const auto& s = frag_s[group][pair];
-        c_scalar_t2 tmp_scale = s[0];
-        if constexpr (m_block_size_8) {
-          tmp_scale = Cdtype::num2num2(
-              reinterpret_cast<const scalar_t*>(&s[0])[(threadIdx.x % 8) / 4]);
-        }
-        res = __hmul2(res, tmp_scale);
-      }
+      nv_bfloat162 res =
+          Bf16::nums2num2(Bf16::float2num(c0), Bf16::float2num(c1));
 
       if (has_bias && last) {
-        c_scalar_t2 tmp_bias;
+        nv_bfloat162 tmp_bias;
         if constexpr (m_block_size_8) {
           // Each lane needs only one BF16 half of this bias pair. Index it in
           // shared memory so the lane-dependent address never takes a stack slot.
           static_assert(sh_red_size <= sh_b_size);
-          const auto* bias = reinterpret_cast<const c_scalar_t*>(
+          const auto* bias = reinterpret_cast<const nv_bfloat16*>(
               &sh_bias[bias_sh_rd + 4 * group]);
-          tmp_bias = Cdtype::num2num2(bias[2 * pair + ((threadIdx.x >> 2) & 1)]);
+          tmp_bias = Bf16::num2num2(bias[2 * pair + ((threadIdx.x >> 2) & 1)]);
         } else {
           tmp_bias = frag_bias[group][pair][0];
         }
@@ -1775,10 +841,10 @@ __device__ inline void MARLIN_MOE_DEVICE(
       }
 
       if constexpr (m_block_size_8) {
-        ((c_scalar_t*)sh_red)[idx] = res.x;
-        ((c_scalar_t*)sh_red)[idx + 8 * c_sh_stride] = res.y;
+        ((nv_bfloat16*)sh_red)[idx] = res.x;
+        ((nv_bfloat16*)sh_red)[idx + 8 * c_sh_stride] = res.y;
       } else {
-        ((c_scalar_t2*)sh_red)[idx] = res;
+        ((nv_bfloat162*)sh_red)[idx] = res;
       }
     };
 
@@ -1786,7 +852,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
   #pragma unroll
       for (int i = 0; i < MARLIN_MMA_M_BLOCKS; i++) {
   #pragma unroll
-        for (int j = 0; j < (is_a_8bit ? 2 : 4); j++) {
+        for (int j = 0; j < 4; j++) {
           const int out_col = warp_col + 16 * j;
           if constexpr (m_block_size_8) {
             int wr = c_sh_wr + 16 * j;
@@ -1855,13 +921,13 @@ __device__ inline void MARLIN_MOE_DEVICE(
               ? 2 * thread_n_blocks * slice_col + threadIdx.x % (2 * thread_n_blocks)
               : c_gl_wr % c_gl_stride;
           int64_t true_idx = sorted_row * c_gl_stride + col;
-          c_scalar_t2 topk_weight_score;
+          nv_bfloat162 topk_weight_score;
           if (mul_topk_weights) topk_weight_score = sh_block_topk_weights[row];
           if ((!zero_lock_dp && use_atomic_add && slice_count > 1) ||
               mul_topk_weights) {
-            c_scalar_t2* C_half2 = reinterpret_cast<c_scalar_t2*>(&C[true_idx]);
-            c_scalar_t2* sh_red_half2 =
-                reinterpret_cast<c_scalar_t2*>(&sh_red[c_sh_rd]);
+            nv_bfloat162* C_half2 = reinterpret_cast<nv_bfloat162*>(&C[true_idx]);
+            nv_bfloat162* sh_red_half2 =
+                reinterpret_cast<nv_bfloat162*>(&sh_red[c_sh_rd]);
             if (mul_topk_weights) {
     #pragma unroll
               for (int a = 0; a < 4; a++) {
@@ -1897,22 +963,13 @@ __device__ inline void MARLIN_MOE_DEVICE(
 
   #pragma unroll
     for (int i = 0; i < stages - 1; i++) {
-      if constexpr (has_zp && !is_zp_float && group_blocks == -1) {
-        if (i == 0) {
-          fetch_col_zp_to_shared();
-          if constexpr (!dequant_skip_flop) {
-            fetch_col_scale_to_shared();
-          }
-        }
-      }
       fetch_to_shared(i, i, i < slice_iters);
     }
 
-    zero_accums();
+    zero_accums(frag_c);
     wait_for_stage();
     fetch_to_registers(0, 0);
     fetch_scales_to_registers(0, 0);
-    fetch_zp_to_registers(0, 0);
     a_gl_rd_col += a_gl_rd_delta_o * (stages - 1);
   };
   if (slice_iters) {
@@ -1932,7 +989,6 @@ __device__ inline void MARLIN_MOE_DEVICE(
       for (int k = 0; k < b_sh_wr_iters; k++) {
         fetch_to_registers(k + 1, pipe % stages);
         fetch_scales_to_registers(k + 1, pipe);
-        fetch_zp_to_registers(k + 1, pipe);
         if (k == b_sh_wr_iters - 2) {
           fetch_to_shared((pipe + stages - 1) % stages, pipe,
                           slice_iters >= stages);
@@ -1940,12 +996,8 @@ __device__ inline void MARLIN_MOE_DEVICE(
           wait_for_stage();
         }
 
-        if constexpr (!is_a_8bit) {
-          matmul(k, pipe - (k >= b_sh_wr_iters - 2 ? 1 : 0));
-        } else {
-          static_assert(group_blocks != 0 && group_blocks != 1);
-          matmul_a8(k);
-        }
+        matmul_nvfp4<m_block_size_8>(k % 2, frag_a, frag_b_quant, frag_s,
+                                     frag_c);
       }
       slice_iters--;
       if (slice_iters == 0) {
@@ -1959,156 +1011,23 @@ __device__ inline void MARLIN_MOE_DEVICE(
     // While this pattern may not be the most readable, other ways of writing
     // the loop seemed to noticeably worse performance after compilation.
     if (slice_iters == 0) {
-      // convert fp16 accum to fp32 for reduction
-      if constexpr (use_fp16_accum) {
-  #pragma unroll
-        for (int i = 0; i < (thread_m_blocks * (is_a_8bit ? 2 : 4) * 2); i++) {
-          float* frag_c_part_float = reinterpret_cast<float*>(frag_c) + i * 4;
-          scalar_t* frag_c_part_half =
-              reinterpret_cast<scalar_t*>(frag_c_part_float);
-
-  #pragma unroll
-          for (int i = 3; i >= 0; i--) {
-            frag_c_part_float[i] = Cdtype::num2float(frag_c_part_half[i]);
-          }
-        }
-      }
-
-      if constexpr (is_a_8bit) {
-        float frag_a_s[2 * thread_m_blocks];
-
-        for (int i = 0; i < 2 * thread_m_blocks; i++)
-          frag_a_s[i] = sh_a_s[i * 8 + (threadIdx.x % 32) / 4];
-
-  #pragma unroll
-        for (int j = 0; j < 2; j++) {
-  #pragma unroll
-          for (int i = 0; i < thread_m_blocks; i++) {
-  #pragma unroll
-            for (int g = 0; g < 4; g++) {
-              float c_val = frag_c[i][j][0][g];
-
-              if constexpr (a_type == vllm::kS8) {
-                c_val = __int2float_rn(*reinterpret_cast<int32_t*>(&c_val));
-              }
-              float s_val = frag_a_s[i * 2 + g / 2];
-              frag_c[i][j][0][g] = c_val * s_val;
-            }
-  #pragma unroll
-            for (int g = 0; g < 4; g++) {
-              float c_val = frag_c[i][j][1][g];
-
-              if constexpr (a_type == vllm::kS8) {
-                c_val = __int2float_rn(*reinterpret_cast<int32_t*>(&c_val));
-              }
-              float s_val = frag_a_s[i * 2 + g / 2];
-              frag_c[i][j][1][g] = c_val * s_val;
-            }
-          }
-        }
-      }
-
       cp_async_wait<0>();
       bool last = zero_lock_dp ? true : (slice_idx == slice_count - 1);
-      // For per-column scales, we only fetch them here in the final step before
-      // write-out
-      if constexpr (group_blocks == -1 &&
-                    (has_zp && dequant_skip_flop || !has_zp)) {
-        if (b_type.size_bits() == 8 || (last || use_atomic_add) || is_a_8bit) {
-          if (s_sh_wr_pred) {
-            cp_async4(&sh_s[s_sh_wr], &scales_ptr[s_gl_rd]);
-          }
-          cp_async_fence();
-        }
+      if constexpr (MARLIN_MMA_THREADS / b_sh_stride >= 2) {
+        thread_block_reduce<MARLIN_MMA_THREADS, b_sh_stride, m_block_size_8>(
+            sh_red, frag_c);
+      } else {
+        // Single-K-warp configs (e.g. k64_n256_t128, k64_n64_t32) skip the
+        // shared-memory reduction, but still need a barrier before write_result
+        // reuses sh_red (which aliases sh_b).
+        sync_tb();
       }
-
-      thread_block_reduce();
 
       if (has_bias && last) {
         __syncthreads();
         cp_async4_pred(&sh_bias[bias_sh_wr], &b_bias_ptr[bias_gl_rd],
                        threadIdx.x < 16 * thread_n_blocks / 8);
         cp_async_fence();
-      }
-
-      if constexpr (group_blocks == -1 &&
-                    (has_zp && dequant_skip_flop || !has_zp || is_a_8bit)) {
-        if constexpr (is_a_8bit) {
-          cp_async_wait<0>();
-          __syncthreads();
-          if (threadIdx.x / 32 < tb_n_warps) {
-            reinterpret_cast<int4*>(&frag_s)[0] = sh_s[s_sh_rd + 0];
-          }
-        } else if (b_type.size_bits() == 8 || (last || use_atomic_add)) {
-          cp_async_wait<0>();
-          __syncthreads();
-          if (threadIdx.x / 32 < tb_n_warps) {
-            reinterpret_cast<int4*>(&frag_s)[0] = sh_s[s_sh_rd + 0];
-            reinterpret_cast<int4*>(&frag_s)[1] = sh_s[s_sh_rd + 4];
-            if constexpr (m_block_size_8) {
-              int idx = (threadIdx.x / 4) % 2;
-              c_scalar_t2* frag_s_half2 =
-                  reinterpret_cast<c_scalar_t2*>(frag_s);
-  #pragma unroll
-              for (int i = 0; i < 8; i++) {
-                frag_s_half2[i] = Cdtype::num2num2(
-                    reinterpret_cast<c_scalar_t*>(&frag_s_half2[i])[idx]);
-              }
-            }
-          }
-        }
-      }
-
-      // For 8-bit channelwise, we apply the scale before the global reduction
-      // that converts the fp32 results to fp16 (so that we avoid possible
-      // overflow in fp16)
-      if constexpr (group_blocks == -1 && is_a_8bit) {
-  #pragma unroll
-        for (int j = 0; j < 2; j++) {
-          float2 aa[2];
-          aa[0] = Cdtype::num22float2(frag_s[0][j * 2][0]);
-          aa[1] = Cdtype::num22float2(frag_s[0][j * 2 + 1][0]);
-
-  #pragma unroll
-          for (int i = 0; i < thread_m_blocks; i++) {
-  #pragma unroll
-            for (int g = 0; g < 4; g++) {
-              float scale = reinterpret_cast<float*>(&aa[0])[g % 2];
-              frag_c[i][j][0][g] *= scale;
-            }
-
-  #pragma unroll
-            for (int g = 0; g < 4; g++) {
-              float scale = reinterpret_cast<float*>(&aa[1])[g % 2];
-              frag_c[i][j][1][g] *= scale;
-            }
-          }
-        }
-      } else if (group_blocks == -1 && b_type.size_bits() == 8 &&
-                 (has_zp && dequant_skip_flop || !has_zp)) {
-        if (threadIdx.x / 32 < tb_n_warps) {
-  #pragma unroll
-          for (int i = 0; i < thread_m_blocks; i++) {
-  #pragma unroll
-            for (int j = 0; j < 4; j++) {
-              scale_float<c_type_id>(
-                  reinterpret_cast<float*>(&frag_c[i][j][0][0]),
-                  frag_s[j / 2][2 * (j % 2) + 0]);
-              scale_float<c_type_id>(
-                  reinterpret_cast<float*>(&frag_c[i][j][0][2]),
-                  frag_s[j / 2][2 * (j % 2) + (m_block_size_8 ? 1 : 0)]);
-
-              if constexpr (!m_block_size_8) {
-                scale_float<c_type_id>(
-                    reinterpret_cast<float*>(&frag_c[i][j][1][0]),
-                    frag_s[j / 2][2 * (j % 2) + 1]);
-                scale_float<c_type_id>(
-                    reinterpret_cast<float*>(&frag_c[i][j][1][2]),
-                    frag_s[j / 2][2 * (j % 2) + 1]);
-              }
-            }
-          }
-        }
       }
 
       if constexpr (!zero_lock_dp) {
@@ -2129,8 +1048,7 @@ __device__ inline void MARLIN_MOE_DEVICE(
         __syncthreads();
         if constexpr (!m_block_size_8) {
           reinterpret_cast<int4*>(&frag_bias)[0] = sh_bias[bias_sh_rd];
-          if constexpr (!is_a_8bit)
-            reinterpret_cast<int4*>(&frag_bias)[1] = sh_bias[bias_sh_rd + 4];
+          reinterpret_cast<int4*>(&frag_bias)[1] = sh_bias[bias_sh_rd + 4];
           __syncthreads();
         }
       }
@@ -2153,7 +1071,6 @@ __device__ inline void MARLIN_MOE_DEVICE(
           slice_col++;
         }
       }
-      is_first_matmul_in_slice = true;
       init_slice();
 
       if (slice_iters) {
@@ -2164,26 +1081,9 @@ __device__ inline void MARLIN_MOE_DEVICE(
         b_gl_rd += b_sh_stride * slice_col + b_gl_rd_delta_o * slice_row;
 
         bias_gl_rd = (thread_n_blocks * 16 / 8) * slice_col + threadIdx.x;
-        if constexpr (group_blocks == -1) {
-          s_gl_rd = s_sh_stride * slice_col + threadIdx.x;
-          zp_gl_rd = zp_sh_stride * slice_col + threadIdx.x;
-        } else if constexpr (group_blocks >= thread_k_blocks) {
-          s_gl_rd =
-              s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) +
-              s_sh_stride * slice_col + threadIdx.x;
-          zp_gl_rd =
-              zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) +
-              zp_sh_stride * slice_col + threadIdx.x;
-        } else {
-          s_gl_rd =
-              s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
-                             threadIdx.x / s_sh_stride) +
-              s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
-          zp_gl_rd =
-              zp_gl_stride * ((thread_k_blocks * slice_row) / group_blocks +
-                              threadIdx.x / zp_sh_stride) +
-              zp_sh_stride * slice_col + threadIdx.x % zp_sh_stride;
-        }
+        s_gl_rd = s_gl_stride * (thread_k_blocks * slice_row +
+                                 threadIdx.x / s_sh_stride) +
+                  s_sh_stride * slice_col + threadIdx.x % s_sh_stride;
         start_pipes();
       }
     }
@@ -2199,5 +1099,3 @@ __device__ inline void MARLIN_MOE_DEVICE(
 #undef MARLIN_B_LOAD_ITERS
 
 }  // namespace MARLIN_NAMESPACE_NAME
-
-#endif

@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
-import shutil
 from pathlib import Path
 from typing import Any
 
+from tools import _cuda_pack as pack
 from tools.qsa_scores_cuda import compile_cubin as compile_sm80_cubin, verify_ptxas_stats
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,16 +23,8 @@ PAGE = 64
 SEL_STRIDE = 2052
 QKV_STRIDE = 13952
 MAX_SPLITS = 32
-ARCH_CHOICES = ("qwen38", "qwen4_35b")
-SM_CHOICES = (80, 86)
-
-
-def _validate_sm(sm: int) -> int:
-    if isinstance(sm, bool) or sm not in SM_CHOICES:
-        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
-    return sm
 ARCH_GEOMETRY: dict[str, dict[str, int]] = {
-    "qwen38": {"HEADS": 24, "GROUP": 12, "QKV_STRIDE": 13952},
+    "qwen38": {"HEADS": HEADS, "GROUP": 12, "QKV_STRIDE": QKV_STRIDE},
     "qwen4_35b": {"HEADS": 16, "GROUP": 8, "QKV_STRIDE": 9856},
 }
 
@@ -63,64 +53,9 @@ MERGE_ARGUMENTS: list[tuple[str, str]] = [
     ("num_splits", "i32"),
 ]
 
-ATTN_CONSTEXPRS: dict[str, int] = {
-    "HEADS": HEADS,
-    "KV_HEADS": KV_HEADS,
-    "D": HEAD_DIM,
-    "BN": BN,
-    "PAGE": PAGE,
-    "SEL_STRIDE": SEL_STRIDE,
-    "QKV_STRIDE": QKV_STRIDE,
-}
-
-MERGE_CONSTEXPRS: dict[str, int] = {
-    "HEADS": HEADS,
-    "D": HEAD_DIM,
-    "QKV_STRIDE": QKV_STRIDE,
-    "MAX_SPLITS": MAX_SPLITS,
-}
-
-# (name, arguments, num_warps, shared_memory_bytes, grid, constexprs)
-KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = [
-    (
-        "qsa_prefill_attn_direct_cuda",
-        ATTN_ARGUMENTS,
-        4,
-        0,
-        "(M, 2, 1)",
-        ATTN_CONSTEXPRS,
-    ),
-    (
-        "qsa_prefill_attn_split_cuda",
-        ATTN_ARGUMENTS,
-        4,
-        0,
-        "(M, N, 2)",
-        ATTN_CONSTEXPRS,
-    ),
-    (
-        "qsa_prefill_attn_merge_cuda",
-        MERGE_ARGUMENTS,
-        4,
-        0,
-        "(M, 6, 1)",
-        MERGE_CONSTEXPRS,
-    ),
-]
-
-
-def _arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
-    return [{"name": name, "type": kind} for name, kind in values]
-
-
-def _arch_geometry(arch: str) -> dict[str, int]:
-    if arch not in ARCH_GEOMETRY:
-        raise ValueError(f"unsupported arch {arch!r}; expected one of {ARCH_CHOICES}")
-    return ARCH_GEOMETRY[arch]
-
 
 def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
-    geom = _arch_geometry(arch)
+    geom = pack.for_arch(ARCH_GEOMETRY, arch)
     if arch == "qwen38":
         return ()
     return (
@@ -133,7 +68,7 @@ def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
 def kernel_configs_for_arch(
     arch: str = "qwen38",
 ) -> list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]]:
-    geom = _arch_geometry(arch)
+    geom = pack.for_arch(ARCH_GEOMETRY, arch)
     heads = geom["HEADS"]
     qkv_stride = geom["QKV_STRIDE"]
     attn_constexprs = {
@@ -151,6 +86,7 @@ def kernel_configs_for_arch(
         "QKV_STRIDE": qkv_stride,
         "MAX_SPLITS": MAX_SPLITS,
     }
+    # (name, arguments, num_warps, shared_memory_bytes, grid, constexprs)
     return [
         (
             "qsa_prefill_attn_direct_cuda",
@@ -179,6 +115,9 @@ def kernel_configs_for_arch(
     ]
 
 
+KERNEL_CONFIGS = kernel_configs_for_arch()
+
+
 def compile_cubin(
     nvcc: str,
     source: Path,
@@ -188,11 +127,11 @@ def compile_cubin(
     arch: str = "qwen38",
     sm: int = 80,
 ) -> dict:
-    _validate_sm(sm)
+    pack.validate_sm(sm)
     flags = list(arch_defines(arch))
     if fast_exp2:
         flags.append("-DQSA_PREFILL_FAST_EXP2")
-    _, stats = compile_sm80_cubin(nvcc, source, output.resolve(), *flags, sm=sm)
+    stats = compile_sm80_cubin(nvcc, source, output.resolve(), *flags, sm=sm)
     if fast_exp2:
         missing = {entry[0] for entry in KERNEL_CONFIGS} - stats.keys()
         if missing:
@@ -202,28 +141,11 @@ def compile_cubin(
 
 
 def manifest_for_digest(sha256_hex: str, *, arch: str = "qwen38", sm: int = 80) -> dict[str, Any]:
-    _validate_sm(sm)
+    pack.validate_sm(sm)
     kernels = [
-        {
-            "name": name,
-            "entry_symbol": name,
-            "arguments": _arguments(args),
-            "hidden_arguments": [],
-            "constexprs": dict(constexprs),
-            "num_warps": warps,
-            "num_stages": 1,
-            "shared_memory_bytes": shared,
-            "grid": grid,
-            "cubin": CUBIN_NAME,
-            "sha256": sha256_hex,
-        }
-        for name, args, warps, shared, grid, constexprs in kernel_configs_for_arch(arch)
+        pack.kernel_entry(*config, CUBIN_NAME, sha256_hex) for config in kernel_configs_for_arch(arch)
     ]
-    return {
-        "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
-        "kernels": kernels,
-    }
+    return pack.cuda_manifest(kernels, sm)
 
 
 def build_qsa_prefill_cuda(
@@ -234,26 +156,17 @@ def build_qsa_prefill_cuda(
     arch: str = "qwen38",
     sm: int = 80,
 ) -> dict[str, Any]:
-    _arch_geometry(arch)
-    _validate_sm(sm)
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError(
-            "nvcc is required for --set qsa_prefill_cuda (serving image: /usr/local/cuda/bin/nvcc)"
-        )
+    pack.for_arch(ARCH_GEOMETRY, arch)
+    pack.validate_sm(sm)
+    nvcc = pack.find_nvcc(nvcc, "qsa_prefill_cuda")
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
     stats = compile_cubin(nvcc, SOURCE_FILE, cubin, fast_exp2=fast_exp2, arch=arch, sm=sm)
-    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, arch=arch, sm=sm)
+    manifest = manifest_for_digest(pack.sha256_file(cubin), arch=arch, sm=sm)
     if fast_exp2:
         manifest["qsa_prefill_fast_exp2"] = True
         manifest["ptxas"] = stats
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    pack.write_manifest(out, manifest)
     return manifest
 
 
@@ -261,8 +174,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "qsa_prefill_cuda")
     parser.add_argument("--nvcc", type=str, default=None)
-    parser.add_argument("--arch", choices=ARCH_CHOICES, default="qwen38")
-    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
+    parser.add_argument("--arch", choices=pack.ARCH_CHOICES, default="qwen38")
+    parser.add_argument("--sm", type=int, choices=pack.SM_CHOICES, default=80)
     parser.add_argument("--fast-exp2", action="store_true")
     parser.add_argument("--execute", action="store_true", help="compile cubin and write manifest (default: dry-run)")
     args = parser.parse_args(argv)

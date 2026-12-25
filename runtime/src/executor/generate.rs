@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use crate::ple::PlePrefetcher;
 
-use super::{DecodeRequest, ExecutorError, Layer0Executor, QwenModelSpec, Request, StepTiming};
+use super::{DecodeRequest, ExecutorError, Layer0Executor, Request, StepTiming};
 
 /// Log per-batch CUDA graph replay counts every N decode steps.
 const GRAPH_LOG_INTERVAL: u64 = 2048;
@@ -16,7 +16,6 @@ pub const MAX_DRAFTS: usize = 4;
 pub struct MtpDraftStop {
     pub remaining: Vec<usize>,
     pub eos_ids: Vec<i64>,
-    pub forbid_tree_verify: bool,
 }
 
 impl MtpDraftStop {
@@ -149,7 +148,7 @@ pub struct DFlash2VerifyOutcome {
 
 /// Single-GPU full-model generator wrapping one [`Layer0Executor`] that owns
 /// every layer `0..=model.last_layer`, the embedding table, PLE, and final head
-/// on a single CUDA device — zero PP=2 transfer and zero peer staging.
+/// on a single CUDA device.
 pub struct SingleRankGenerator<'ctx> {
     executor: Layer0Executor<'ctx>,
     decode_steps: u64,
@@ -186,10 +185,6 @@ impl<'ctx> SingleRankGenerator<'ctx> {
         })
     }
 
-    pub fn model_spec(&self) -> QwenModelSpec {
-        self.executor.model_spec()
-    }
-
     pub fn executor(&self) -> &Layer0Executor<'ctx> {
         &self.executor
     }
@@ -216,18 +211,6 @@ impl<'ctx> SingleRankGenerator<'ctx> {
 
     pub fn dflash2_taps_buffer(&self) -> Option<&crate::cuda::DeviceBuffer<'ctx, u16>> {
         self.executor.dflash2_taps_buffer()
-    }
-
-    pub fn dflash2_taps_device_ptr(&self) -> Option<u64> {
-        self.executor.dflash2_taps_device_ptr()
-    }
-
-    pub fn dflash2_taps_ready_rows(&self) -> Option<usize> {
-        self.executor.dflash2_taps_ready_rows()
-    }
-
-    pub fn dflash2_qsa_sidecar_taps_enabled(&self) -> bool {
-        self.executor.dflash2_qsa_sidecar_taps_enabled()
     }
 
     pub fn dflash2_qsa_sel_buffer(&self) -> Option<(&crate::cuda::DeviceBuffer<'ctx, i32>, usize)> {
@@ -292,12 +275,6 @@ impl<'ctx> SingleRankGenerator<'ctx> {
         self.executor.ple_prefetcher()
     }
 
-    pub fn prefetch_verify(&self, request: Request, current: i64, drafts: &[i32]) {
-        let mut ids = vec![current];
-        ids.extend(drafts.iter().map(|id| i64::from(*id)));
-        let _ = self.executor.prefetch_token_inputs(request, &ids);
-    }
-
     fn resolve_pending(&mut self, requests: &[Request]) {
         for &request in requests {
             let _ = self.executor.resolve_failed_generation_step(request);
@@ -319,13 +296,9 @@ impl<'ctx> SingleRankGenerator<'ctx> {
             request,
             tokens_bf16: Vec::new(),
             token_ids: token_ids.to_vec(),
-            entry_pending: None,
-            layer_inputs: Vec::new(),
-            mtp_glue: None,
-            device_inputs: false,
         };
         let next_token = (|| -> Result<i32, ExecutorError> {
-            let (output, _) = self.executor.step_generation_prompt(&[input], false, false)?;
+            let (output, _) = self.executor.step_generation_prompt(&[input])?;
             let next_token = output.requests[0].next_token.ok_or_else(|| {
                 ExecutorError::InvalidBatch(
                     "single-GPU executor returned no greedy token".to_owned(),
@@ -364,10 +337,6 @@ impl<'ctx> SingleRankGenerator<'ctx> {
                 request: *request,
                 tokens_bf16: Vec::new(),
                 token_ids: ids.to_vec(),
-                entry_pending: None,
-                layer_inputs: Vec::new(),
-                mtp_glue: None,
-                device_inputs: false,
             })
             .collect();
         let outputs = (|| -> Result<Vec<i32>, ExecutorError> {
@@ -412,10 +381,6 @@ impl<'ctx> SingleRankGenerator<'ctx> {
                 request: *request,
                 tokens_bf16: Vec::new(),
                 token_ids: vec![*token],
-                entry_pending: None,
-                layer_inputs: Vec::new(),
-                mtp_glue: None,
-                device_inputs: false,
             })
             .collect();
         let stepped = (|| -> Result<Vec<i32>, ExecutorError> {
@@ -445,7 +410,7 @@ impl<'ctx> SingleRankGenerator<'ctx> {
     /// Batched DFlash2 verification step on a single GPU. Runs the target model
     /// with 5-layer DFlash2 hidden taps captured on GPU 0, accepts the longest
     /// matching prefix (greedy or exact sampled via `SlotSampler` +
-    /// `draft_proposals`), commits `accepted.count`, and returns the flat tap
+    /// `set_draft_proposals`), commits `accepted.count`, and returns the flat tap
     /// row offsets for zero-copy on-GPU projection.
     pub fn verify_step_dflash2_timed(
         &mut self,
@@ -506,14 +471,10 @@ impl<'ctx> SingleRankGenerator<'ctx> {
                         request: *request,
                         tokens_bf16: Vec::new(),
                         token_ids,
-                        entry_pending: None,
-                        layer_inputs: Vec::new(),
-                        mtp_glue: None,
-                        device_inputs: false,
                     }
                 })
                 .collect();
-            let (output, timing) = self.executor.step_generation_keep_multi(&batch, false)?;
+            let (output, timing) = self.executor.step_generation_timed(&batch)?;
             let accept_started = Instant::now();
             let mut outcomes = Vec::with_capacity(inputs.len());
             let mut commits = Vec::with_capacity(inputs.len());

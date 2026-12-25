@@ -17,10 +17,7 @@ mod ffi;
 #[cfg(test)]
 pub(crate) mod ffi;
 
-pub use blas::{
-    AutotuneRecord, Blas, CUBLASLT_COMPUTE_MODE, CUBLASLT_TUNING_FORMAT, CublasLtAlgoEntry,
-    CublasLtLoadReport, CublasLtTuning,
-};
+pub use blas::{Blas, CUBLASLT_COMPUTE_MODE, CublasLtAlgoEntry, CublasLtLoadReport, CublasLtTuning};
 
 #[cfg(test)]
 mod tests;
@@ -61,7 +58,6 @@ pub enum CudaError {
     InteriorNul(&'static str),
     SizeOverflow(&'static str),
     HostInFlight,
-    ContextBusy,
 }
 
 impl fmt::Display for CudaError {
@@ -104,7 +100,6 @@ impl fmt::Display for CudaError {
             Self::InteriorNul(what) => write!(formatter, "{what} contains an interior NUL"),
             Self::SizeOverflow(what) => write!(formatter, "{what} size overflow"),
             Self::HostInFlight => write!(formatter, "pinned host buffer is in flight"),
-            Self::ContextBusy => write!(formatter, "CUDA context still has owned streams"),
         }
     }
 }
@@ -275,10 +270,6 @@ impl Context {
         self.inner.active_captures.get() != 0
     }
 
-    pub(crate) fn raw_handle(&self) -> usize {
-        self.inner.handle.get() as usize
-    }
-
     pub fn device_info(&self) -> DeviceInfo {
         self.info
     }
@@ -305,31 +296,6 @@ impl Context {
         )
     }
 
-    /// `cuDeviceCanAccessPeer` from this context's device to `peer_ordinal`.
-    /// A probe only: `false` (or a driver error) keeps callers on host staging.
-    pub fn can_access_peer(&self, peer_ordinal: i32) -> Result<bool> {
-        let count = self.inner.driver.device_count()?;
-        if peer_ordinal < 0 || peer_ordinal >= count {
-            return Err(CudaError::InvalidDevice {
-                ordinal: peer_ordinal,
-                count,
-            });
-        }
-        let device = self.inner.driver.device_get(self.info.ordinal)?;
-        let peer = self.inner.driver.device_get(peer_ordinal)?;
-        self.inner.driver.device_can_access_peer(device, peer)
-    }
-
-    /// `cuCtxEnablePeerAccess` for `peer`'s context from this one. Call only
-    /// after [`Context::can_access_peer`] returned true in this direction.
-    /// `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED` counts as success.
-    pub fn enable_peer_access(&self, peer: &Context) -> Result<()> {
-        self.make_current()?;
-        self.inner
-            .driver
-            .context_enable_peer_access(peer.inner.handle.get())
-    }
-
     pub fn stream(&self) -> Result<Stream<'_>> {
         self.make_current()?;
         let handle = self.inner.driver.stream_create()?;
@@ -354,9 +320,11 @@ impl Context {
         self.make_current()?;
         let handle = self.inner.driver.event_create_flags(EVENT_DISABLE_TIMING)?;
         Ok(SyncEvent {
-            context: Rc::clone(&self.inner),
-            driver: Rc::clone(&self.inner.driver),
-            handle: Cell::new(handle),
+            inner: EventInner {
+                context: Rc::clone(&self.inner),
+                handle: Cell::new(handle),
+                stream: Weak::new(),
+            },
             brand: PhantomData,
         })
     }
@@ -369,7 +337,6 @@ impl Context {
             address: pointer,
             allocation: Rc::new(Allocation {
                 context: Rc::clone(&self.inner),
-                driver: Rc::clone(&self.inner.driver),
                 pointer: Cell::new(pointer),
             }),
             len,
@@ -379,23 +346,7 @@ impl Context {
     }
 
     pub fn allocate_pinned<T: Element>(&self, len: usize) -> Result<PinnedBuffer<'_, T>> {
-        self.make_current()?;
-        let bytes = byte_len::<T>(len)?;
-        let pointer = self.inner.driver.memory_allocate_host(bytes)?;
-        ffi::zero_host(pointer, bytes);
-        Ok(PinnedBuffer {
-            allocation: Rc::new(HostAllocation {
-                allocation: Allocation {
-                    context: Rc::clone(&self.inner),
-                    driver: Rc::clone(&self.inner.driver),
-                    pointer: Cell::new(pointer as ffi::DevicePointer),
-                },
-                in_flight: Cell::new(0),
-            }),
-            len,
-            brand: PhantomData,
-            element: PhantomData,
-        })
+        allocate_pinned(&self.inner, len)
     }
 
     /// (free, total) device memory in bytes, as cuMemGetInfo reports it for this context.
@@ -419,17 +370,9 @@ impl Context {
         let handle = self.inner.driver.module_load_data(&terminated)?;
         Ok(Module {
             context: Rc::clone(&self.inner),
-            driver: Rc::clone(&self.inner.driver),
             handle,
             brand: PhantomData,
         })
-    }
-
-    pub fn close(self) -> Result<()> {
-        if Rc::strong_count(&self.inner) != 1 {
-            return Err(CudaError::ContextBusy);
-        }
-        self.inner.close()
     }
 }
 
@@ -445,9 +388,68 @@ fn byte_len<T>(len: usize) -> Result<usize> {
         .ok_or(CudaError::SizeOverflow("buffer"))
 }
 
+fn allocate_pinned<'ctx, T: Element>(
+    context: &Rc<ContextInner>,
+    len: usize,
+) -> Result<PinnedBuffer<'ctx, T>> {
+    context.make_current()?;
+    let bytes = byte_len::<T>(len)?;
+    let pointer = context.driver.memory_allocate_host(bytes)?;
+    ffi::zero_host(pointer, bytes);
+    Ok(PinnedBuffer {
+        allocation: Rc::new(HostAllocation {
+            allocation: Allocation {
+                context: Rc::clone(context),
+                pointer: Cell::new(pointer as ffi::DevicePointer),
+            },
+            in_flight: Cell::new(0),
+        }),
+        len,
+        brand: PhantomData,
+        element: PhantomData,
+    })
+}
+
+/// Checks that a buffer of `len` elements holds the `needed` ones.
+pub(crate) fn check_len(what: &'static str, len: usize, needed: usize) -> Result<()> {
+    if len < needed {
+        return Err(CudaError::InvalidLength {
+            what,
+            expected: needed,
+            actual: len,
+        });
+    }
+    Ok(())
+}
+
+/// Checks that a buffer of `len` elements holds a `rows` x `cols` matrix.
+pub(crate) fn check_matrix(what: &'static str, len: usize, rows: u32, cols: u32) -> Result<()> {
+    let needed = (rows as usize)
+        .checked_mul(cols as usize)
+        .ok_or(CudaError::SizeOverflow(what))?;
+    check_len(what, len, needed)
+}
+
+/// Checks that `offset..offset + len` is a nonempty range of a buffer with `capacity` elements.
+pub(crate) fn check_range(
+    what: &'static str,
+    offset: usize,
+    len: usize,
+    capacity: usize,
+) -> Result<()> {
+    let end = offset.checked_add(len);
+    if len == 0 || end.is_none_or(|end| end > capacity) {
+        return Err(CudaError::InvalidLength {
+            what,
+            expected: capacity,
+            actual: end.unwrap_or(usize::MAX),
+        });
+    }
+    Ok(())
+}
+
 struct Allocation {
     context: Rc<ContextInner>,
-    driver: Rc<Driver>,
     pointer: Cell<ffi::DevicePointer>,
 }
 
@@ -459,7 +461,7 @@ impl Allocation {
         }
         self.context.make_current()?;
         self.pointer.replace(0);
-        self.driver.memory_free(pointer)
+        self.context.driver.memory_free(pointer)
     }
 }
 
@@ -505,6 +507,7 @@ impl HostAllocation {
         self.allocation.context.make_current()?;
         self.allocation.pointer.replace(0);
         self.allocation
+            .context
             .driver
             .memory_free_host(pointer as *mut std::ffi::c_void)
     }
@@ -541,6 +544,15 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
         self.address
     }
 
+    /// Address of element `index`, which the caller has checked against the length.
+    fn address_at(&self, index: usize) -> u64 {
+        self.address + (index * size_of::<T>()) as u64
+    }
+
+    fn resource(&self) -> Resource {
+        Resource::Device(Rc::clone(&self.allocation))
+    }
+
     /// Another handle to the same allocation (reference-counted; the device
     /// memory frees when the last handle drops). For weights one executor
     /// loads and another on the same context reads, e.g. the shared lm_head.
@@ -567,22 +579,11 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
                 actual: end,
             });
         }
-        let bytes = first
-            .checked_mul(size_of::<T>())
-            .ok_or(CudaError::SizeOverflow("device view"))?;
-        let address = self
-            .address
-            .checked_add(bytes as u64)
-            .ok_or(CudaError::SizeOverflow("device pointer"))?;
         Ok(Self {
-            address,
+            address: self.address_at(first),
             len,
             ..self.share()
         })
-    }
-
-    pub(crate) fn is_unique(&self) -> bool {
-        Rc::strong_count(&self.allocation) == 1
     }
 
     pub fn as_arg<'buffer>(&'buffer self) -> KernelArg<'ctx, 'buffer> {
@@ -598,16 +599,9 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
                 actual: index,
             });
         }
-        let byte_offset = index
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or(CudaError::SizeOverflow("device buffer offset"))?;
-        let pointer = self
-            .raw_address()
-            .checked_add(byte_offset as u64)
-            .ok_or(CudaError::SizeOverflow("device pointer"))?;
         Ok(KernelArg {
             value: KernelArgValue::Device {
-                pointer,
+                pointer: self.address_at(index),
                 allocation: Rc::clone(&self.allocation),
             },
             brand: PhantomData,
@@ -619,13 +613,6 @@ impl<'ctx, T: Element> DeviceBuffer<'ctx, T> {
     pub(crate) fn address(&self) -> u64 {
         self.raw_address()
     }
-
-    pub fn free(self) -> Result<()> {
-        if Rc::strong_count(&self.allocation) == 1 {
-            self.allocation.release()?;
-        }
-        Ok(())
-    }
 }
 
 pub struct PinnedBuffer<'ctx, T: Element> {
@@ -636,6 +623,12 @@ pub struct PinnedBuffer<'ctx, T: Element> {
 }
 
 impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
+    /// Address of element `index`, which the caller has checked against the length.
+    fn pointer_at(&self, index: usize) -> *mut std::ffi::c_void {
+        let base = self.allocation.allocation.pointer.get();
+        (base + (index * size_of::<T>()) as u64) as *mut std::ffi::c_void
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -678,18 +671,10 @@ impl<'ctx, T: Element> PinnedBuffer<'ctx, T> {
             len,
         ))
     }
-
-    pub fn free(self) -> Result<()> {
-        if !self.allocation.is_in_flight() && Rc::strong_count(&self.allocation) == 1 {
-            self.allocation.release()?;
-        }
-        Ok(())
-    }
 }
 
 pub struct Module<'ctx> {
     context: Rc<ContextInner>,
-    driver: Rc<Driver>,
     handle: ffi::ModuleHandle,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
@@ -698,9 +683,12 @@ impl<'ctx> Module<'ctx> {
     pub fn get_function(&self, name: &str) -> Result<Function<'ctx>> {
         self.context.make_current()?;
         let c_name = CString::new(name).map_err(|_| CudaError::InteriorNul("function name"))?;
-        let handle = self.driver.module_get_function(self.handle, &c_name)?;
+        let handle = self
+            .context
+            .driver
+            .module_get_function(self.handle, &c_name)?;
         Ok(Function {
-            driver: Rc::clone(&self.driver),
+            driver: Rc::clone(&self.context.driver),
             handle,
             brand: PhantomData,
         })
@@ -730,14 +718,6 @@ impl Function<'_> {
     }
 }
 
-/// Thread interaction mode of a stream capture (`CUstreamCaptureMode`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CaptureMode {
-    Global = 0,
-    ThreadLocal = 1,
-    Relaxed = 2,
-}
-
 /// Capture state of a stream (`CUstreamCaptureStatus`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaptureStatus {
@@ -746,51 +726,12 @@ pub enum CaptureStatus {
     Invalidated,
 }
 
-/// Outcome of [`GraphExec::update`] (`CUgraphExecUpdateResult`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GraphUpdateResult {
-    Success,
-    Error,
-    TopologyChanged,
-    NodeTypeChanged,
-    FunctionChanged,
-    ParametersChanged,
-    NotSupported,
-    UnsupportedFunctionChange,
-    AttributesChanged,
-    Unknown(i32),
-}
-
-impl GraphUpdateResult {
-    fn from_code(code: i32) -> Self {
-        match code {
-            0 => Self::Success,
-            1 => Self::Error,
-            2 => Self::TopologyChanged,
-            3 => Self::NodeTypeChanged,
-            4 => Self::FunctionChanged,
-            5 => Self::ParametersChanged,
-            6 => Self::NotSupported,
-            7 => Self::UnsupportedFunctionChange,
-            8 => Self::AttributesChanged,
-            other => Self::Unknown(other),
-        }
-    }
-}
-
-/// One node of a [`Graph`]; valid while its graph is alive.
-#[derive(Clone, Copy, Debug)]
-pub struct GraphNode {
-    handle: ffi::GraphNodeHandle,
-}
-
 /// A captured graph template. Buffers referenced by captured work are not tracked by the
 /// graph: callers must keep them alive until every [`GraphExec`] made from it is destroyed
 /// and a stream fence has passed its last launch. The executor's graphs only reference
 /// buffers the executor itself owns for its whole lifetime.
 pub struct Graph<'ctx> {
     context: Rc<ContextInner>,
-    driver: Rc<Driver>,
     handle: Cell<ffi::GraphHandle>,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
@@ -798,35 +739,12 @@ pub struct Graph<'ctx> {
 impl<'ctx> Graph<'ctx> {
     pub fn instantiate(&self) -> Result<GraphExec<'ctx>> {
         self.context.make_current()?;
-        let handle = self.driver.graph_instantiate(self.handle.get())?;
+        let handle = self.context.driver.graph_instantiate(self.handle.get())?;
         Ok(GraphExec {
             context: Rc::clone(&self.context),
-            driver: Rc::clone(&self.driver),
             handle: Cell::new(handle),
             brand: PhantomData,
         })
-    }
-
-    pub fn node_count(&self) -> Result<usize> {
-        self.context.make_current()?;
-        Ok(self.driver.graph_nodes(self.handle.get())?.len())
-    }
-
-    /// The graph's kernel nodes (node type `CU_GRAPH_NODE_TYPE_KERNEL`), in driver order.
-    pub fn kernel_nodes(&self) -> Result<Vec<GraphNode>> {
-        self.context.make_current()?;
-        let mut kernel = Vec::new();
-        for handle in self.driver.graph_nodes(self.handle.get())? {
-            if self.driver.graph_node_type(handle)? == 0 {
-                kernel.push(GraphNode { handle });
-            }
-        }
-        Ok(kernel)
-    }
-
-    pub fn kernel_node_config(&self, node: GraphNode) -> Result<LaunchConfig> {
-        self.context.make_current()?;
-        self.driver.graph_kernel_node_config(node.handle)
     }
 }
 
@@ -835,7 +753,7 @@ impl Drop for Graph<'_> {
         if self.context.make_current().is_ok() {
             let handle = self.handle.replace(std::ptr::null_mut());
             if !handle.is_null() {
-                let _ = self.driver.graph_destroy(handle);
+                let _ = self.context.driver.graph_destroy(handle);
             }
         }
     }
@@ -844,45 +762,8 @@ impl Drop for Graph<'_> {
 /// An instantiated graph, launchable with [`Stream::launch_graph`].
 pub struct GraphExec<'ctx> {
     context: Rc<ContextInner>,
-    driver: Rc<Driver>,
     handle: Cell<ffi::GraphExecHandle>,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
-}
-
-impl<'ctx> GraphExec<'ctx> {
-    /// Replaces one kernel node's launch in this exec; the template graph is unchanged.
-    /// The node must come from the template this exec was instantiated from.
-    pub fn set_kernel_node_launch(
-        &self,
-        node: GraphNode,
-        function: &Function<'ctx>,
-        config: LaunchConfig,
-        args: &[KernelArg<'ctx, '_>],
-    ) -> Result<()> {
-        self.context.make_current()?;
-        config.validate()?;
-        let mut values = launch_values(args);
-        let mut pointers = values
-            .iter_mut()
-            .map(|value| value.as_mut_pointer())
-            .collect::<Vec<_>>();
-        self.driver.graph_exec_kernel_node_set_params(
-            self.handle.get(),
-            node.handle,
-            function.handle,
-            config,
-            &mut pointers,
-        )
-    }
-
-    /// Updates this exec in place from a same-topology template.
-    pub fn update(&self, graph: &Graph<'ctx>) -> Result<GraphUpdateResult> {
-        self.context.make_current()?;
-        Ok(GraphUpdateResult::from_code(
-            self.driver
-                .graph_exec_update(self.handle.get(), graph.handle.get())?,
-        ))
-    }
 }
 
 impl Drop for GraphExec<'_> {
@@ -890,7 +771,7 @@ impl Drop for GraphExec<'_> {
         if self.context.make_current().is_ok() {
             let handle = self.handle.replace(std::ptr::null_mut());
             if !handle.is_null() {
-                let _ = self.driver.graph_exec_destroy(handle);
+                let _ = self.context.driver.graph_exec_destroy(handle);
             }
         }
     }
@@ -949,10 +830,9 @@ scalar_args!(u32 => U32, i32 => I32, u64 => U64, i64 => I64, f32 => F32, f64 => 
 
 struct EventInner {
     context: Rc<ContextInner>,
-    driver: Rc<Driver>,
     handle: Cell<ffi::EventHandle>,
     /// The recording stream: it reclaims work up to this event, and a dropped event's handle
-    /// goes back to its pool while it is open.
+    /// goes back to its pool while it is open. A [`SyncEvent`] has none.
     stream: Weak<StreamInner>,
 }
 
@@ -968,7 +848,7 @@ impl EventInner {
         }
         self.make_current()?;
         self.handle.replace(std::ptr::null_mut());
-        self.driver.event_destroy(handle)
+        self.context.driver.event_destroy(handle)
     }
 }
 
@@ -997,7 +877,11 @@ pub struct Event<'ctx> {
 impl<'ctx> Event<'ctx> {
     pub fn synchronize(&self) -> Result<()> {
         self.inner.make_current()?;
-        let result = self.inner.driver.event_synchronize(self.inner.handle.get());
+        let result = self
+            .inner
+            .context
+            .driver
+            .event_synchronize(self.inner.handle.get());
         if let Some(stream) = self.inner.stream.upgrade() {
             result?;
             stream.reclaim_through(self.id)
@@ -1009,48 +893,22 @@ impl<'ctx> Event<'ctx> {
     pub fn elapsed_time(&self, later: &Event<'ctx>) -> Result<f32> {
         self.inner.make_current()?;
         self.inner
+            .context
             .driver
             .event_elapsed_time(self.inner.handle.get(), later.inner.handle.get())
-    }
-
-    pub fn close(self) -> Result<()> {
-        self.inner.close()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn raw_handle(&self) -> usize {
-        self.inner.handle.get() as usize
     }
 }
 
 /// Reusable non-timing CUDA event for cross-stream fork/join dependencies.
 pub struct SyncEvent<'ctx> {
-    context: Rc<ContextInner>,
-    driver: Rc<Driver>,
-    handle: Cell<ffi::EventHandle>,
+    inner: EventInner,
     brand: PhantomData<fn(&'ctx Context) -> &'ctx Context>,
 }
 
+#[cfg(test)]
 impl SyncEvent<'_> {
-    #[cfg(test)]
     pub(crate) fn raw_handle(&self) -> usize {
-        self.handle.get() as usize
-    }
-
-    fn close_inner(&self) -> Result<()> {
-        let handle = self.handle.get();
-        if handle.is_null() {
-            return Ok(());
-        }
-        self.context.make_current()?;
-        self.handle.replace(std::ptr::null_mut());
-        self.driver.event_destroy(handle)
-    }
-}
-
-impl Drop for SyncEvent<'_> {
-    fn drop(&mut self) {
-        let _ = self.close_inner();
+        self.inner.handle.get() as usize
     }
 }
 
@@ -1092,7 +950,6 @@ impl StreamInner {
         Ok(Event {
             inner: Rc::new(EventInner {
                 context: Rc::clone(&self.context),
-                driver: Rc::clone(&self.context.driver),
                 handle: Cell::new(handle),
                 stream: Rc::downgrade(self),
             }),
@@ -1270,23 +1127,7 @@ pub struct Stream<'ctx> {
 
 impl<'ctx> Stream<'ctx> {
     pub fn allocate_pinned<T: Element>(&self, len: usize) -> Result<PinnedBuffer<'ctx, T>> {
-        self.inner.context.make_current()?;
-        let bytes = byte_len::<T>(len)?;
-        let pointer = self.inner.context.driver.memory_allocate_host(bytes)?;
-        ffi::zero_host(pointer, bytes);
-        Ok(PinnedBuffer {
-            allocation: Rc::new(HostAllocation {
-                allocation: Allocation {
-                    context: Rc::clone(&self.inner.context),
-                    driver: Rc::clone(&self.inner.context.driver),
-                    pointer: Cell::new(pointer as ffi::DevicePointer),
-                },
-                in_flight: Cell::new(0),
-            }),
-            len,
-            brand: PhantomData,
-            element: PhantomData,
-        })
+        allocate_pinned(&self.inner.context, len)
     }
 
     /// Records an event after all work enqueued so far; synchronizing on it also releases that
@@ -1300,22 +1141,13 @@ impl<'ctx> Stream<'ctx> {
         self.inner.handle.get() as usize
     }
 
-    /// Orders all subsequent work on this stream after `event` (`cuStreamWaitEvent`).
-    pub fn wait_event(&self, event: &Event<'ctx>) -> Result<()> {
-        self.inner.context.make_current()?;
-        self.inner
-            .context
-            .driver
-            .stream_wait_event(self.inner.handle.get(), event.inner.handle.get())
-    }
-
     /// Records a reusable non-timing event on this stream (`cuEventRecord`).
     pub fn record_sync_event(&self, event: &SyncEvent<'ctx>) -> Result<()> {
         self.inner.context.make_current()?;
         self.inner
             .context
             .driver
-            .event_record(event.handle.get(), self.inner.handle.get())
+            .event_record(event.inner.handle.get(), self.inner.handle.get())
     }
 
     /// Orders all subsequent work on this stream after `event` (`cuStreamWaitEvent`).
@@ -1324,7 +1156,7 @@ impl<'ctx> Stream<'ctx> {
         self.inner
             .context
             .driver
-            .stream_wait_event(self.inner.handle.get(), event.handle.get())
+            .stream_wait_event(self.inner.handle.get(), event.inner.handle.get())
     }
 
     /// Joins `other` back onto this stream via `event` (`cuEventRecord` on `other`, then
@@ -1375,8 +1207,21 @@ impl<'ctx> Stream<'ctx> {
         self.inner.context.driver.memset_zero(
             dest.raw_address(), dest.byte_len(), self.inner.handle.get(),
         )?;
-        self.inner.submit([Resource::Device(Rc::clone(&dest.allocation))]);
+        self.inner.submit([dest.resource()]);
         Ok(())
+    }
+
+    /// Keeps the buffers of a host copy alive, and the host side locked, until the copy completes.
+    fn submit_host_copy<D: Element, H: Element>(
+        &self,
+        device: &DeviceBuffer<'ctx, D>,
+        host: &PinnedBuffer<'ctx, H>,
+    ) {
+        host.allocation.submit();
+        self.inner.submit([
+            device.resource(),
+            Resource::Host(Rc::clone(&host.allocation)),
+        ]);
     }
 
     pub fn copy_from_host<T: Element>(
@@ -1413,32 +1258,22 @@ impl<'ctx> Stream<'ctx> {
         destination_offset: usize,
     ) -> Result<()> {
         self.inner.context.make_current()?;
-        let destination_end = destination_offset.checked_add(source.len);
-        if destination_end.is_none_or(|end| end > destination.len) {
-            return Err(CudaError::InvalidLength {
-                what: "device destination range",
-                expected: destination.len,
-                actual: destination_end.unwrap_or(usize::MAX),
-            });
-        }
+        check_range(
+            "device destination range",
+            destination_offset,
+            source.len,
+            destination.len,
+        )?;
         if source.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
-        let destination_pointer = destination
-            .raw_address()
-            .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
-            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
         self.inner.context.driver.copy_host_to_device(
-                    destination_pointer,
-                    source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
-                    source.byte_len(),
-                    self.inner.handle.get(),
-                )?;
-        source.allocation.submit();
-        self.inner.submit([
-            Resource::Device(Rc::clone(&destination.allocation)),
-            Resource::Host(Rc::clone(&source.allocation)),
-        ]);
+            destination.address_at(destination_offset),
+            source.pointer_at(0),
+            source.byte_len(),
+            self.inner.handle.get(),
+        )?;
+        self.submit_host_copy(destination, source);
         Ok(())
     }
 
@@ -1461,20 +1296,13 @@ impl<'ctx> Stream<'ctx> {
         if source.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
-        let bytes = len
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or(CudaError::SizeOverflow("host prefix copy"))?;
         self.inner.context.driver.copy_host_to_device(
-                    destination.raw_address(),
-                    source.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
-                    bytes,
-                    self.inner.handle.get(),
-                )?;
-        source.allocation.submit();
-        self.inner.submit([
-            Resource::Device(Rc::clone(&destination.allocation)),
-            Resource::Host(Rc::clone(&source.allocation)),
-        ]);
+            destination.raw_address(),
+            source.pointer_at(0),
+            len * size_of::<T>(),
+            self.inner.handle.get(),
+        )?;
+        self.submit_host_copy(destination, source);
         Ok(())
     }
 
@@ -1491,51 +1319,25 @@ impl<'ctx> Stream<'ctx> {
         len: usize,
     ) -> Result<()> {
         self.inner.context.make_current()?;
-        let source_end = source_offset.checked_add(len);
-        let destination_end = destination_offset.checked_add(len);
-        if len == 0 || source_end.is_none_or(|end| end > source.len) {
-            return Err(CudaError::InvalidLength {
-                what: "pinned host source subrange",
-                expected: source.len,
-                actual: source_end.unwrap_or(usize::MAX),
-            });
-        }
-        if destination_end.is_none_or(|end| end > destination.len) {
-            return Err(CudaError::InvalidLength {
-                what: "device destination subrange",
-                expected: destination.len,
-                actual: destination_end.unwrap_or(usize::MAX),
-            });
-        }
-        let width = std::mem::size_of::<T>();
-        let bytes = len
-            .checked_mul(width)
-            .ok_or(CudaError::SizeOverflow("host subrange copy"))?;
-        let source_byte_offset = source_offset
-            .checked_mul(width)
-            .ok_or(CudaError::SizeOverflow("pinned source offset"))?;
-        let destination_byte_offset = destination_offset
-            .checked_mul(width)
-            .ok_or(CudaError::SizeOverflow("device destination offset"))?;
-        let source_pointer = (source.allocation.allocation.pointer.get() as usize)
-            .checked_add(source_byte_offset)
-            .ok_or(CudaError::SizeOverflow("pinned source pointer"))?
-            as *mut std::ffi::c_void;
-        let destination_pointer = destination
-            .raw_address()
-            .checked_add(destination_byte_offset as u64)
-            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
+        check_range(
+            "pinned host source subrange",
+            source_offset,
+            len,
+            source.len,
+        )?;
+        check_range(
+            "device destination subrange",
+            destination_offset,
+            len,
+            destination.len,
+        )?;
         self.inner.context.driver.copy_host_to_device(
-                    destination_pointer,
-                    source_pointer,
-                    bytes,
-                    self.inner.handle.get(),
-                )?;
-        source.allocation.submit();
-        self.inner.submit([
-            Resource::Device(Rc::clone(&destination.allocation)),
-            Resource::Host(Rc::clone(&source.allocation)),
-        ]);
+            destination.address_at(destination_offset),
+            source.pointer_at(source_offset),
+            len * size_of::<T>(),
+            self.inner.handle.get(),
+        )?;
+        self.submit_host_copy(destination, source);
         Ok(())
     }
 
@@ -1548,29 +1350,19 @@ impl<'ctx> Stream<'ctx> {
         destination: &DeviceBuffer<'ctx, T>,
     ) -> Result<()> {
         self.inner.context.make_current()?;
-        let source_end = source_offset.checked_add(destination.byte_len());
-        if source_end.is_none_or(|end| end > source.len) {
-            return Err(CudaError::InvalidLength {
-                what: "pinned source byte range",
-                expected: source.len,
-                actual: source_end.unwrap_or(usize::MAX),
-            });
-        }
-        let source_pointer = (source.allocation.allocation.pointer.get() as usize)
-            .checked_add(source_offset)
-            .ok_or(CudaError::SizeOverflow("pinned source pointer"))?
-            as *mut std::ffi::c_void;
+        check_range(
+            "pinned source byte range",
+            source_offset,
+            destination.byte_len(),
+            source.len,
+        )?;
         self.inner.context.driver.copy_host_to_device(
-                    destination.raw_address(),
-                    source_pointer,
-                    destination.byte_len(),
-                    self.inner.handle.get(),
-                )?;
-        source.allocation.submit();
-        self.inner.submit([
-            Resource::Device(Rc::clone(&destination.allocation)),
-            Resource::Host(Rc::clone(&source.allocation)),
-        ]);
+            destination.raw_address(),
+            source.pointer_at(source_offset),
+            destination.byte_len(),
+            self.inner.handle.get(),
+        )?;
+        self.submit_host_copy(destination, source);
         Ok(())
     }
 
@@ -1584,34 +1376,19 @@ impl<'ctx> Stream<'ctx> {
         destination_offset: usize,
     ) -> Result<()> {
         self.inner.context.make_current()?;
-        let len = source.len();
-        let destination_end = destination_offset.checked_add(len);
-        if len == 0 || destination_end.is_none_or(|end| end > destination.len) {
-            return Err(CudaError::InvalidLength {
-                what: "device destination slice range",
-                expected: destination.len,
-                actual: destination_end.unwrap_or(usize::MAX),
-            });
-        }
-        let width = std::mem::size_of::<T>();
-        let bytes = len
-            .checked_mul(width)
-            .ok_or(CudaError::SizeOverflow("host slice copy"))?;
-        let destination_byte_offset = destination_offset
-            .checked_mul(width)
-            .ok_or(CudaError::SizeOverflow("device destination slice offset"))?;
-        let destination_pointer = destination
-            .raw_address()
-            .checked_add(destination_byte_offset as u64)
-            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
+        check_range(
+            "device destination slice range",
+            destination_offset,
+            source.len(),
+            destination.len,
+        )?;
         self.inner.context.driver.copy_host_to_device(
-                    destination_pointer,
-                    source.as_ptr() as *mut std::ffi::c_void,
-                    bytes,
-                    self.inner.handle.get(),
-                )?;
-        self.inner
-            .submit([Resource::Device(Rc::clone(&destination.allocation))]);
+            destination.address_at(destination_offset),
+            source.as_ptr() as *mut std::ffi::c_void,
+            size_of_val(source),
+            self.inner.handle.get(),
+        )?;
+        self.inner.submit([destination.resource()]);
         Ok(())
     }
 
@@ -1674,24 +1451,13 @@ impl<'ctx> Stream<'ctx> {
         if destination.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
-        let source_pointer = source
-            .raw_address()
-            .checked_add((source_offset * std::mem::size_of::<T>()) as u64)
-            .ok_or(CudaError::SizeOverflow("device source pointer"))?;
-        let bytes = len
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or(CudaError::SizeOverflow("device download"))?;
         self.inner.context.driver.copy_device_to_host(
-                    destination.allocation.allocation.pointer.get() as *mut std::ffi::c_void,
-                    source_pointer,
-                    bytes,
-                    self.inner.handle.get(),
-                )?;
-        destination.allocation.submit();
-        self.inner.submit([
-            Resource::Device(Rc::clone(&source.allocation)),
-            Resource::Host(Rc::clone(&destination.allocation)),
-        ]);
+            destination.pointer_at(0),
+            source.address_at(source_offset),
+            len * size_of::<T>(),
+            self.inner.handle.get(),
+        )?;
+        self.submit_host_copy(source, destination);
         Ok(())
     }
 
@@ -1705,34 +1471,19 @@ impl<'ctx> Stream<'ctx> {
         destination: &mut [T],
     ) -> Result<()> {
         self.inner.context.make_current()?;
-        let len = destination.len();
-        let source_end = source_offset.checked_add(len);
-        if len == 0 || source_end.is_none_or(|end| end > source.len) {
-            return Err(CudaError::InvalidLength {
-                what: "device source slice range",
-                expected: source.len,
-                actual: source_end.unwrap_or(usize::MAX),
-            });
-        }
-        let width = std::mem::size_of::<T>();
-        let bytes = len
-            .checked_mul(width)
-            .ok_or(CudaError::SizeOverflow("device slice download"))?;
-        let source_byte_offset = source_offset
-            .checked_mul(width)
-            .ok_or(CudaError::SizeOverflow("device source slice offset"))?;
-        let source_pointer = source
-            .raw_address()
-            .checked_add(source_byte_offset as u64)
-            .ok_or(CudaError::SizeOverflow("device source pointer"))?;
+        check_range(
+            "device source slice range",
+            source_offset,
+            destination.len(),
+            source.len,
+        )?;
         self.inner.context.driver.copy_device_to_host(
-                    destination.as_mut_ptr() as *mut std::ffi::c_void,
-                    source_pointer,
-                    bytes,
-                    self.inner.handle.get(),
-                )?;
-        self.inner
-            .submit([Resource::Device(Rc::clone(&source.allocation))]);
+            destination.as_mut_ptr() as *mut std::ffi::c_void,
+            source.address_at(source_offset),
+            size_of_val(destination),
+            self.inner.handle.get(),
+        )?;
+        self.inner.submit([source.resource()]);
         Ok(())
     }
 
@@ -1753,28 +1504,15 @@ impl<'ctx> Stream<'ctx> {
         if host.allocation.is_in_flight() {
             return Err(CudaError::HostInFlight);
         }
-        let host_pointer = host.allocation.allocation.pointer.get() as *mut std::ffi::c_void;
-        let device_pointer = device.raw_address();
+        let driver = &self.inner.context.driver;
+        let (host_pointer, device_pointer) = (host.pointer_at(0), device.raw_address());
+        let (bytes, stream) = (device.byte_len(), self.inner.handle.get());
         if to_device {
-            self.inner.context.driver.copy_host_to_device(
-                        device_pointer,
-                        host_pointer,
-                        device.byte_len(),
-                        self.inner.handle.get(),
-                    )?;
+            driver.copy_host_to_device(device_pointer, host_pointer, bytes, stream)?;
         } else {
-            self.inner.context.driver.copy_device_to_host(
-                        host_pointer,
-                        device_pointer,
-                        device.byte_len(),
-                        self.inner.handle.get(),
-                    )?;
+            driver.copy_device_to_host(host_pointer, device_pointer, bytes, stream)?;
         }
-        host.allocation.submit();
-        self.inner.submit([
-            Resource::Device(Rc::clone(&device.allocation)),
-            Resource::Host(Rc::clone(&host.allocation)),
-        ]);
+        self.submit_host_copy(device, host);
         Ok(())
     }
 
@@ -1787,155 +1525,21 @@ impl<'ctx> Stream<'ctx> {
         len: usize,
     ) -> Result<()> {
         self.inner.context.make_current()?;
-        let source_end = source_offset.checked_add(len);
-        let destination_end = destination_offset.checked_add(len);
-        if len == 0 || source_end.is_none_or(|end| end > source.len) {
-            return Err(CudaError::InvalidLength {
-                what: "device source range",
-                expected: source.len,
-                actual: source_end.unwrap_or(usize::MAX),
-            });
-        }
-        if destination_end.is_none_or(|end| end > destination.len) {
-            return Err(CudaError::InvalidLength {
-                what: "device destination range",
-                expected: destination.len,
-                actual: destination_end.unwrap_or(usize::MAX),
-            });
-        }
-        let bytes = len
-            .checked_mul(std::mem::size_of::<T>())
-            .ok_or(CudaError::SizeOverflow("device copy"))?;
-        let source_pointer = source
-            .raw_address()
-            .checked_add((source_offset * std::mem::size_of::<T>()) as u64)
-            .ok_or(CudaError::SizeOverflow("device source pointer"))?;
-        let destination_pointer = destination
-            .raw_address()
-            .checked_add((destination_offset * std::mem::size_of::<T>()) as u64)
-            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
-        self.inner.context.driver.copy_device_to_device(
-                    destination_pointer,
-                    source_pointer,
-                    bytes,
-                    self.inner.handle.get(),
-                )?;
-        self.inner.submit([
-            Resource::Device(Rc::clone(&source.allocation)),
-            Resource::Device(Rc::clone(&destination.allocation)),
-        ]);
-        Ok(())
-    }
-
-    /// Copies a byte range between typed allocations on this stream's device.
-    /// Both offsets and the length are in bytes, including for BF16 and FP32.
-    pub fn copy_device_bytes<S: Element, D: Element>(
-        &self,
-        source: &DeviceBuffer<'ctx, S>,
-        source_offset: usize,
-        destination: &DeviceBuffer<'ctx, D>,
-        destination_offset: usize,
-        bytes: usize,
-    ) -> Result<()> {
-        if !Rc::ptr_eq(&self.inner.context, &source.allocation.context)
-            || !Rc::ptr_eq(&self.inner.context, &destination.allocation.context)
-        {
-            return Err(CudaError::InvalidLaunch(
-                "device byte copy crosses contexts",
-            ));
-        }
-        let address = |base: u64, capacity: usize, offset: usize| {
-            let end = offset.checked_add(bytes);
-            if bytes == 0 || end.is_none_or(|end| end > capacity) {
-                return Err(CudaError::InvalidLength {
-                    what: "device byte range",
-                    expected: capacity,
-                    actual: end.unwrap_or(usize::MAX),
-                });
-            }
-            base.checked_add(offset as u64)
-                .ok_or(CudaError::SizeOverflow("device byte pointer"))
-        };
-        let src = address(source.raw_address(), source.byte_len(), source_offset)?;
-        let dst = address(
-            destination.raw_address(),
-            destination.byte_len(),
+        check_range("device source range", source_offset, len, source.len)?;
+        check_range(
+            "device destination range",
             destination_offset,
+            len,
+            destination.len,
         )?;
-        if Rc::ptr_eq(&source.allocation, &destination.allocation)
-            && src.abs_diff(dst) < bytes as u64
-        {
-            return Err(CudaError::InvalidLaunch("overlapping device byte copy"));
-        }
-        self.inner.context.make_current()?;
         self.inner.context.driver.copy_device_to_device(
-                    dst,
-                    src,
-                    bytes,
-                    self.inner.handle.get(),
-                )?;
-        self.inner.submit([
-            Resource::Device(Rc::clone(&source.allocation)),
-            Resource::Device(Rc::clone(&destination.allocation)),
-        ]);
-        Ok(())
-    }
-
-    /// `cuMemcpyPeerAsync` of one contiguous range from a peer context's
-    /// buffer into this stream's context's buffer, ordered on this stream.
-    /// Peer access must already be enabled between the two contexts
-    /// ([`Context::enable_peer_access`]); this copy does not enable it.
-    /// Bytes move device-to-device: identical contents, no host staging.
-    pub fn copy_peer_range<T: Element>(
-        &self,
-        source: &DeviceBuffer<'_, T>,
-        source_context: &Context,
-        source_offset: usize,
-        destination: &DeviceBuffer<'ctx, T>,
-        destination_offset: usize,
-        len: usize,
-    ) -> Result<()> {
-        self.inner.context.make_current()?;
-        let source_end = source_offset.checked_add(len);
-        let destination_end = destination_offset.checked_add(len);
-        if len == 0 || source_end.is_none_or(|end| end > source.len) {
-            return Err(CudaError::InvalidLength {
-                what: "peer source range",
-                expected: source.len,
-                actual: source_end.unwrap_or(usize::MAX),
-            });
-        }
-        if destination_end.is_none_or(|end| end > destination.len) {
-            return Err(CudaError::InvalidLength {
-                what: "peer destination range",
-                expected: destination.len,
-                actual: destination_end.unwrap_or(usize::MAX),
-            });
-        }
-        let width = std::mem::size_of::<T>();
-        let bytes = len
-            .checked_mul(width)
-            .ok_or(CudaError::SizeOverflow("peer copy"))?;
-        let source_pointer = source
-            .raw_address()
-            .checked_add((source_offset * width) as u64)
-            .ok_or(CudaError::SizeOverflow("peer source pointer"))?;
-        let destination_pointer = destination
-            .raw_address()
-            .checked_add((destination_offset * width) as u64)
-            .ok_or(CudaError::SizeOverflow("peer destination pointer"))?;
-        self.inner.context.driver.copy_peer(
-                    destination_pointer,
-                    self.inner.context.handle.get(),
-                    source_pointer,
-                    source_context.inner.handle.get(),
-                    bytes,
-                    self.inner.handle.get(),
-                )?;
-        self.inner.submit([
-            Resource::Device(Rc::clone(&source.allocation)),
-            Resource::Device(Rc::clone(&destination.allocation)),
-        ]);
+            destination.address_at(destination_offset),
+            source.address_at(source_offset),
+            len * size_of::<T>(),
+            self.inner.handle.get(),
+        )?;
+        self.inner
+            .submit([source.resource(), destination.resource()]);
         Ok(())
     }
 
@@ -1977,28 +1581,18 @@ impl<'ctx> Stream<'ctx> {
                 actual: destination_end.unwrap_or(usize::MAX),
             });
         }
-        let width = std::mem::size_of::<T>();
-        let source_pointer = source
-            .raw_address()
-            .checked_add((source_offset * width) as u64)
-            .ok_or(CudaError::SizeOverflow("device source pointer"))?;
-        let destination_pointer = destination
-            .raw_address()
-            .checked_add((destination_offset * width) as u64)
-            .ok_or(CudaError::SizeOverflow("device destination pointer"))?;
+        let width = size_of::<T>();
         self.inner.context.driver.copy_device_to_device_2d(
-                    destination_pointer,
-                    destination_pitch * width,
-                    source_pointer,
-                    source_pitch * width,
-                    row_len * width,
-                    rows,
-                    self.inner.handle.get(),
-                )?;
-        self.inner.submit([
-            Resource::Device(Rc::clone(&source.allocation)),
-            Resource::Device(Rc::clone(&destination.allocation)),
-        ]);
+            destination.address_at(destination_offset),
+            destination_pitch * width,
+            source.address_at(source_offset),
+            source_pitch * width,
+            row_len * width,
+            rows,
+            self.inner.handle.get(),
+        )?;
+        self.inner
+            .submit([source.resource(), destination.resource()]);
         Ok(())
     }
 
@@ -2006,18 +1600,14 @@ impl<'ctx> Stream<'ctx> {
         self.inner.synchronize()
     }
 
-    pub fn close(self) -> Result<()> {
-        self.inner.close()
-    }
-
     /// Starts capturing work enqueued on this stream into a graph. Captured work does not
     /// execute, and neither synchronization nor allocation is legal until [`Self::end_capture`].
-    pub fn begin_capture(&self, mode: CaptureMode) -> Result<()> {
+    pub fn begin_capture(&self) -> Result<()> {
         self.inner.context.make_current()?;
         self.inner
             .context
             .driver
-            .stream_begin_capture(self.inner.handle.get(), mode as i32)?;
+            .stream_begin_capture(self.inner.handle.get(), ffi::STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         if !self.inner.capturing.replace(true) {
             let active = &self.inner.context.active_captures;
             active.set(active.get() + 1);
@@ -2040,7 +1630,6 @@ impl<'ctx> Stream<'ctx> {
                 self.inner.clear_capture();
                 Ok(Graph {
                     context: Rc::clone(&self.inner.context),
-                    driver: Rc::clone(&self.inner.context.driver),
                     handle: Cell::new(handle),
                     brand: PhantomData,
                 })

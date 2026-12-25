@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from itertools import accumulate
 import json
 import math
 from pathlib import Path
@@ -123,10 +124,7 @@ def make_prefill_inputs(seq_lens: list[int], device: str, seed: int = 1337, incl
     gen = torch.Generator(device=device).manual_seed(seed)
     batch = len(seq_lens)
     total = sum(seq_lens)
-    cu = [0]
-    for length in seq_lens:
-        cu.append(cu[-1] + length)
-    cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=device)
+    cu_seqlens = torch.tensor([0, *accumulate(seq_lens)], dtype=torch.int32, device=device)
 
     slots = batch * INDICES_SEQ_STRIDE + 1
     ssm_state_indices = torch.zeros((batch, INDICES_SEQ_STRIDE), dtype=torch.int32, device=device)
@@ -178,10 +176,7 @@ def make_decode_inputs(
     gen = torch.Generator(device=device).manual_seed(seed)
     batch = len(seq_lens)
     total = sum(seq_lens)
-    cu = [0]
-    for length in seq_lens:
-        cu.append(cu[-1] + length)
-    cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=device)
+    cu_seqlens = torch.tensor([0, *accumulate(seq_lens)], dtype=torch.int32, device=device)
 
     slots = batch * indices_seq_stride + 1
     ssm_state_indices = torch.zeros((batch, indices_seq_stride), dtype=torch.int32, device=device)
@@ -214,122 +209,134 @@ def make_decode_inputs(
     }
 
 
-def run_triton_prefill(data: dict[str, Any]) -> tuple[Any, Any]:
+# Each of the next four returns the launch, and the cloned output and state it writes.
+def triton_prefill(data: dict[str, Any]) -> tuple[Any, Any, Any]:
     from kernels.layer0.gdn import gdn_unpack_qkv_kernel
     from kernels.layer0.vllm_fused_sigmoid_gating import fused_sigmoid_gating_delta_rule_update_kernel
 
     h = data["h"].clone()
     o = data["o"].clone()
     rows = max(data["T"], 1)
-    gdn_unpack_qkv_kernel[(rows, 80, 1)](
-        data["conv_out"], data["q"], data["k"], data["v"],
-        KEY_DIM=KEY_DIM, VALUE_DIM=VALUE_DIM, CONV_DIM=CONV_DIM, HEAD_DIM=K,
-        num_warps=4, num_stages=2,
-    )
-    fused_sigmoid_gating_delta_rule_update_kernel[(1, 4, data["N"] * HV)](
-        data["A_log"], data["a"], data["b"], data["dt_bias"],
-        1.0, 20.0,
-        data["q"], data["k"], data["v"], o, h, h,
-        data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-        Q_SCALE, data["N"], data["T"],
-        B=1, H=H, HV=HV, K=K, V=V, BK=K, BV=32,
-        stride_init_state_token=STATE_STRIDE,
-        stride_final_state_token=STATE_STRIDE,
-        stride_indices_seq=INDICES_SEQ_STRIDE,
-        stride_indices_tok=1,
-        USE_INITIAL_STATE=True,
-        INPLACE_FINAL_STATE=True,
-        USE_QK_L2NORM_IN_KERNEL=True,
-        IS_VARLEN=True,
-        IS_CONTINUOUS_BATCHING=True,
-        IS_SPEC_DECODING=True,
-        FINAL_STATE_ONLY=True,
-        IS_KDA=False,
-        num_warps=4,
-        num_stages=3,
-    )
-    return o, h
+
+    def launch():
+        gdn_unpack_qkv_kernel[(rows, 80, 1)](
+            data["conv_out"], data["q"], data["k"], data["v"],
+            KEY_DIM=KEY_DIM, VALUE_DIM=VALUE_DIM, CONV_DIM=CONV_DIM, HEAD_DIM=K,
+            num_warps=4, num_stages=2,
+        )
+        fused_sigmoid_gating_delta_rule_update_kernel[(1, 4, data["N"] * HV)](
+            data["A_log"], data["a"], data["b"], data["dt_bias"],
+            1.0, 20.0,
+            data["q"], data["k"], data["v"], o, h, h,
+            data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
+            Q_SCALE, data["N"], data["T"],
+            B=1, H=H, HV=HV, K=K, V=V, BK=K, BV=32,
+            stride_init_state_token=STATE_STRIDE,
+            stride_final_state_token=STATE_STRIDE,
+            stride_indices_seq=INDICES_SEQ_STRIDE,
+            stride_indices_tok=1,
+            USE_INITIAL_STATE=True,
+            INPLACE_FINAL_STATE=True,
+            USE_QK_L2NORM_IN_KERNEL=True,
+            IS_VARLEN=True,
+            IS_CONTINUOUS_BATCHING=True,
+            IS_SPEC_DECODING=True,
+            FINAL_STATE_ONLY=True,
+            IS_KDA=False,
+            num_warps=4,
+            num_stages=3,
+        )
+
+    return launch, o, h
 
 
-def run_cuda_prefill(
+def cuda_prefill(
     driver: Driver,
     functions: dict[str, tuple[dict[str, Any], ctypes.c_void_p]],
     data: dict[str, Any],
     stream_ptr: int,
-):
+) -> tuple[Any, Any, Any]:
     h = data["h"].clone()
     o = data["o"].clone()
     rows = max(data["T"], 1)
-    driver.launch_manifest(
-        functions["gdn_prefill_prepare"],
-        (rows, 80, 1),
-        [
-            data["conv_out"], data["a"], data["b"], data["A_log"], data["dt_bias"],
-            data["prepared_q"], data["prepared_k"], data["v"], data["decay"], data["beta"],
-            Q_SCALE, 1.0, 20.0,
-        ],
-        stream_ptr,
-    )
+    prep = functions["gdn_prefill_prepare"]
     entry = functions["gdn_prefill_warp"]
     v_tiles = int(entry[0]["constexprs"]["V_TILES"])
-    driver.launch_manifest(
-        entry,
-        (v_tiles, data["N"] * HV, 1),
-        [
-            data["decay"], data["beta"], data["prepared_q"], data["prepared_k"],
-            data["v"], o, h, h,
-            data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-            data["N"], data["T"],
-        ],
-        stream_ptr,
-    )
-    return o, h
+    prep_args = [
+        data["conv_out"], data["a"], data["b"], data["A_log"], data["dt_bias"],
+        data["prepared_q"], data["prepared_k"], data["v"], data["decay"], data["beta"],
+        Q_SCALE, 1.0, 20.0,
+    ]
+    rec_args = [
+        data["decay"], data["beta"], data["prepared_q"], data["prepared_k"],
+        data["v"], o, h, h,
+        data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
+        data["N"], data["T"],
+    ]
+
+    def launch():
+        driver.launch_manifest(prep, (rows, 80, 1), prep_args, stream_ptr)
+        driver.launch_manifest(entry, (v_tiles, data["N"] * HV, 1), rec_args, stream_ptr)
+
+    return launch, o, h
 
 
-def run_triton_decode(
-    data: dict[str, Any],
-    bv: int = 32,
-    indices_seq_stride: int = INDICES_SEQ_STRIDE,
-) -> tuple[Any, Any]:
+def triton_decode(
+    data: dict[str, Any], indices_seq_stride: int = INDICES_SEQ_STRIDE
+) -> tuple[Any, Any, Any]:
     from kernels.layer0.gdn_fast import gdn_recurrent_prepared_kernel
 
     h = data["h"].clone()
     o = data["o"].clone()
-    gdn_recurrent_prepared_kernel[(1, V // bv, data["N"] * HV)](
-        data["decay"], data["beta"], data["q"], data["k"], data["v"], o, h, h,
-        data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-        data["N"], data["T"],
-        B=1, H=H, HV=HV, K=K, V=V, BK=K, BV=bv,
-        stride_init_state_token=STATE_STRIDE,
-        stride_final_state_token=STATE_STRIDE,
-        stride_indices_seq=indices_seq_stride,
-        stride_indices_tok=1,
-        num_warps=4,
-        num_stages=3,
-    )
-    return o, h
+
+    def launch():
+        gdn_recurrent_prepared_kernel[(1, 4, data["N"] * HV)](
+            data["decay"], data["beta"], data["q"], data["k"], data["v"], o, h, h,
+            data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
+            data["N"], data["T"],
+            B=1, H=H, HV=HV, K=K, V=V, BK=K, BV=32,
+            stride_init_state_token=STATE_STRIDE,
+            stride_final_state_token=STATE_STRIDE,
+            stride_indices_seq=indices_seq_stride,
+            stride_indices_tok=1,
+            num_warps=4,
+            num_stages=3,
+        )
+
+    return launch, o, h
 
 
-def run_cuda_decode(
+def cuda_decode(
     driver: Driver,
     entry: tuple[dict[str, Any], ctypes.c_void_p],
     data: dict[str, Any],
     stream_ptr: int,
-):
+) -> tuple[Any, Any, Any]:
     h = data["h"].clone()
     o = data["o"].clone()
-    v_tiles = int(entry[0]["constexprs"]["V_TILES"])
-    driver.launch_manifest(
-        entry,
-        (v_tiles, data["N"] * HV, 1),
-        [
-            data["decay"], data["beta"], data["q"], data["k"], data["v"], o, h, h,
-            data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-            data["N"], data["T"],
-        ],
-        stream_ptr,
-    )
+    grid = (int(entry[0]["constexprs"]["V_TILES"]), data["N"] * HV, 1)
+    args = [
+        data["decay"], data["beta"], data["q"], data["k"], data["v"], o, h, h,
+        data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
+        data["N"], data["T"],
+    ]
+    return lambda: driver.launch_manifest(entry, grid, args, stream_ptr), o, h
+
+
+def run_once(launch, o, h) -> tuple[Any, Any]:
+    launch()
     return o, h
+
+
+def check_recurrent_outputs(label: str, width: int, got, ref, o_tol: float, h_tol: float) -> None:
+    got_o, got_h = got
+    ref_o, ref_h = ref
+    o_max = float((got_o.float() - ref_o.float()).abs().max().item())
+    h_max = float((got_h - ref_h).abs().max().item())
+    exact_o = float((got_o == ref_o).float().mean().item()) * 100.0
+    print(f"  {label:{width}s} o_max={o_max:.3e} exact_bf16={exact_o:6.2f}%  h_max={h_max:.3e}")
+    if o_max > o_tol or h_max > h_tol:
+        raise AssertionError(f"{label} exceeded parity tolerance: o_max={o_max}, h_max={h_max}")
 
 
 def time_fn(fn, warmup: int, reps: int) -> float:
@@ -341,15 +348,11 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
     from tools.gdn_cuda import (
         BATCH_COMMIT_RESTORE_ARGUMENTS,
         CONV_PREPARE_BA_ARGUMENTS,
-        CONV_PREPARE_BA_TREE_ARGUMENTS,
         GATED_RMS_NORM_ARGUMENTS,
-        PLE_SHORT_CONV_TREE_ARGUMENTS,
-        DELTA_REPLAY_COMMON_ARGUMENTS,
-        DELTA_REPLAY_TREE_ARGUMENTS,
+        DELTA_REPLAY_ARGUMENTS,
         FLUSH_DELTA_REPLAY_ARGUMENTS,
         PREFILL_PREPARE_ARGUMENTS,
         RECURRENT_ARGUMENTS,
-        RECURRENT_TREE_ARGUMENTS,
         arguments,
     )
 
@@ -367,17 +370,17 @@ def check_manifest_abi(manifest: dict[str, Any]) -> None:
         "gdn_recurrent_warp_k8": arguments(RECURRENT_ARGUMENTS),
         "gdn_conv_prepare_ba_k8_cuda": arguments(CONV_PREPARE_BA_ARGUMENTS),
         "gdn_batch_commit_restore_cuda": arguments(BATCH_COMMIT_RESTORE_ARGUMENTS),
-        "gdn_recurrent_warp_tree_k8": arguments(RECURRENT_TREE_ARGUMENTS),
-        "gdn_conv_prepare_ba_tree_k8_cuda": arguments(CONV_PREPARE_BA_TREE_ARGUMENTS),
-        "ple_short_conv_tree_k8_cuda": arguments(PLE_SHORT_CONV_TREE_ARGUMENTS),
-        "gdn_recurrent_delta_replay_k8": arguments(DELTA_REPLAY_COMMON_ARGUMENTS),
-        "gdn_recurrent_delta_replay_tree_k8": arguments(DELTA_REPLAY_TREE_ARGUMENTS),
+        "gdn_recurrent_delta_replay_k8": arguments(DELTA_REPLAY_ARGUMENTS),
         "gdn_flush_delta_replay_cuda": arguments(FLUSH_DELTA_REPLAY_ARGUMENTS),
     }
     retired = {
         "gdn_recurrent_warp_k8_fused_norm",
         "gdn_recurrent_delta_replay_k8_fused_norm",
         "gdn_recurrent_delta_replay_k8_v2",
+        "gdn_recurrent_warp_tree_k8",
+        "gdn_conv_prepare_ba_tree_k8_cuda",
+        "gdn_recurrent_delta_replay_tree_k8",
+        "ple_short_conv_tree_k8_cuda",
     }
     by_name = {
         spec["name"]: spec for spec in manifest.get("kernels", [])
@@ -455,10 +458,7 @@ def make_conv_prepare_ba_inputs(
     gen = torch.Generator(device=device).manual_seed(seed)
     batch = len(seq_lens)
     total = sum(seq_lens)
-    cu = [0]
-    for length in seq_lens:
-        cu.append(cu[-1] + length)
-    query_start_loc = torch.tensor(cu, dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, *accumulate(seq_lens)], dtype=torch.int32, device=device)
     num_cache_lines = batch + 1
     conv_state_indices = torch.zeros((batch, indices_seq_stride), dtype=torch.int32, device=device)
     for i in range(batch):
@@ -495,6 +495,26 @@ def make_conv_prepare_ba_inputs(
     }
 
 
+def conv_prepare_outputs(data: dict[str, Any], snapshot_tokens: int) -> dict[str, Any]:
+    """Output buffers of the conv prepare step, prefilled so that a missed write shows."""
+    import torch
+
+    device = data["qkvz"].device
+    rows = data["rows"]
+    return {
+        "conv_state": data["conv_state"].clone(),
+        "snapshot": torch.full(
+            (data["num_cache_lines"] - 1, snapshot_tokens, CONV_DIM, 3), -3.0, dtype=torch.bfloat16, device=device
+        ),
+        "o": torch.full((rows, CONV_DIM), -5.0, dtype=torch.bfloat16, device=device),
+        "q": torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device),
+        "k": torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device),
+        "v": torch.full((rows, HV, V), -5.0, dtype=torch.bfloat16, device=device),
+        "decay": torch.full((rows, HV), -5.0, dtype=torch.float32, device=device),
+        "beta": torch.full((rows, HV), -5.0, dtype=torch.float32, device=device),
+    }
+
+
 def run_conv_prepare_ba_reference(
     data: dict[str, Any],
     snapshot_tokens: int = SNAPSHOT_TOKENS,
@@ -502,20 +522,10 @@ def run_conv_prepare_ba_reference(
     import torch
     import torch.nn.functional as F
 
-    device = data["qkvz"].device
     batch = data["batch"]
     num_cache_lines = data["num_cache_lines"]
-    rows = data["rows"]
-    conv_state = data["conv_state"].clone()
-    snapshot = torch.full(
-        (num_cache_lines - 1, snapshot_tokens, CONV_DIM, 3), -3.0, dtype=torch.bfloat16, device=device
-    )
-    o = torch.full((rows, CONV_DIM), -5.0, dtype=torch.bfloat16, device=device)
-    q = torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device)
-    k = torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device)
-    v = torch.full((rows, HV, V), -5.0, dtype=torch.bfloat16, device=device)
-    decay = torch.full((rows, HV), -5.0, dtype=torch.float32, device=device)
-    beta = torch.full((rows, HV), -5.0, dtype=torch.float32, device=device)
+    out = conv_prepare_outputs(data, snapshot_tokens)
+    conv_state, snapshot, o, q, k, v, decay, beta = out.values()
 
     w = data["weight"].float()
     A_log = data["A_log"].float()
@@ -573,16 +583,7 @@ def run_conv_prepare_ba_reference(
             decay[tok] = torch.exp(g)
             beta[tok] = torch.sigmoid(b_row)
 
-    return {
-        "conv_state": conv_state,
-        "snapshot": snapshot,
-        "o": o,
-        "q": q,
-        "k": k,
-        "v": v,
-        "decay": decay,
-        "beta": beta,
-    }
+    return out
 
 
 def run_conv_prepare_ba_cuda(
@@ -594,62 +595,38 @@ def run_conv_prepare_ba_cuda(
     *,
     write_o: bool = True,
 ) -> dict[str, Any]:
-    import torch
-
-    device = data["qkvz"].device
-    num_cache_lines = data["num_cache_lines"]
-    rows = data["rows"]
-    conv_state = data["conv_state"].clone()
-    snapshot = torch.full(
-        (num_cache_lines - 1, snapshot_tokens, CONV_DIM, 3), -3.0, dtype=torch.bfloat16, device=device
-    )
-    o = torch.full((rows, CONV_DIM), -5.0, dtype=torch.bfloat16, device=device)
-    q = torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device)
-    k = torch.full((rows, H, K), -5.0, dtype=torch.float32, device=device)
-    v = torch.full((rows, HV, V), -5.0, dtype=torch.bfloat16, device=device)
-    decay = torch.full((rows, HV), -5.0, dtype=torch.float32, device=device)
-    beta = torch.full((rows, HV), -5.0, dtype=torch.float32, device=device)
-
+    out = conv_prepare_outputs(data, snapshot_tokens)
     driver.launch_manifest(
         entry,
         (data["batch"], CONV_DIM // K, 1),
         [
             data["qkvz"],
             data["weight"],
-            conv_state,
+            out["conv_state"],
             data["conv_state_indices"],
             data["num_accepted"],
             data["query_start_loc"],
-            snapshot,
-            o if write_o else 0,
-            q,
-            k,
-            v,
+            out["snapshot"],
+            out["o"] if write_o else 0,
+            out["q"],
+            out["k"],
+            out["v"],
             data["A_log"],
             data["ba"],
             data["dt_bias"],
-            decay,
-            beta,
+            out["decay"],
+            out["beta"],
             Q_SCALE,
             1.0,
             20.0,
             data["batch"],
-            num_cache_lines,
+            data["num_cache_lines"],
             QKVZ_STRIDE,
             CONV_DIM,
         ],
         stream_ptr,
     )
-    return {
-        "conv_state": conv_state,
-        "snapshot": snapshot,
-        "o": o,
-        "q": q,
-        "k": k,
-        "v": v,
-        "decay": decay,
-        "beta": beta,
-    }
+    return out
 
 
 def check_conv_prepare_outputs(label, got, ref):
@@ -865,21 +842,10 @@ def check_k8_parity(driver: Driver, functions: dict[str, Any], device: str) -> N
             include_null=include_null,
             indices_seq_stride=INDICES_SEQ_STRIDE_K8,
         )
-        ref_o, ref_h = run_triton_decode(data, indices_seq_stride=INDICES_SEQ_STRIDE_K8)
-        got_o, got_h = run_cuda_decode(driver, rec_entry, data, stream_ptr)
+        ref = run_once(*triton_decode(data, indices_seq_stride=INDICES_SEQ_STRIDE_K8))
+        got = run_once(*cuda_decode(driver, rec_entry, data, stream_ptr))
         torch.cuda.synchronize()
-        o_diff = (got_o.float() - ref_o.float()).abs()
-        h_diff = (got_h - ref_h).abs()
-        o_max = float(o_diff.max().item())
-        h_max = float(h_diff.max().item())
-        exact_o = float((got_o == ref_o).float().mean().item()) * 100.0
-        print(
-            f"  {label:32s} o_max={o_max:.3e} exact_bf16={exact_o:6.2f}%  h_max={h_max:.3e}"
-        )
-        if o_max > 1e-2 or h_max > 2e-4:
-            raise AssertionError(
-                f"{label} exceeded parity tolerance: o_max={o_max}, h_max={h_max}"
-            )
+        check_recurrent_outputs(label, 32, got, ref, 1e-2, 2e-4)
 
 
 def check_gated_rms_norm_parity(driver: Driver, functions: dict[str, Any], device: str) -> None:
@@ -1182,33 +1148,19 @@ def check_parity(driver: Driver, functions: dict[str, Any], device: str) -> None
     for label, seq_lens in PREFILL_CASES:
         include_null = "null" in label
         data = make_prefill_inputs(seq_lens, device, include_null=include_null)
-        ref_o, ref_h = run_triton_prefill(data)
-        got_o, got_h = run_cuda_prefill(driver, functions, data, stream_ptr)
+        ref = run_once(*triton_prefill(data))
+        got = run_once(*cuda_prefill(driver, functions, data, stream_ptr))
         torch.cuda.synchronize()
-        o_diff = (got_o.float() - ref_o.float()).abs()
-        h_diff = (got_h - ref_h).abs()
-        o_max = float(o_diff.max().item())
-        h_max = float(h_diff.max().item())
-        exact_o = float((got_o == ref_o).float().mean().item()) * 100.0
-        print(f"  {label:28s} o_max={o_max:.3e} exact_bf16={exact_o:6.2f}%  h_max={h_max:.3e}")
-        if o_max > 2e-2 or h_max > 5e-4:
-            raise AssertionError(f"{label} exceeded parity tolerance: o_max={o_max}, h_max={h_max}")
+        check_recurrent_outputs(label, 28, got, ref, 2e-2, 5e-4)
 
     print("=== Decode parity (CUDA gdn_recurrent_warp vs Triton gdn_recurrent_prepared) ===")
     for label, seq_lens in DECODE_CASES:
         include_null = "null" in label
         data = make_decode_inputs(seq_lens, device, include_null=include_null)
-        ref_o, ref_h = run_triton_decode(data)
-        got_o, got_h = run_cuda_decode(driver, functions["gdn_recurrent_warp"], data, stream_ptr)
+        ref = run_once(*triton_decode(data))
+        got = run_once(*cuda_decode(driver, functions["gdn_recurrent_warp"], data, stream_ptr))
         torch.cuda.synchronize()
-        o_diff = (got_o.float() - ref_o.float()).abs()
-        h_diff = (got_h - ref_h).abs()
-        o_max = float(o_diff.max().item())
-        h_max = float(h_diff.max().item())
-        exact_o = float((got_o == ref_o).float().mean().item()) * 100.0
-        print(f"  {label:28s} o_max={o_max:.3e} exact_bf16={exact_o:6.2f}%  h_max={h_max:.3e}")
-        if o_max > 1e-2 or h_max > 2e-4:
-            raise AssertionError(f"{label} exceeded parity tolerance: o_max={o_max}, h_max={h_max}")
+        check_recurrent_outputs(label, 28, got, ref, 1e-2, 2e-4)
 
 
 def run_benchmark(
@@ -1226,89 +1178,16 @@ def run_benchmark(
     for kind, label, seq_lens in BENCH_SHAPES:
         if kind == "prefill":
             data = make_prefill_inputs(seq_lens, device)
-            prep = functions["gdn_prefill_prepare"]
-            entry = functions["gdn_prefill_warp"]
-            v_tiles = int(entry[0]["constexprs"]["V_TILES"])
-            rows = max(data["T"], 1)
-            h_cuda = data["h"].clone()
-            o_cuda = data["o"].clone()
-            prep_args = [
-                data["conv_out"], data["a"], data["b"], data["A_log"], data["dt_bias"],
-                data["prepared_q"], data["prepared_k"], data["v"], data["decay"], data["beta"],
-                Q_SCALE, 1.0, 20.0,
-            ]
-            rec_args = [
-                data["decay"], data["beta"], data["prepared_q"], data["prepared_k"],
-                data["v"], o_cuda, h_cuda, h_cuda,
-                data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-                data["N"], data["T"],
-            ]
-            def run_cuda():
-                driver.launch_manifest(prep, (rows, 80, 1), prep_args, stream_ptr)
-                driver.launch_manifest(entry, (v_tiles, data["N"] * HV, 1), rec_args, stream_ptr)
-            cuda_ms = time_fn(run_cuda, warmup, reps)
+            cuda_ms = time_fn(cuda_prefill(driver, functions, data, stream_ptr)[0], warmup, reps)
             if triton_baseline is None:
-                from kernels.layer0.gdn import gdn_unpack_qkv_kernel
-                from kernels.layer0.vllm_fused_sigmoid_gating import fused_sigmoid_gating_delta_rule_update_kernel
-                h_tri = data["h"].clone()
-                o_tri = data["o"].clone()
-                def run_tri():
-                    gdn_unpack_qkv_kernel[(rows, 80, 1)](
-                        data["conv_out"], data["q"], data["k"], data["v"],
-                        KEY_DIM=KEY_DIM, VALUE_DIM=VALUE_DIM, CONV_DIM=CONV_DIM, HEAD_DIM=K,
-                        num_warps=4, num_stages=2,
-                    )
-                    fused_sigmoid_gating_delta_rule_update_kernel[(1, 4, data["N"] * HV)](
-                        data["A_log"], data["a"], data["b"], data["dt_bias"],
-                        1.0, 20.0,
-                        data["q"], data["k"], data["v"], o_tri, h_tri, h_tri,
-                        data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-                        Q_SCALE, data["N"], data["T"],
-                        B=1, H=H, HV=HV, K=K, V=V, BK=K, BV=32,
-                        stride_init_state_token=STATE_STRIDE,
-                        stride_final_state_token=STATE_STRIDE,
-                        stride_indices_seq=INDICES_SEQ_STRIDE,
-                        stride_indices_tok=1,
-                        USE_INITIAL_STATE=True, INPLACE_FINAL_STATE=True,
-                        USE_QK_L2NORM_IN_KERNEL=True, IS_VARLEN=True,
-                        IS_CONTINUOUS_BATCHING=True, IS_SPEC_DECODING=True,
-                        FINAL_STATE_ONLY=True, IS_KDA=False,
-                        num_warps=4, num_stages=3,
-                    )
-                tri_ms = time_fn(run_tri, warmup, reps)
+                tri_ms = time_fn(triton_prefill(data)[0], warmup, reps)
             else:
                 tri_ms = triton_baseline[label]
         else:
             data = make_decode_inputs(seq_lens, device)
-            entry = functions["gdn_recurrent_warp"]
-            v_tiles = int(entry[0]["constexprs"]["V_TILES"])
-            grid = (v_tiles, data["N"] * HV, 1)
-            h_cuda = data["h"].clone()
-            o_cuda = data["o"].clone()
-            args = [
-                data["decay"], data["beta"], data["q"], data["k"], data["v"], o_cuda, h_cuda, h_cuda,
-                data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-                data["N"], data["T"],
-            ]
-            cuda_ms = time_fn(lambda: driver.launch_manifest(entry, grid, args, stream_ptr), warmup, reps)
+            cuda_ms = time_fn(cuda_decode(driver, functions["gdn_recurrent_warp"], data, stream_ptr)[0], warmup, reps)
             if triton_baseline is None:
-                from kernels.layer0.gdn_fast import gdn_recurrent_prepared_kernel
-                h_tri = data["h"].clone()
-                o_tri = data["o"].clone()
-                tri_ms = time_fn(
-                    lambda: gdn_recurrent_prepared_kernel[(1, 4, data["N"] * HV)](
-                        data["decay"], data["beta"], data["q"], data["k"], data["v"], o_tri, h_tri, h_tri,
-                        data["cu_seqlens"], data["ssm_state_indices"], data["num_accepted"],
-                        data["N"], data["T"],
-                        B=1, H=H, HV=HV, K=K, V=V, BK=K, BV=32,
-                        stride_init_state_token=STATE_STRIDE,
-                        stride_final_state_token=STATE_STRIDE,
-                        stride_indices_seq=INDICES_SEQ_STRIDE,
-                        stride_indices_tok=1,
-                        num_warps=4, num_stages=3,
-                    ),
-                    warmup, reps,
-                )
+                tri_ms = time_fn(triton_decode(data)[0], warmup, reps)
             else:
                 tri_ms = triton_baseline[label]
         results[label] = cuda_ms

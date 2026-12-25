@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pure SM80 CUDA kernel pack for RadixArk/Qwen4-35B-A3B-Dflash2 (DFlash2DraftModel).
 //
-// Thirteen entry points in one SM80 cubin (`qwen4_dflash2.cubin`), zero PyTorch headers,
+// Twelve entry points in one SM80 cubin (`qwen4_dflash2.cubin`), zero PyTorch headers,
 // 0 B stack frame / 0 B local spills, <= 48 KiB static shared memory:
-//   1. dflash2_hc_combine_mean_2048_cuda
 //   2. dflash2_rmsnorm_2048_cuda
 //   3. dflash2_add_rmsnorm_2048_cuda
 //   4. dflash2_gconv_prepare_2048_cuda
@@ -32,10 +31,11 @@
 #include <cstdint>
 #include <math.h>
 
+#include "../common_cuda/bf16_math.cuh"
+
 namespace {
 
 constexpr int DFLASH2_H = 2048;
-constexpr int DFLASH2_HC = 4;
 constexpr int DFLASH2_INTER = 6144;
 constexpr int DFLASH2_Q_HEADS = 16;
 constexpr int DFLASH2_KV_HEADS = 2;
@@ -83,63 +83,8 @@ __constant__ double kRopeInvFreq[DFLASH2_ROPE_HALF] = {
     1.28639694493697462e-07,
 };
 
-__device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits) {
-  return __uint_as_float(static_cast<uint32_t>(bits) << 16);
-}
-
-__device__ __forceinline__ uint16_t f32_to_bf16_bits_rn(float x) {
-  const __nv_bfloat16 h = __float2bfloat16_rn(x);
-  return *reinterpret_cast<const uint16_t*>(&h);
-}
-
-__device__ __forceinline__ uint32_t pack_bf16x2_rn(float a, float b) {
-  const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
-  return *reinterpret_cast<const uint32_t*>(&h);
-}
-
 __device__ __forceinline__ float sigmoid_f32(float x) {
   return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-x)));
-}
-
-__device__ __forceinline__ float warp_reduce_sum(float v) {
-#pragma unroll
-  for (int mask = 16; mask > 0; mask >>= 1) {
-    v += __shfl_xor_sync(0xffffffffu, v, mask);
-  }
-  return v;
-}
-
-__device__ __forceinline__ float pair_sum_sq(uint32_t pair) {
-  const float lo = __uint_as_float(pair << 16);
-  const float hi = __uint_as_float(pair & 0xffff0000u);
-  return __fmaf_rn(hi, hi, lo * lo);
-}
-
-__device__ __forceinline__ float vec_sum_sq(uint4 v) {
-  return (pair_sum_sq(v.x) + pair_sum_sq(v.y)) +
-         (pair_sum_sq(v.z) + pair_sum_sq(v.w));
-}
-
-// Matches kernels/hc_cuda/hc_cuda.cu::combine_pair_bf16 bit-for-bit:
-// separate IEEE mul + add (no FMA) before round-to-nearest-even BF16.
-__device__ __forceinline__ uint32_t combine_pair_bf16(
-    uint32_t s_pair, uint32_t b_pair, float inj_w) {
-  const float s0 = __uint_as_float(s_pair << 16);
-  const float s1 = __uint_as_float(s_pair & 0xffff0000u);
-  const float b0 = __uint_as_float(b_pair << 16);
-  const float b1 = __uint_as_float(b_pair & 0xffff0000u);
-  return pack_bf16x2_rn(
-      __fadd_rn(s0, __fmul_rn(inj_w, b0)),
-      __fadd_rn(s1, __fmul_rn(inj_w, b1)));
-}
-
-__device__ __forceinline__ uint4 combine_vec_bf16(
-    uint4 s_vec, uint4 b_vec, float inj_w) {
-  return make_uint4(
-      combine_pair_bf16(s_vec.x, b_vec.x, inj_w),
-      combine_pair_bf16(s_vec.y, b_vec.y, inj_w),
-      combine_pair_bf16(s_vec.z, b_vec.z, inj_w),
-      combine_pair_bf16(s_vec.w, b_vec.w, inj_w));
 }
 
 __device__ __forceinline__ uint32_t add_pair_bf16(uint32_t a_pair, uint32_t b_pair) {
@@ -169,46 +114,36 @@ __device__ __forceinline__ uint32_t blend_pair_bf16(
   return pack_bf16x2_rn(__fadd_rn(r0, __fmul_rn(g0, f0)), __fadd_rn(r1, __fmul_rn(g1, f1)));
 }
 
-// Gemma unit-offset RMSNorm pair multiply: bf16_rn((x * scale) * (1.0f + w)).
-__device__ __forceinline__ uint32_t gemma_norm_pair_bf16(
+// 1 / RMS of `dim` elements whose squares sum to `sum_sq`.
+__device__ __forceinline__ float inv_rms(float sum_sq, int dim) {
+  return rsqrtf(__fadd_rn(__fmul_rn(sum_sq, 1.0f / static_cast<float>(dim)), DFLASH2_RMS_EPS));
+}
+
+// RMSNorm pair multiply: bf16_rn((x * scale) * w), or with (1.0f + w) for Gemma's unit offset.
+template <bool GEMMA>
+__device__ __forceinline__ uint32_t norm_pair_bf16(
     uint32_t x_pair, uint32_t w_pair, float scale) {
   const float x0 = __uint_as_float(x_pair << 16);
   const float x1 = __uint_as_float(x_pair & 0xffff0000u);
-  const float w0 = __fadd_rn(1.0f, __uint_as_float(w_pair << 16));
-  const float w1 = __fadd_rn(1.0f, __uint_as_float(w_pair & 0xffff0000u));
+  float w0 = __uint_as_float(w_pair << 16);
+  float w1 = __uint_as_float(w_pair & 0xffff0000u);
+  if constexpr (GEMMA) {
+    w0 = __fadd_rn(1.0f, w0);
+    w1 = __fadd_rn(1.0f, w1);
+  }
   return pack_bf16x2_rn(
       __fmul_rn(__fmul_rn(x0, scale), w0),
       __fmul_rn(__fmul_rn(x1, scale), w1));
 }
 
-__device__ __forceinline__ uint4 gemma_norm_vec_bf16(
+template <bool GEMMA>
+__device__ __forceinline__ uint4 norm_vec_bf16(
     uint4 x_vec, uint4 w_vec, float scale) {
   return make_uint4(
-      gemma_norm_pair_bf16(x_vec.x, w_vec.x, scale),
-      gemma_norm_pair_bf16(x_vec.y, w_vec.y, scale),
-      gemma_norm_pair_bf16(x_vec.z, w_vec.z, scale),
-      gemma_norm_pair_bf16(x_vec.w, w_vec.w, scale));
-}
-
-// Plain RMSNorm pair multiply: bf16_rn((x * scale) * w).
-__device__ __forceinline__ uint32_t plain_norm_pair_bf16(
-    uint32_t x_pair, uint32_t w_pair, float scale) {
-  const float x0 = __uint_as_float(x_pair << 16);
-  const float x1 = __uint_as_float(x_pair & 0xffff0000u);
-  const float w0 = __uint_as_float(w_pair << 16);
-  const float w1 = __uint_as_float(w_pair & 0xffff0000u);
-  return pack_bf16x2_rn(
-      __fmul_rn(__fmul_rn(x0, scale), w0),
-      __fmul_rn(__fmul_rn(x1, scale), w1));
-}
-
-__device__ __forceinline__ uint4 plain_norm_vec_bf16(
-    uint4 x_vec, uint4 w_vec, float scale) {
-  return make_uint4(
-      plain_norm_pair_bf16(x_vec.x, w_vec.x, scale),
-      plain_norm_pair_bf16(x_vec.y, w_vec.y, scale),
-      plain_norm_pair_bf16(x_vec.z, w_vec.z, scale),
-      plain_norm_pair_bf16(x_vec.w, w_vec.w, scale));
+      norm_pair_bf16<GEMMA>(x_vec.x, w_vec.x, scale),
+      norm_pair_bf16<GEMMA>(x_vec.y, w_vec.y, scale),
+      norm_pair_bf16<GEMMA>(x_vec.z, w_vec.z, scale),
+      norm_pair_bf16<GEMMA>(x_vec.w, w_vec.w, scale));
 }
 
 __device__ __forceinline__ uint32_t gconv_pair_bf16(
@@ -269,17 +204,6 @@ __device__ __forceinline__ float block_reduce_sum_8warps(
          ((s_warp[4] + s_warp[5]) + (s_warp[6] + s_warp[7]));
 }
 
-__device__ __forceinline__ uint32_t mean4_pair_bf16(
-    uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-  const float lo = ((__uint_as_float(a << 16) + __uint_as_float(b << 16)) +
-                    (__uint_as_float(c << 16) + __uint_as_float(d << 16))) *
-                   0.25f;
-  const float hi = ((__uint_as_float(a & 0xffff0000u) + __uint_as_float(b & 0xffff0000u)) +
-                    (__uint_as_float(c & 0xffff0000u) + __uint_as_float(d & 0xffff0000u))) *
-                   0.25f;
-  return pack_bf16x2_rn(lo, hi);
-}
-
 __device__ __forceinline__ uint32_t silu_mul_pair_bf16(uint32_t g_pair, uint32_t u_pair) {
   const float g0 = __uint_as_float(g_pair << 16);
   const float g1 = __uint_as_float(g_pair & 0xffff0000u);
@@ -290,64 +214,129 @@ __device__ __forceinline__ uint32_t silu_mul_pair_bf16(uint32_t g_pair, uint32_t
   return pack_bf16x2_rn(y0, y1);
 }
 
-}  // namespace
-
-// ---------------------------------------------------------------------------
-// 1. dflash2_hc_combine_mean_2048_cuda
-//    Grid: (rows, 1, 1), Block: (256, 1, 1) [num_warps = 8]
-//    Combines 4 HC streams with pending block using exact hc_combine formula:
-//      inj_w[c] = 2.0 * sigmoid(pending_injection[r, c] / 4.0)
-//      s_c[h]   = bf16(f32(streams_b[r, c, h]) + inj_w[c] * f32(pending_block[r, h]))
-//    then writes mean(s_0..s_3) to taps_out[(r * num_taps + tap_idx) * 2048 + h].
-// ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(256) void dflash2_hc_combine_mean_2048_cuda(
-    const uint16_t* __restrict__ streams_b,
-    const uint16_t* __restrict__ pending_block,
-    const uint16_t* __restrict__ pending_injection,
-    uint16_t* __restrict__ taps_out,
-    uint32_t tap_idx,
-    uint32_t num_taps,
-    uint32_t rows) {
-  const uint32_t r = blockIdx.x;
-  if (r >= rows || tap_idx >= num_taps) {
-    return;
-  }
+// DFlashGroupedConv output of block row (b, s) for this thread's 8 channels, which all lie in one group
+// of 16. coef is [batch, 8, 2(side), 2(tap), 128] BF16. Row s = 0 has no previous row.
+template <int SIDE>
+__device__ __forceinline__ uint4 gconv_row_vec(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ coef,
+    const uint16_t* __restrict__ base_side,
+    uint32_t b,
+    uint32_t s) {
   const int tid = static_cast<int>(threadIdx.x);
-  constexpr int VEC_PER_ROW = DFLASH2_H / 8;  // 256
+  const int grp = tid >> 1;
+  constexpr int VEC_PER_ROW = DFLASH2_H / 8;
 
-  const uint4* streams4 = reinterpret_cast<const uint4*>(streams_b);
-  const int64_t stream_base = static_cast<int64_t>(r) * DFLASH2_HC * VEC_PER_ROW + tid;
+  const int64_t row = static_cast<int64_t>(b) * DFLASH2_BLOCK + s;
+  const int64_t coef_base =
+      row * (2 * DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS) +
+      SIDE * (DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS);
+  const float d0 = bf16_bits_to_f32(coef[coef_base + grp]);
+  const float d1 = bf16_bits_to_f32(coef[coef_base + DFLASH2_CONV_NUM_GROUPS + grp]);
 
-  const bool has_pending = (pending_block != nullptr && pending_injection != nullptr);
-  __shared__ float s_w[DFLASH2_HC];
-  if (has_pending && tid < DFLASH2_HC) {
-    const int64_t inj_base = static_cast<int64_t>(r) * DFLASH2_HC;
-    s_w[tid] = __fmul_rn(
-        2.0f, sigmoid_f32(bf16_bits_to_f32(pending_injection[inj_base + tid]) * 0.25f));
+  const uint4* x4 = reinterpret_cast<const uint4*>(x);
+  const uint4* base4 = reinterpret_cast<const uint4*>(base_side);
+  const uint4 x0_vec = x4[row * VEC_PER_ROW + tid];
+  const uint4 b0_vec = base4[tid];
+  const bool has_prev = (s > 0u);
+  const uint4 x1_vec = has_prev ? x4[(row - 1) * VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
+  const uint4 b1_vec = has_prev ? base4[VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
+
+  return gconv_vec_bf16(x0_vec, b0_vec, d0, has_prev, x1_vec, b1_vec, d1);
+}
+
+// In-place residual += h, then RMSNorm(residual, w) -> out, for this thread's vector at `off`.
+template <bool GEMMA>
+__device__ __forceinline__ void add_rmsnorm_vec(
+    uint4 h_vec,
+    uint16_t* __restrict__ residual,
+    const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ out,
+    int64_t off) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  uint4* res4 = reinterpret_cast<uint4*>(residual);
+  const uint4 res_new = add_vec_bf16(res4[off], h_vec);
+  res4[off] = res_new;
+
+  const uint4 w_vec = reinterpret_cast<const uint4*>(w)[tid];
+  __shared__ float s_warp[8];
+  const float total_sq = block_reduce_sum_8warps(vec8_sum_sq(res_new), s_warp, warp, lane);
+  const float scale = inv_rms(total_sq, DFLASH2_H);
+
+  reinterpret_cast<uint4*>(out)[off] = norm_vec_bf16<GEMMA>(res_new, w_vec, scale);
+}
+
+// Softmax-weighted sum of element d = threadIdx.x over the splits' partial outputs of (row, q_head).
+// The caller still has to multiply it by `inv_sum`.
+template <int D>
+__device__ __forceinline__ float merge_split_partials(
+    const float* __restrict__ partial_out,
+    const float* __restrict__ partial_lse,
+    uint32_t splits,
+    uint32_t row,
+    uint32_t q_head,
+    float& inv_sum) {
+  const int d = static_cast<int>(threadIdx.x);
+  const int64_t lse_base =
+      (static_cast<int64_t>(row) * DFLASH2_Q_HEADS + q_head) * static_cast<int64_t>(splits);
+
+  __shared__ float s_lse[DFLASH2_MAX_SPLITS];
+  __shared__ float s_w[DFLASH2_MAX_SPLITS];
+  __shared__ float s_inv_sum;
+
+  if (d < static_cast<int>(splits)) {
+    s_lse[d] = partial_lse[lse_base + d];
   }
   __syncthreads();
 
-  uint4 s0 = streams4[stream_base + 0 * VEC_PER_ROW];
-  uint4 s1 = streams4[stream_base + 1 * VEC_PER_ROW];
-  uint4 s2 = streams4[stream_base + 2 * VEC_PER_ROW];
-  uint4 s3 = streams4[stream_base + 3 * VEC_PER_ROW];
-
-  if (has_pending) {
-    const uint4 b_vec = reinterpret_cast<const uint4*>(pending_block)[static_cast<int64_t>(r) * VEC_PER_ROW + tid];
-    s0 = combine_vec_bf16(s0, b_vec, s_w[0]);
-    s1 = combine_vec_bf16(s1, b_vec, s_w[1]);
-    s2 = combine_vec_bf16(s2, b_vec, s_w[2]);
-    s3 = combine_vec_bf16(s3, b_vec, s_w[3]);
+  if (d == 0) {
+    float m_global = -INFINITY;
+    for (uint32_t p = 0; p < splits; ++p) {
+      m_global = fmaxf(m_global, s_lse[p]);
+    }
+    if (m_global == -INFINITY) {
+      for (uint32_t p = 0; p < splits; ++p) {
+        s_w[p] = 0.0f;
+      }
+      s_inv_sum = 0.0f;
+    } else {
+      float sum_w = 0.0f;
+      for (uint32_t p = 0; p < splits; ++p) {
+        const float w = (s_lse[p] == -INFINITY) ? 0.0f : expf(s_lse[p] - m_global);
+        s_w[p] = w;
+        sum_w += w;
+      }
+      s_inv_sum = (sum_w > 0.0f) ? __fdiv_rn(1.0f, sum_w) : 0.0f;
+    }
   }
+  __syncthreads();
 
-  const uint4 out_vec = make_uint4(
-      mean4_pair_bf16(s0.x, s1.x, s2.x, s3.x),
-      mean4_pair_bf16(s0.y, s1.y, s2.y, s3.y),
-      mean4_pair_bf16(s0.z, s1.z, s2.z, s3.z),
-      mean4_pair_bf16(s0.w, s1.w, s2.w, s3.w));
-  const int64_t out_row = static_cast<int64_t>(r) * static_cast<int64_t>(num_taps) + tap_idx;
-  reinterpret_cast<uint4*>(taps_out)[out_row * VEC_PER_ROW + tid] = out_vec;
+  float acc = 0.0f;
+  for (uint32_t p = 0; p < splits; ++p) {
+    const float w = s_w[p];
+    if (w != 0.0f) {
+      acc = __fmaf_rn(w, partial_out[(lse_base + p) * D + d], acc);
+    }
+  }
+  inv_sum = s_inv_sum;
+  return acc;
 }
+
+// A split without any visible key: zero output and no weight in the merge.
+template <int ELEMS>
+__device__ __forceinline__ void write_empty_split(float* out_ptr, float* lse_ptr, int lane) {
+  if (lane == 0) {
+    *lse_ptr = -INFINITY;
+  }
+#pragma unroll
+  for (int i = 0; i < ELEMS; ++i) {
+    out_ptr[i] = 0.0f;
+  }
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // 2. dflash2_rmsnorm_2048_cuda
@@ -373,10 +362,10 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_rmsnorm_2048_cuda(
   const uint4 w_vec = reinterpret_cast<const uint4*>(w)[tid];
 
   __shared__ float s_warp[8];
-  const float total_sq = block_reduce_sum_8warps(vec_sum_sq(x_vec), s_warp, warp, lane);
-  const float scale = rsqrtf(__fadd_rn(__fmul_rn(total_sq, 1.0f / static_cast<float>(DFLASH2_H)), DFLASH2_RMS_EPS));
+  const float total_sq = block_reduce_sum_8warps(vec8_sum_sq(x_vec), s_warp, warp, lane);
+  const float scale = inv_rms(total_sq, DFLASH2_H);
 
-  reinterpret_cast<uint4*>(out)[off] = plain_norm_vec_bf16(x_vec, w_vec, scale);
+  reinterpret_cast<uint4*>(out)[off] = norm_vec_bf16<false>(x_vec, w_vec, scale);
 }
 
 // ---------------------------------------------------------------------------
@@ -395,22 +384,11 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_add_rmsnorm_2048_cuda(
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
   constexpr int VEC_PER_ROW = DFLASH2_H / 8;
 
   const int64_t off = static_cast<int64_t>(r) * VEC_PER_ROW + tid;
   const uint4 h_vec = reinterpret_cast<const uint4*>(h)[off];
-  uint4* res4 = reinterpret_cast<uint4*>(residual);
-  const uint4 res_new = add_vec_bf16(res4[off], h_vec);
-  res4[off] = res_new;
-
-  const uint4 w_vec = reinterpret_cast<const uint4*>(w)[tid];
-  __shared__ float s_warp[8];
-  const float total_sq = block_reduce_sum_8warps(vec_sum_sq(res_new), s_warp, warp, lane);
-  const float scale = rsqrtf(__fadd_rn(__fmul_rn(total_sq, 1.0f / static_cast<float>(DFLASH2_H)), DFLASH2_RMS_EPS));
-
-  reinterpret_cast<uint4*>(out)[off] = plain_norm_vec_bf16(res_new, w_vec, scale);
+  add_rmsnorm_vec<false>(h_vec, residual, w, out, off);
 }
 
 // ---------------------------------------------------------------------------
@@ -430,24 +408,11 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_gconv_prepare_2048_cud
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
-  const int grp = tid >> 1;  // 8 channels per thread, group = 16 -> all 8 in same group
   constexpr int VEC_PER_ROW = DFLASH2_H / 8;
 
   const int64_t row = static_cast<int64_t>(b) * DFLASH2_BLOCK + s;
-  const int64_t coef_base = row * (2 * DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS);  // side = 0
-  const float d0 = bf16_bits_to_f32(coef[coef_base + grp]);
-  const float d1 = bf16_bits_to_f32(coef[coef_base + DFLASH2_CONV_NUM_GROUPS + grp]);
-
-  const uint4* x4 = reinterpret_cast<const uint4*>(x);
-  const uint4* base4 = reinterpret_cast<const uint4*>(base_side0);
-  const uint4 x0_vec = x4[row * VEC_PER_ROW + tid];
-  const uint4 b0_vec = base4[tid];
-  const bool has_prev = (s > 0u);
-  const uint4 x1_vec = has_prev ? x4[(row - 1) * VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
-  const uint4 b1_vec = has_prev ? base4[VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
-
   reinterpret_cast<uint4*>(out)[row * VEC_PER_ROW + tid] =
-      gconv_vec_bf16(x0_vec, b0_vec, d0, has_prev, x1_vec, b1_vec, d1);
+      gconv_row_vec<0>(x, coef, base_side0, b, s);
 }
 
 // ---------------------------------------------------------------------------
@@ -467,26 +432,11 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_gconv_finish_2048_cuda
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
-  const int grp = tid >> 1;
   constexpr int VEC_PER_ROW = DFLASH2_H / 8;
 
   const int64_t row = static_cast<int64_t>(b) * DFLASH2_BLOCK + s;
-  const int64_t coef_base =
-      row * (2 * DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS) +
-      (DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS);  // side = 1 (+256)
-  const float d0 = bf16_bits_to_f32(coef[coef_base + grp]);
-  const float d1 = bf16_bits_to_f32(coef[coef_base + DFLASH2_CONV_NUM_GROUPS + grp]);
-
-  const uint4* x4 = reinterpret_cast<const uint4*>(x);
-  const uint4* base4 = reinterpret_cast<const uint4*>(base_side1);
-  const uint4 x0_vec = x4[row * VEC_PER_ROW + tid];
-  const uint4 b0_vec = base4[tid];
-  const bool has_prev = (s > 0u);
-  const uint4 x1_vec = has_prev ? x4[(row - 1) * VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
-  const uint4 b1_vec = has_prev ? base4[VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
-
   reinterpret_cast<uint4*>(out)[row * VEC_PER_ROW + tid] =
-      gconv_vec_bf16(x0_vec, b0_vec, d0, has_prev, x1_vec, b1_vec, d1);
+      gconv_row_vec<1>(x, coef, base_side1, b, s);
 }
 
 // ---------------------------------------------------------------------------
@@ -508,39 +458,13 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_gconv_finish_add_rmsno
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int grp = tid >> 1;
   constexpr int VEC_PER_ROW = DFLASH2_H / 8;
 
   const int64_t row = static_cast<int64_t>(b) * DFLASH2_BLOCK + s;
-  const int64_t coef_base =
-      row * (2 * DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS) +
-      (DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS);  // side = 1
-  const float d0 = bf16_bits_to_f32(coef[coef_base + grp]);
-  const float d1 = bf16_bits_to_f32(coef[coef_base + DFLASH2_CONV_NUM_GROUPS + grp]);
-
-  const uint4* x4 = reinterpret_cast<const uint4*>(x);
-  const uint4* base4 = reinterpret_cast<const uint4*>(base_side1);
-  const uint4 x0_vec = x4[row * VEC_PER_ROW + tid];
-  const uint4 b0_vec = base4[tid];
-  const bool has_prev = (s > 0u);
-  const uint4 x1_vec = has_prev ? x4[(row - 1) * VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
-  const uint4 b1_vec = has_prev ? base4[VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
-
-  const uint4 conv_vec = gconv_vec_bf16(x0_vec, b0_vec, d0, has_prev, x1_vec, b1_vec, d1);
+  const uint4 conv_vec = gconv_row_vec<1>(x, coef, base_side1, b, s);
 
   const int64_t off = row * VEC_PER_ROW + tid;
-  uint4* res4 = reinterpret_cast<uint4*>(residual);
-  const uint4 res_new = add_vec_bf16(res4[off], conv_vec);
-  res4[off] = res_new;
-
-  const uint4 w_vec = reinterpret_cast<const uint4*>(w)[tid];
-  __shared__ float s_warp[8];
-  const float total_sq = block_reduce_sum_8warps(vec_sum_sq(res_new), s_warp, warp, lane);
-  const float scale = rsqrtf(__fadd_rn(__fmul_rn(total_sq, 1.0f / static_cast<float>(DFLASH2_H)), DFLASH2_RMS_EPS));
-
-  reinterpret_cast<uint4*>(out)[off] = plain_norm_vec_bf16(res_new, w_vec, scale);
+  add_rmsnorm_vec<false>(conv_vec, residual, w, out, off);
 }
 
 // ---------------------------------------------------------------------------
@@ -584,7 +508,7 @@ extern "C" __global__ __launch_bounds__(64) void dflash2_k_norm_rope_ring_write_
 
   const float sq = warp_reduce_sum(
       __fmaf_rn(x0, x0, __fmaf_rn(x1, x1, __fmaf_rn(x2, x2, x3 * x3))));
-  const float inv = rsqrtf(__fadd_rn(__fmul_rn(sq, 1.0f / static_cast<float>(DFLASH2_D)), DFLASH2_RMS_EPS));
+  const float inv = inv_rms(sq, DFLASH2_D);
 
   const float y0 = __fmul_rn(__fmul_rn(x0, inv), bf16_bits_to_f32(k_norm_w[lane]));
   const float y1 = __fmul_rn(__fmul_rn(x1, inv), bf16_bits_to_f32(k_norm_w[lane + 32]));
@@ -611,10 +535,10 @@ extern "C" __global__ __launch_bounds__(64) void dflash2_k_norm_rope_ring_write_
   uint16_t* k_dst = k_ring + ring_off;
   uint16_t* v_dst = v_ring + ring_off;
 
-  k_dst[lane] = f32_to_bf16_bits_rn(r0);
-  k_dst[lane + 32] = f32_to_bf16_bits_rn(r1);
-  k_dst[lane + 64] = f32_to_bf16_bits_rn(r2);
-  k_dst[lane + 96] = f32_to_bf16_bits_rn(r3);
+  k_dst[lane] = f32_to_bf16_bits(r0);
+  k_dst[lane + 32] = f32_to_bf16_bits(r1);
+  k_dst[lane + 64] = f32_to_bf16_bits(r2);
+  k_dst[lane + 96] = f32_to_bf16_bits(r3);
 
   v_dst[lane] = v_src[lane];
   v_dst[lane + 32] = v_src[lane + 32];
@@ -663,7 +587,7 @@ extern "C" __global__ __launch_bounds__(128) void dflash2_qk_norm_rope_block_cud
   __syncthreads();
 
   const float total_sq = (s_warp[0] + s_warp[1]) + (s_warp[2] + s_warp[3]);
-  const float inv = rsqrtf(__fadd_rn(__fmul_rn(total_sq, 1.0f / static_cast<float>(DFLASH2_D)), DFLASH2_RMS_EPS));
+  const float inv = inv_rms(total_sq, DFLASH2_D);
   s_y[tid] = __fmul_rn(__fmul_rn(x, inv), bf16_bits_to_f32(norm_w[tid]));
   __syncthreads();
 
@@ -677,7 +601,7 @@ extern "C" __global__ __launch_bounds__(128) void dflash2_qk_norm_rope_block_cud
   const float rotated = is_hi
                             ? __fadd_rn(__fmul_rn(hi, c), __fmul_rn(lo, s))
                             : __fadd_rn(__fmul_rn(lo, c), __fmul_rn(-hi, s));
-  head_ptr[tid] = f32_to_bf16_bits_rn(rotated);
+  head_ptr[tid] = f32_to_bf16_bits(rotated);
 }
 
 // ---------------------------------------------------------------------------
@@ -732,13 +656,7 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_attn_causal_swa_split_
   const int32_t ctx_len = ctx_lens[b] > 0 ? ctx_lens[b] : 0;
 
   if (slot < 0 || anchor_pos < 0) {
-    if (lane == 0) {
-      partial_lse[lse_idx] = -INFINITY;
-    }
-    out_ptr[0] = 0.0f;
-    out_ptr[1] = 0.0f;
-    out_ptr[2] = 0.0f;
-    out_ptr[3] = 0.0f;
+    write_empty_split<4>(out_ptr, &partial_lse[lse_idx], lane);
     return;
   }
 
@@ -759,13 +677,7 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_attn_causal_swa_split_
   const int32_t k_end = (k_start + chunk < total_vis) ? (k_start + chunk) : total_vis;
 
   if (k_start >= k_end) {
-    if (lane == 0) {
-      partial_lse[lse_idx] = -INFINITY;
-    }
-    out_ptr[0] = 0.0f;
-    out_ptr[1] = 0.0f;
-    out_ptr[2] = 0.0f;
-    out_ptr[3] = 0.0f;
+    write_empty_split<4>(out_ptr, &partial_lse[lse_idx], lane);
     return;
   }
 
@@ -865,51 +777,12 @@ extern "C" __global__ __launch_bounds__(128) void dflash2_attn_causal_swa_merge_
   }
 
   const int d = static_cast<int>(threadIdx.x);
-  const int64_t lse_base =
-      (static_cast<int64_t>(row) * DFLASH2_Q_HEADS + q_head) * static_cast<int64_t>(splits);
-
-  __shared__ float s_lse[DFLASH2_MAX_SPLITS];
-  __shared__ float s_w[DFLASH2_MAX_SPLITS];
-  __shared__ float s_inv_sum;
-
-  if (d < static_cast<int>(splits)) {
-    s_lse[d] = partial_lse[lse_base + d];
-  }
-  __syncthreads();
-
-  if (d == 0) {
-    float m_global = -INFINITY;
-    for (uint32_t p = 0; p < splits; ++p) {
-      m_global = fmaxf(m_global, s_lse[p]);
-    }
-    if (m_global == -INFINITY) {
-      for (uint32_t p = 0; p < splits; ++p) {
-        s_w[p] = 0.0f;
-      }
-      s_inv_sum = 0.0f;
-    } else {
-      float sum_w = 0.0f;
-      for (uint32_t p = 0; p < splits; ++p) {
-        const float w = (s_lse[p] == -INFINITY) ? 0.0f : expf(s_lse[p] - m_global);
-        s_w[p] = w;
-        sum_w += w;
-      }
-      s_inv_sum = (sum_w > 0.0f) ? __fdiv_rn(1.0f, sum_w) : 0.0f;
-    }
-  }
-  __syncthreads();
-
-  float acc = 0.0f;
-  for (uint32_t p = 0; p < splits; ++p) {
-    const float w = s_w[p];
-    if (w != 0.0f) {
-      acc = __fmaf_rn(w, partial_out[(lse_base + p) * DFLASH2_D + d], acc);
-    }
-  }
+  float inv_sum;
+  const float acc = merge_split_partials<DFLASH2_D>(partial_out, partial_lse, splits, row, q_head, inv_sum);
   const int64_t out_idx =
       static_cast<int64_t>(row) * (DFLASH2_Q_HEADS * DFLASH2_D) +
       static_cast<int64_t>(q_head) * DFLASH2_D + d;
-  out[out_idx] = f32_to_bf16_bits_rn(acc * s_inv_sum);
+  out[out_idx] = f32_to_bf16_bits(acc * inv_sum);
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,19 +1005,17 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_mtp_fusion_prep_2048_c
   const uint4 e_vec = res4[static_cast<int64_t>(b) * DFLASH2_BLOCK * VEC_PER_ROW + tid];
   const uint4 ew_vec = reinterpret_cast<const uint4*>(enorm_w)[tid];
   __shared__ float s_warp[8];
-  const float e_sq = block_reduce_sum_8warps(vec_sum_sq(e_vec), s_warp, warp, lane);
-  const float e_scale =
-      rsqrtf(__fadd_rn(__fmul_rn(e_sq, 1.0f / static_cast<float>(DFLASH2_H)), DFLASH2_RMS_EPS));
+  const float e_sq = block_reduce_sum_8warps(vec8_sum_sq(e_vec), s_warp, warp, lane);
+  const float e_scale = inv_rms(e_sq, DFLASH2_H);
 
-  out4[out_base + tid] = plain_norm_vec_bf16(e_vec, ew_vec, e_scale);
+  out4[out_base + tid] = norm_vec_bf16<false>(e_vec, ew_vec, e_scale);
 
   const uint4 h_vec = hid4[static_cast<int64_t>(slot) * VEC_PER_ROW + tid];
   const uint4 hw_vec = reinterpret_cast<const uint4*>(hnorm_w)[tid];
   __syncthreads();
-  const float h_sq = block_reduce_sum_8warps(vec_sum_sq(h_vec), s_warp, warp, lane);
-  const float h_scale =
-      rsqrtf(__fadd_rn(__fmul_rn(h_sq, 1.0f / static_cast<float>(DFLASH2_H)), DFLASH2_RMS_EPS));
-  out4[out_base + VEC_PER_ROW + tid] = plain_norm_vec_bf16(h_vec, hw_vec, h_scale);
+  const float h_sq = block_reduce_sum_8warps(vec8_sum_sq(h_vec), s_warp, warp, lane);
+  const float h_scale = inv_rms(h_sq, DFLASH2_H);
+  out4[out_base + VEC_PER_ROW + tid] = norm_vec_bf16<false>(h_vec, hw_vec, h_scale);
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,40 +1073,13 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_gconv_finish_add_gemma
     return;
   }
   const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int grp = tid >> 1;
   constexpr int VEC_PER_ROW = DFLASH2_H / 8;
 
   const int64_t row = static_cast<int64_t>(b) * DFLASH2_BLOCK + s;
-  const int64_t coef_base =
-      row * (2 * DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS) +
-      (DFLASH2_CONV_TAPS * DFLASH2_CONV_NUM_GROUPS);
-  const float d0 = bf16_bits_to_f32(coef[coef_base + grp]);
-  const float d1 = bf16_bits_to_f32(coef[coef_base + DFLASH2_CONV_NUM_GROUPS + grp]);
-
-  const uint4* x4 = reinterpret_cast<const uint4*>(x);
-  const uint4* base4 = reinterpret_cast<const uint4*>(base_side1);
-  const uint4 x0_vec = x4[row * VEC_PER_ROW + tid];
-  const uint4 b0_vec = base4[tid];
-  const bool has_prev = (s > 0u);
-  const uint4 x1_vec = has_prev ? x4[(row - 1) * VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
-  const uint4 b1_vec = has_prev ? base4[VEC_PER_ROW + tid] : make_uint4(0u, 0u, 0u, 0u);
-
-  const uint4 conv_vec = gconv_vec_bf16(x0_vec, b0_vec, d0, has_prev, x1_vec, b1_vec, d1);
+  const uint4 conv_vec = gconv_row_vec<1>(x, coef, base_side1, b, s);
 
   const int64_t off = row * VEC_PER_ROW + tid;
-  uint4* res4 = reinterpret_cast<uint4*>(residual);
-  const uint4 res_new = add_vec_bf16(res4[off], conv_vec);
-  res4[off] = res_new;
-
-  const uint4 w_vec = reinterpret_cast<const uint4*>(w)[tid];
-  __shared__ float s_warp[8];
-  const float total_sq = block_reduce_sum_8warps(vec_sum_sq(res_new), s_warp, warp, lane);
-  const float scale =
-      rsqrtf(__fadd_rn(__fmul_rn(total_sq, 1.0f / static_cast<float>(DFLASH2_H)), DFLASH2_RMS_EPS));
-
-  reinterpret_cast<uint4*>(out)[off] = gemma_norm_vec_bf16(res_new, w_vec, scale);
+  add_rmsnorm_vec<true>(conv_vec, residual, w, out, off);
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,8 +1119,7 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_qsa_q_norm_rope_block_
   __shared__ float s_warp[8];
   __shared__ float s_rot[QSA_ROTARY];
   const float total_sq = block_reduce_sum_8warps(x * x, s_warp, warp, lane);
-  const float inv =
-      rsqrtf(__fadd_rn(__fmul_rn(total_sq, 1.0f / static_cast<float>(QSA_D)), DFLASH2_RMS_EPS));
+  const float inv = inv_rms(total_sq, QSA_D);
   const float y = __fmul_rn(__fmul_rn(x, inv), __fadd_rn(1.0f, bf16_bits_to_f32(q_norm_w[tid])));
 
   if (tid < QSA_ROTARY) {
@@ -1295,9 +1138,9 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_qsa_q_norm_rope_block_
     const float rotated = is_hi
                               ? __fadd_rn(__fmul_rn(hi, c), __fmul_rn(lo, s))
                               : __fadd_rn(__fmul_rn(lo, c), __fmul_rn(-hi, s));
-    q_ptr[tid] = f32_to_bf16_bits_rn(rotated);
+    q_ptr[tid] = f32_to_bf16_bits(rotated);
   } else {
-    q_ptr[tid] = f32_to_bf16_bits_rn(y);
+    q_ptr[tid] = f32_to_bf16_bits(y);
   }
 }
 
@@ -1374,13 +1217,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void dflash2_qsa_sparse_attn_spl
 
   if (slot < 0 || anchor_pos <= 0 || ctx_len < 0 || static_cast<uint32_t>(ctx_len) < min_ctx ||
       sel_count == 0) {
-    if (lane == 0) {
-      partial_lse[lse_idx] = -INFINITY;
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      out_ptr[i] = 0.0f;
-    }
+    write_empty_split<8>(out_ptr, &partial_lse[lse_idx], lane);
     return;
   }
 
@@ -1436,13 +1273,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void dflash2_qsa_sparse_attn_spl
   }
 
   if (l_i == 0.0f) {
-    if (lane == 0) {
-      partial_lse[lse_idx] = -INFINITY;
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      out_ptr[i] = 0.0f;
-    }
+    write_empty_split<8>(out_ptr, &partial_lse[lse_idx], lane);
     return;
   }
 
@@ -1483,52 +1314,13 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_qsa_sparse_attn_merge_
   }
 
   const int d = static_cast<int>(threadIdx.x);
-  const int64_t lse_base =
-      (static_cast<int64_t>(row) * DFLASH2_Q_HEADS + q_head) * static_cast<int64_t>(splits);
-
-  __shared__ float s_lse[DFLASH2_MAX_SPLITS];
-  __shared__ float s_w[DFLASH2_MAX_SPLITS];
-  __shared__ float s_inv_sum;
-
-  if (d < static_cast<int>(splits)) {
-    s_lse[d] = partial_lse[lse_base + d];
-  }
-  __syncthreads();
-
-  if (d == 0) {
-    float m_global = -INFINITY;
-    for (uint32_t p = 0; p < splits; ++p) {
-      m_global = fmaxf(m_global, s_lse[p]);
-    }
-    if (m_global == -INFINITY) {
-      for (uint32_t p = 0; p < splits; ++p) {
-        s_w[p] = 0.0f;
-      }
-      s_inv_sum = 0.0f;
-    } else {
-      float sum_w = 0.0f;
-      for (uint32_t p = 0; p < splits; ++p) {
-        const float w = (s_lse[p] == -INFINITY) ? 0.0f : expf(s_lse[p] - m_global);
-        s_w[p] = w;
-        sum_w += w;
-      }
-      s_inv_sum = (sum_w > 0.0f) ? __fdiv_rn(1.0f, sum_w) : 0.0f;
-    }
-  }
-  __syncthreads();
-
-  float acc = 0.0f;
-  for (uint32_t p = 0; p < splits; ++p) {
-    const float w = s_w[p];
-    if (w != 0.0f) {
-      acc = __fmaf_rn(w, partial_out[(lse_base + p) * QSA_D + d], acc);
-    }
-  }
+  float inv_sum;
+  const float acc = merge_split_partials<QSA_D>(partial_out, partial_lse, splits, row, q_head, inv_sum);
   const int64_t gate_idx =
       (static_cast<int64_t>(row) * DFLASH2_Q_HEADS + q_head) * (2 * QSA_D) + QSA_D + d;
   const float gate = sigmoid_f32(bf16_bits_to_f32(qg_block[gate_idx]));
   const int64_t out_idx =
       static_cast<int64_t>(row) * (DFLASH2_Q_HEADS * QSA_D) +
       static_cast<int64_t>(q_head) * QSA_D + d;
-  out[out_idx] = f32_to_bf16_bits_rn(__fmul_rn(__fmul_rn(acc, s_inv_sum), gate));
+  out[out_idx] = f32_to_bf16_bits(__fmul_rn(__fmul_rn(acc, inv_sum), gate));
 }

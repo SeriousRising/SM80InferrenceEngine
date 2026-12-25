@@ -22,7 +22,7 @@ CPP17_SHIM_HEADER = r'''
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <thread>
+#include "cuda_fibers.hpp"
 #include <vector>
 
 #define __device__
@@ -97,40 +97,12 @@ static inline __nv_bfloat162 __hmul2(__nv_bfloat162 a, __nv_bfloat162 b) {
       __float2bfloat16_rn(__bfloat162float(a.y) * __bfloat162float(b.y))};
 }
 
-class Cpp17Barrier {
- public:
-  explicit Cpp17Barrier(int count) : threshold_(count), count_(count), generation_(0) {}
-  void arrive_and_wait() {
-    std::unique_lock<std::mutex> lock(mu_);
-    int gen = generation_;
-    if (--count_ == 0) {
-      ++generation_;
-      count_ = threshold_;
-      cv_.notify_all();
-    } else {
-      cv_.wait(lock, [this, gen] { return gen != generation_; });
-    }
-  }
- private:
-  std::mutex mu_;
-  std::condition_variable cv_;
-  int threshold_;
-  int count_;
-  int generation_;
-};
-
 thread_local dim3_shim threadIdx{0, 0, 0};
 thread_local dim3_shim blockIdx{0, 0, 0};
 dim3_shim blockDim{256, 1, 1};
 
-Cpp17Barrier* g_block_barrier = nullptr;
-static inline void __trap() { std::abort(); }
+fibers::barrier* g_block_barrier = nullptr;
 static inline void __syncthreads() { g_block_barrier->arrive_and_wait(); }
-
-unsigned __match_any_sync(unsigned mask, int value);
-int __shfl_up_sync(unsigned mask, int value, int delta);
-static inline int __popc(unsigned x) { return __builtin_popcount(x); }
-static inline int __ffs(unsigned x) { return __builtin_ffs(x); }
 
 namespace marlin {
 static constexpr int div_ceil(int a, int b) { return (a + b - 1) / b; }
@@ -140,110 +112,18 @@ template <typename Fn>
 static void launch_grid(dim3_shim grid, dim3_shim block, Fn&& fn) {
   assert(block.y == 1 && block.z == 1 && (block.x % 32 == 0) && block.x <= 1024);
   blockDim = block;
-  Cpp17Barrier blk_bar(block.x);
+  fibers::barrier blk_bar(block.x);
   g_block_barrier = &blk_bar;
   for (int bz = 0; bz < grid.z; ++bz) {
     for (int by = 0; by < grid.y; ++by) {
       for (int bx = 0; bx < grid.x; ++bx) {
-        std::vector<std::thread> threads;
-        threads.reserve(block.x);
-        for (int tx = 0; tx < block.x; ++tx) {
-          threads.emplace_back([&, bx, by, bz, tx]() {
-            blockIdx = dim3_shim{bx, by, bz};
-            threadIdx = dim3_shim{tx, 0, 0};
-            fn();
-          });
-        }
-        for (auto& th : threads) th.join();
+        blockIdx = dim3_shim{bx, by, bz};
+        fibers::run(block.x, threadIdx, fn);
       }
     }
   }
 }
 '''
-
-
-def simulate_part1_part2_coverage(
-    parallel: int,
-    n_tiles: int,
-    k_tiles: int,
-    grid_dim: int,
-) -> tuple[list[tuple[int, int, int, int]], int, int]:
-    """Exact Python model of the contiguous part1 + two-tile SK part2 partition
-    in kernels/marlin_moe_fast/marlin_template.h.
-
-    Returns (segments, fast_block_reads, stock_block_reads) where each segment
-    is (par_id, slice_col, k_start, k_end).
-    """
-    global_mn_tiles = parallel * n_tiles
-    part2_mn_tiles = global_mn_tiles
-    part1_mn_iters_init = 0
-    if global_mn_tiles > grid_dim:
-        part2_mn_tiles = global_mn_tiles % grid_dim
-        if part2_mn_tiles * 3 <= grid_dim:
-            part2_mn_tiles += grid_dim
-        part1_mn_iters_init = (global_mn_tiles - part2_mn_tiles) // grid_dim
-
-    iters = (k_tiles * part2_mn_tiles + grid_dim - 1) // grid_dim if part2_mn_tiles > 0 else 0
-
-    segments: list[tuple[int, int, int, int]] = []
-    fast_reads = 0
-    stock_reads = 0
-
-    for cta in range(grid_dim):
-        # Fast contiguous part1 + par_id != block_id guard.
-        block_id = -1
-        stock_block_id = -1
-        for step in range(part1_mn_iters_init):
-            tile_fast = cta * part1_mn_iters_init + step
-            par_id = tile_fast // n_tiles
-            slice_col = tile_fast % n_tiles
-            if par_id != block_id:
-                fast_reads += 1
-                block_id = par_id
-            segments.append((par_id, slice_col, 0, k_tiles))
-
-            # Count what stock strided part1 without guard would have done.
-            tile_stock = cta + step * grid_dim
-            stock_reads += 1
-            stock_block_id = tile_stock // n_tiles
-        _ = stock_block_id
-
-        # Part2 (two-tile split-K), identical tile indices to stock.
-        if part2_mn_tiles == 0:
-            continue
-        slice_col_par = (iters * cta) // k_tiles
-        slice_row = (iters * cta) % k_tiles
-        base = global_mn_tiles - part2_mn_tiles
-        slice_col = (slice_col_par + base) % n_tiles
-        par_id = (slice_col_par + base) // n_tiles
-        if par_id < parallel and par_id != block_id:
-            fast_reads += 1
-            block_id = par_id
-        if par_id < parallel:
-            stock_reads += 1
-
-        while True:
-            slice_iters = iters * (cta + 1) - (k_tiles * slice_col_par + slice_row)
-            if slice_iters < 0 or slice_col_par >= part2_mn_tiles:
-                break
-            if slice_row + slice_iters > k_tiles:
-                slice_iters = k_tiles - slice_row
-            if slice_iters == 0:
-                break
-            if slice_col == n_tiles:
-                slice_col = 0
-                par_id += 1
-                if par_id < parallel and par_id != block_id:
-                    fast_reads += 1
-                    block_id = par_id
-                if par_id < parallel:
-                    stock_reads += 1
-            segments.append((par_id, slice_col, slice_row, slice_row + slice_iters))
-            slice_row = 0
-            slice_col_par += 1
-            slice_col += 1
-
-    return segments, fast_reads, stock_reads
 
 
 class MarlinMoeFastPackTest(unittest.TestCase):
@@ -439,10 +319,11 @@ class MarlinMoeFastPackTest(unittest.TestCase):
         stock_template = (ROOT / "kernels/marlin_moe/marlin_template.h").read_text()
         stock_write_result = stock_template.split("  auto write_result = ", 1)[1].split("\n  };", 1)[0]
         repack_src = (ROOT / "kernels/marlin_moe/repack.cu").read_text()
+        repack_common = (ROOT / "kernels/marlin_common/marlin_repack_common.h").read_text()
         scale_factor_fn = (
-            "static float sm80_nvfp4_scale_factor("
-            + repack_src.split("__device__ inline float sm80_nvfp4_scale_factor(", 1)[1].split("\n}", 1)[0]
-            + "\n}"
+            "namespace marlin {\nstatic float sm80_nvfp4_scale_factor("
+            + repack_common.split("__device__ inline float sm80_nvfp4_scale_factor(", 1)[1].split("\n}", 1)[0]
+            + "\n}\n}  // namespace marlin"
         )
         process_global_fn = (
             "static void marlin_nvfp4_process_global_scales("
@@ -457,20 +338,14 @@ class MarlinMoeFastPackTest(unittest.TestCase):
 #define __expf(x) std::exp(x)
 #endif
 
-struct TestType {
-  int id;
-  constexpr int size_bits() const { return id == 1 ? 4 : 8; }
-  constexpr bool operator==(TestType x) const { return id == x.id; }
-};
-namespace vllm { constexpr TestType kFE2M1f{1}, kFE4M3fn{2}, kFE8M0fnu{3}; }
-struct Cdtype {
+struct Bf16 {
   static auto float2num(float f) { return __float2bfloat16_rn(f); }
   static auto nums2num2(nv_bfloat16 a, nv_bfloat16 b) { return __halves2bfloat162(a, b); }
   static auto num2num2(nv_bfloat16 a) { return __halves2bfloat162(a, a); }
 };
 static nv_bfloat162 __hadd2(nv_bfloat162 a, nv_bfloat162 b) {
-  return {Cdtype::float2num(__bfloat162float(a.x) + __bfloat162float(b.x)),
-          Cdtype::float2num(__bfloat162float(a.y) + __bfloat162float(b.y))};
+  return {Bf16::float2num(__bfloat162float(a.x) + __bfloat162float(b.x)),
+          Bf16::float2num(__bfloat162float(a.y) + __bfloat162float(b.y))};
 }
 static void atomicAdd(nv_bfloat162*, nv_bfloat162) { std::abort(); }
 using marlin::div_ceil;
@@ -486,14 +361,11 @@ float partials[5][64][256];
 #define MARLIN_MMA_THREAD mma_thread
 #define MARLIN_MMA_WRITER (tid < active_mma_threads)
 
-template<int moe_block_size, int thread_n_blocks, bool fuse_swiglu, bool nvfp4,
+template<int moe_block_size, int thread_n_blocks, bool fuse_swiglu,
          int threads_override = 0, bool zero_lock_dp = false>
 void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
               int slice_col, bool has_bias, int slice_count, float global_scale_gate_f32,
               float global_scale_up_f32, bool has_caps_arg) {
-  using scalar_t = nv_bfloat16;
-  using c_scalar_t = nv_bfloat16;
-  using c_scalar_t2 = nv_bfloat162;
   using FragS = nv_bfloat162[1];
   constexpr bool m_block_size_8 = moe_block_size == 8;
   constexpr bool m64 = moe_block_size == 64;
@@ -502,10 +374,7 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   constexpr int warp_m_blocks = m64 ? 2 : thread_m_blocks;
   constexpr int tb_n_warps = thread_n_blocks / 4;
   constexpr int active_mma_threads = m64 ? threads : 32 * tb_n_warps;
-  constexpr bool is_a_8bit = false, has_zp = false, dequant_skip_flop = false;
-  constexpr auto b_type = nvfp4 ? vllm::kFE2M1f : vllm::kFE4M3fn;
-  constexpr auto s_type = nvfp4 ? vllm::kFE4M3fn : vllm::kFE8M0fnu;
-  constexpr int group_blocks = nvfp4 ? 1 : 2, locks_off = 0;
+  constexpr int locks_off = 0;
   constexpr bool mul_topk_weights = false, use_atomic_add = false;
   const bool has_caps = fuse_swiglu && has_caps_arg;
   const float gate_cap = has_caps ? 3.25f : 0.0f;
@@ -515,19 +384,19 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
   const int expert_id = 0;
   constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16 * thread_m_blocks, sh_b_size = sh_red_size;
   int4 sh_red[sh_red_size], sh_bias[thread_n_blocks * 2];
-  c_scalar_t2* sh_block_topk_weights = nullptr;
+  nv_bfloat162* sh_block_topk_weights = nullptr;
   int4 C_tmp[16 * thread_m_blocks * (thread_n_blocks * 16) / 4];
   std::memset(C_tmp, 0xff, sizeof(C_tmp));  // FP32 NaN, fresh for each launch
   auto* bias = reinterpret_cast<nv_bfloat16*>(sh_bias);
   for (int col = 0; col < thread_n_blocks * 16; ++col) {
-    bias[col] = Cdtype::float2num((col - 32) / 16.f);
+    bias[col] = Bf16::float2num((col - 32) / 16.f);
   }
   launch_grid({1, 1, 1}, {threads, 1, 1}, [&] {
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int mma_thread = m64 ? tid % (threads / 2) : tid;
     const int mma_row = m64 ? tid / (threads / 2) * 32 : 0;
     const int bias_sh_rd = (warp % tb_n_warps) * 8 + (m_block_size_8 ? lane / 8 : lane % 4);
-    FragS frag_s[2][4]{}, frag_bias[2][4]{};
+    FragS frag_bias[2][4]{};
     for (int group = 0; group < 2; ++group) {
       std::memcpy(frag_bias[group], &sh_bias[bias_sh_rd + 4 * group], sizeof(int4));
     }
@@ -558,25 +427,16 @@ void simulate(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num
 template<int thread_n_blocks, int threads = 128>
 void simulate_stock(int4* C, int prob_n, const int* sh_block_sorted_ids, int block_num_valid_tokens,
                     int slice_col, float global_scale_gate_f32, float global_scale_up_f32) {
-  using scalar_t = nv_bfloat16;
-  using c_scalar_t = nv_bfloat16;
-  using c_scalar_t2 = nv_bfloat162;
   using FragS = nv_bfloat162[1];
-  constexpr bool m_block_size_8 = true;
-  constexpr int thread_m_blocks = 1;
   constexpr int tb_n_warps = thread_n_blocks / 4;
-  constexpr bool is_a_8bit = false, has_zp = false, dequant_skip_flop = false;
-  constexpr auto b_type = vllm::kFE2M1f;
-  constexpr auto s_type = vllm::kFE4M3fn;
-  constexpr int group_blocks = 1;
   constexpr bool mul_topk_weights = false, use_atomic_add = false, has_bias = false;
   constexpr int slice_count = 1;
   constexpr int sh_red_size = (2 * thread_n_blocks + 1) * 16;
   int4 sh_red[sh_red_size];
-  c_scalar_t2* sh_block_topk_weights = nullptr;
+  nv_bfloat162* sh_block_topk_weights = nullptr;
   launch_grid({1, 1, 1}, {threads, 1, 1}, [&] {
     const int tid = threadIdx.x, lane = tid % 32;
-    FragS frag_s[2][4]{}, frag_bias[2][4]{};
+    FragS frag_bias[2][4]{};
     float frag_c[1][4][2][4]{};
     if (tid / 32 < tb_n_warps) {
       for (int j = 0; j < 4; ++j) {
@@ -592,7 +452,7 @@ void simulate_stock(int4* C, int prob_n, const int* sh_block_sorted_ids, int blo
   });
 }
 
-template<int rows, int nblocks, bool nvfp4 = true, int threads_override = 0, bool zero_lock_dp = false>
+template<int rows, int nblocks, int threads_override = 0, bool zero_lock_dp = false>
 void check(int slices, float gate_scale, float up_scale) {
   constexpr int tile_n = nblocks * 16, n = 3 * tile_n, inter = n / 2;
   int sorted[rows];
@@ -602,7 +462,7 @@ void check(int slices, float gate_scale, float up_scale) {
       constexpr uint16_t poison = 0x7fc1;
       // Non-fused w13: slice_col=1 spans [tile_n, 2*tile_n) which STRADDLES n/2 = 1.5*tile_n!
       std::vector<uint16_t> raw(rows * 2 * n, poison);
-      simulate<rows, nblocks, false, nvfp4, threads_override, zero_lock_dp>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, false);
+      simulate<rows, nblocks, false, threads_override, zero_lock_dp>(reinterpret_cast<int4*>(raw.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, false);
       for (int row = 0; row < rows * 2; ++row) {
         int tile_row = rows - 1 - row / 2;
         for (int col = 0; col < n; ++col) {
@@ -612,10 +472,10 @@ void check(int slices, float gate_scale, float up_scale) {
             float x = partials[0][tile_row][c];
             for (int slice = 1; slice < slices; ++slice) x += partials[slice][tile_row][c];
             float gs = (col < inter) ? gate_scale : up_scale;
-            auto y = Cdtype::float2num(nvfp4 ? x * gs : x);
+            auto y = Bf16::float2num(x * gs);
             if (bias) {
               int p = (c & ~63) + (c & 32) + ((c & 6) << 2) + ((c & 24) >> 2) + (c & 1);
-              y = Cdtype::float2num(__bfloat162float(y) + (p - 32) / 16.f);
+              y = Bf16::float2num(__bfloat162float(y) + (p - 32) / 16.f);
             }
             expected = y.raw;
           }
@@ -626,7 +486,7 @@ void check(int slices, float gate_scale, float up_scale) {
       if constexpr (nblocks >= 8 || zero_lock_dp) {
         for (bool has_caps : {true, false}) {
           std::vector<uint16_t> got(rows * 2 * inter, poison);
-          simulate<rows, nblocks, true, nvfp4, threads_override, zero_lock_dp>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, has_caps);
+          simulate<rows, nblocks, true, threads_override, zero_lock_dp>(reinterpret_cast<int4*>(got.data()), n, sorted, valid, 1, bias, slices, gate_scale, up_scale, has_caps);
           for (int row = 0; row < rows * 2; ++row) {
             int tile_row = rows - 1 - row / 2;
             for (int col = 0; col < inter; ++col) {
@@ -640,19 +500,19 @@ void check(int slices, float gate_scale, float up_scale) {
                   xg += partials[slice][tile_row][c0];
                   xu += partials[slice][tile_row][c1];
                 }
-                auto yg = Cdtype::float2num(nvfp4 ? xg * gate_scale : xg);
-                auto yu = Cdtype::float2num(nvfp4 ? xu * up_scale : xu);
+                auto yg = Bf16::float2num(xg * gate_scale);
+                auto yu = Bf16::float2num(xu * up_scale);
                 if (bias) {
                   auto perm = [](int c) { return (c & ~63) + (c & 32) + ((c & 6) << 2) + ((c & 24) >> 2) + (c & 1); };
-                  yg = Cdtype::float2num(__bfloat162float(yg) + (perm(c0) - 32) / 16.f);
-                  yu = Cdtype::float2num(__bfloat162float(yu) + (perm(c1) - 32) / 16.f);
+                  yg = Bf16::float2num(__bfloat162float(yg) + (perm(c0) - 32) / 16.f);
+                  yu = Bf16::float2num(__bfloat162float(yu) + (perm(c1) - 32) / 16.f);
                 }
                 const float g = __bfloat162float(yg);
                 const float u = __bfloat162float(yu);
                 const float y = has_caps
                     ? sm80_moe::softcapped_swiglu_scalar(g, u, 3.25f, 9.75f)
                     : (g / (1.0f + std::exp(-g))) * u;
-                expected = Cdtype::float2num(y).raw;
+                expected = Bf16::float2num(y).raw;
               }
               assert(got[row * inter + col] == expected);
             }
@@ -678,7 +538,7 @@ void check_stock(float gate_scale, float up_scale) {
         uint16_t expected = poison;
         if (row % 2 == 0 && tile_row < valid && col >= tile_n && col < 2 * tile_n) {
           float gs = (col < inter) ? gate_scale : up_scale;
-          expected = Cdtype::float2num(partials[0][tile_row][col - tile_n] * gs).raw;
+          expected = Bf16::float2num(partials[0][tile_row][col - tile_n] * gs).raw;
         }
         assert(raw[row * n + col] == expected);
       }
@@ -690,7 +550,7 @@ int main() {
   // 1. Verify marlin_nvfp4_process_global_scales for both input_stride=2 (w13) and input_stride=1 (w2).
   {
     const uint32_t max_scaled = __float_as_uint(1024.0f);
-    const float sf = sm80_nvfp4_scale_factor(&max_scaled);
+    const float sf = marlin::sm80_nvfp4_scale_factor(&max_scaled);
     const float w13_in[4] = {0.125f, 0.125f / 0.3665f, 0.375f, 0.375f / 3.5657f};
     float w13_out[4] = {};
     launch_grid({1, 1, 1}, {32, 1, 1}, [&] {
@@ -725,21 +585,19 @@ int main() {
     check<16, 8>(slices, 3.5657f, 1.0f); check<16, 16>(slices, 0.3665f, 1.0f);
     check<32, 8>(slices, 0.3665f, 1.0f);
     check<32, 16>(slices, 3.5657f, 1.0f);
-    check<32, 16, false>(slices, 0.6875f, 1.875f);
   }
   for (int slices : {1, 3}) {
     check<64, 8>(slices, 0.3665f, 1.0f); check<64, 16>(slices, 3.5657f, 1.0f);
-    check<64, 8, false>(slices, 0.6875f, 1.875f); check<64, 16, false>(slices, 1.125f, 0.3125f);
   }
   // 2b. Wave D1 (Q41): Persistent zero-lock DP m8 write_result for threads=64 (n128)
   //     and threads=32 (n64), covering both standard W13 (straddling n/2) and fused SwiGLU
   //     across unequal gate/up scales (0.3665..3.5657).
-  check<8, 8, true, 64, true>(1, 0.3665f, 1.0f);
-  check<8, 8, true, 64, true>(1, 3.5657f, 1.0f);
-  check<8, 4, true, 32, true>(1, 0.3665f, 1.0f);
-  check<8, 4, true, 32, true>(1, 3.5657f, 1.0f);
-  check<8, 8, true, 128, true>(1, 0.3665f, 1.0f);
-  check<8, 8, true, 128, true>(1, 3.5657f, 1.0f);
+  check<8, 8, 64, true>(1, 0.3665f, 1.0f);
+  check<8, 8, 64, true>(1, 3.5657f, 1.0f);
+  check<8, 4, 32, true>(1, 0.3665f, 1.0f);
+  check<8, 4, 32, true>(1, 3.5657f, 1.0f);
+  check<8, 8, 128, true>(1, 0.3665f, 1.0f);
+  check<8, 8, 128, true>(1, 3.5657f, 1.0f);
   // 3. Test stock marlin_moe m8 write_result across all 3 stock GEMMs:
   //    n64/t128 (nblocks=4, threads=128), n128/t128 (nblocks=8, threads=128),
   //    and n128/t256 (nblocks=8, threads=256).
@@ -760,7 +618,7 @@ int main() {
             source = source.replace("REDUCER", reducer + "\n  }")
             source = source.replace("STOCK_WRITE_RESULT", stock_write_result + "\n  }")
             (path / "test.cpp").write_text(source.replace("WRITE_RESULT", fast_write_result + "\n  }"))
-            subprocess.run(["g++", "-std=c++17", "-O2", "-fno-strict-aliasing", "-pthread",
+            subprocess.run(["g++", "-std=c++17", "-O2", "-fno-strict-aliasing", f"-I{ROOT / 'tests'}",
                             "test.cpp", "-o", "test"], cwd=path, check=True, timeout=60)
             subprocess.run(["./test"], cwd=path, check=True, timeout=60)
 
@@ -789,110 +647,6 @@ int main() {
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
         assert_rejects_tampered_entry(self, marlin_moe_fast, 3)
-
-    def test_contiguous_part1_and_part2_cover_every_tile_exactly_once(self):
-        cases = [
-            # (parallel, n_tiles, k_tiles, grid_dim)
-            (0, 10, 40, 296),       # empty
-            (1, 5, 40, 296),        # global_mn_tiles << gridDim.x (part1 == 0)
-            (10, 10, 40, 296),      # global_mn_tiles < gridDim.x (part1 == 0)
-            (29, 10, 40, 296),      # 290 < 296 (part1 == 0)
-            (30, 10, 40, 296),      # 300 > 296, rem=4, 4*3<=296 -> part1 == 0
-            (40, 10, 40, 296),      # 400 > 296, rem=104, 104*3>296 -> part1 == 1
-            (59, 10, 40, 296),      # 590 == 2*296 - 2
-            (60, 10, 40, 296),      # 600 > 2*296 -> part1 == 1
-            (46, 10, 40, 296),      # c1 w13 n128
-            (46, 20, 10, 296),      # c1 w2 n128
-            (46, 10, 10, 296),      # c1 w2 n256
-            (215, 10, 40, 296),     # c16 w13 n128
-            (215, 20, 10, 296),     # c16 w2 n128
-            (215, 10, 10, 222),     # c16 w2 n256 (3 CTAs/SM)
-            (390, 10, 40, 296),     # prefill M=80 w13 n128
-            (390, 20, 10, 296),     # prefill M=80 w2 n128
-            (390, 5, 40, 222),      # prefill M=80 w13 n256
-            (390, 20, 5, 222),      # prefill M=80 w2 k128
-        ]
-        for parallel, n_tiles, k_tiles, grid_dim in cases:
-            segments, fast_reads, stock_reads = simulate_part1_part2_coverage(
-                parallel, n_tiles, k_tiles, grid_dim
-            )
-            covered: dict[tuple[int, int], list[tuple[int, int]]] = {}
-            for par_id, slice_col, ks, ke in segments:
-                self.assertTrue(0 <= par_id < parallel)
-                self.assertTrue(0 <= slice_col < n_tiles)
-                self.assertTrue(0 <= ks < ke <= k_tiles)
-                covered.setdefault((par_id, slice_col), []).append((ks, ke))
-
-            self.assertEqual(
-                len(covered),
-                parallel * n_tiles,
-                msg=f"tile count mismatch for {(parallel, n_tiles, k_tiles, grid_dim)}",
-            )
-            for key, ranges in covered.items():
-                ranges.sort()
-                cursor = 0
-                for ks, ke in ranges:
-                    self.assertEqual(
-                        ks,
-                        cursor,
-                        msg=f"gap or overlap on tile {key} for {(parallel, n_tiles, k_tiles, grid_dim)}: {ranges}",
-                    )
-                    cursor = ke
-                self.assertEqual(cursor, k_tiles)
-            self.assertLessEqual(fast_reads, stock_reads)
-
-        # Quantify the read_moe_block_data reduction on c16 w2 (215 experts, n_tiles=20, grid=296).
-        _, fast_reads, stock_reads = simulate_part1_part2_coverage(215, 20, 10, 296)
-        self.assertLess(fast_reads, stock_reads // 4)
-
-    def test_zero_lock_dp_partition_covers_every_tile_once_with_a_reuse(self):
-        cases = [
-            # (parallel, n_tiles, grid_dim)
-            (0, 20, 200),     # empty
-            (1, 20, 200),     # M=1 single expert W13 n64 (20 < 200)
-            (10, 20, 200),    # M=1 MTP Layer 48 W13 n64 (200 == 200)
-            (10, 40, 400),    # M=1 MTP Layer 48 W2 n64 (400 == 400)
-            (55, 10, 444),    # M=7 c1 target W13 n128 (550 > 444)
-            (55, 20, 444),    # M=7 c1 target W2 n128 (1100 > 444)
-            (70, 10, 444),    # M=7 spread W13 n128 (700 > 444)
-            (80, 20, 444),    # M=8 spread W2 n128 (1600 > 444)
-            (10, 10, 1),      # grid_dim == 1
-        ]
-        for parallel, n_tiles, grid_dim in cases:
-            global_mn_tiles = parallel * n_tiles
-            dp_base = global_mn_tiles // grid_dim
-            dp_rem = global_mn_tiles % grid_dim
-            seen: list[tuple[int, int]] = []
-            dp_reads = 0
-            strided_reads = 0
-            for bid in range(grid_dim):
-                dp_count = dp_base + (1 if bid < dp_rem else 0)
-                start = bid * dp_base + (bid if bid < dp_rem else dp_rem)
-                block_id = -1
-                for tile in range(start, start + dp_count):
-                    par_id = tile // n_tiles
-                    slice_col = tile % n_tiles
-                    if par_id != block_id:
-                        dp_reads += 1
-                        block_id = par_id
-                    seen.append((par_id, slice_col))
-                s_block_id = -1
-                for tile in range(bid, global_mn_tiles, grid_dim):
-                    par_id = tile // n_tiles
-                    if par_id != s_block_id:
-                        strided_reads += 1
-                        s_block_id = par_id
-            expected = [(p, c) for p in range(parallel) for c in range(n_tiles)]
-            self.assertEqual(seen, expected, msg=f"case {(parallel, n_tiles, grid_dim)}")
-            self.assertLessEqual(dp_reads, strided_reads)
-        # Verify M=7 W2 (55 experts, n_tiles=20, grid=444) significantly reduces block reads vs strided.
-        global_mn_tiles = 55 * 20
-        dp_base, dp_rem = divmod(global_mn_tiles, 444)
-        dp_reads = sum(
-            len({t // 20 for t in range(b * dp_base + min(b, dp_rem), b * dp_base + min(b, dp_rem) + dp_base + (b < dp_rem))})
-            for b in range(444)
-        )
-        self.assertLess(dp_reads, global_mn_tiles // 2)
 
     def test_interleaved_repack_mapping_and_scale_permutation(self):
         # Verify the exact half-interleave mapping for Qwen W13 (size_n = 1280, groups = 160).

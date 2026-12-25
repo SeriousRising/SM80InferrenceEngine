@@ -32,6 +32,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "../common_cuda/sm80_primitives.cuh"
+
 #ifndef HEADS
 #define HEADS 24
 #endif
@@ -79,73 +81,6 @@ __device__ __forceinline__ float softmax_exp2(float x) {
     return exp2f(x);
 }
 
-__device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
-}
-
-__device__ __forceinline__ void cp_async_cg_16_zfill(
-    uint32_t dst_smem,
-    const void* src_gmem,
-    bool valid
-) {
-    const int src_size = valid ? 16 : 0;
-    asm volatile(
-        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-        :: "r"(dst_smem), "l"(src_gmem), "r"(src_size)
-    );
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::);
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
-}
-
-__device__ __forceinline__ void ldmatrix_x4(
-    uint32_t& r0,
-    uint32_t& r1,
-    uint32_t& r2,
-    uint32_t& r3,
-    uint32_t smem_addr
-) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr)
-    );
-}
-
-__device__ __forceinline__ void ldmatrix_x4_trans(
-    uint32_t& r0,
-    uint32_t& r1,
-    uint32_t& r2,
-    uint32_t& r3,
-    uint32_t smem_addr
-) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr)
-    );
-}
-
-__device__ __forceinline__ void mma_m16n8k16_bf16(
-    float (&d)[4],
-    const uint32_t (&a)[4],
-    uint32_t b0,
-    uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
-    );
-}
-
 #if GROUP <= 8
 __device__ __forceinline__ void mma_m16n8k16_bf16_top8(
     float (&d)[2],
@@ -166,22 +101,6 @@ __device__ __forceinline__ void mma_m16n8k16_bf16_top8(
 }
 #endif
 
-__device__ __forceinline__ float warp_reduce_max(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
-    }
-    return v;
-}
-
-__device__ __forceinline__ float warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
-
 __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -199,23 +118,28 @@ __device__ __forceinline__ __nv_bfloat162 gate_pair_bf162(
     return __floats2bfloat162_rn(r0, r1);
 }
 
-template <bool DIRECT>
-__device__ __forceinline__ void qsa_prefill_attn_impl(
-    const __nv_bfloat16* __restrict__ q_ptr,
-    const __nv_bfloat16* __restrict__ qkv_ptr,
-    const __nv_bfloat16* __restrict__ k_cache_ptr,
-    const __nv_bfloat16* __restrict__ v_cache_ptr,
-    const int32_t* __restrict__ selection_ptr,
-    const int32_t* __restrict__ page_table_ptr,
-    int32_t page_table_stride,
-    const int32_t* __restrict__ token_request_ptr,
-    __nv_bfloat16* __restrict__ out_ptr,
-    float* __restrict__ partial_out_ptr,
-    float* __restrict__ partial_lse_ptr,
-    int32_t num_splits,
-    float scale,
+// The launch parameters of the direct and split kernels, and the same names as arguments.
+#define ATTN_PARAMS \
+    const __nv_bfloat16* __restrict__ q_ptr, \
+    const __nv_bfloat16* __restrict__ qkv_ptr, \
+    const __nv_bfloat16* __restrict__ k_cache_ptr, \
+    const __nv_bfloat16* __restrict__ v_cache_ptr, \
+    const int32_t* __restrict__ selection_ptr, \
+    const int32_t* __restrict__ page_table_ptr, \
+    int32_t page_table_stride, \
+    const int32_t* __restrict__ token_request_ptr, \
+    __nv_bfloat16* __restrict__ out_ptr, \
+    float* __restrict__ partial_out_ptr, \
+    float* __restrict__ partial_lse_ptr, \
+    int32_t num_splits, \
+    float scale, \
     int32_t direct_pages
-) {
+#define ATTN_ARGS \
+    q_ptr, qkv_ptr, k_cache_ptr, v_cache_ptr, selection_ptr, page_table_ptr, page_table_stride, \
+    token_request_ptr, out_ptr, partial_out_ptr, partial_lse_ptr, num_splits, scale, direct_pages
+
+template <bool DIRECT>
+__device__ __forceinline__ void qsa_prefill_attn_impl(ATTN_PARAMS) {
     const int row = static_cast<int>(blockIdx.x);
     const int split = DIRECT ? 0 : static_cast<int>(blockIdx.y);
     const int kv_head = DIRECT ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.z);
@@ -254,16 +178,7 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
 
     // Output accumulator O[GROUP, 64] for this warp's D slice (32 regs for GROUP>8, 16 regs for GROUP<=8).
     constexpr int O_REGS = (GROUP > 8) ? 4 : 2;
-    float o_acc[8][O_REGS];
-    #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        o_acc[nt][0] = 0.0f;
-        o_acc[nt][1] = 0.0f;
-        if constexpr (GROUP > 8) {
-            o_acc[nt][2] = 0.0f;
-            o_acc[nt][3] = 0.0f;
-        }
-    }
+    float o_acc[8][O_REGS] = {};
 
     // Per-warp online softmax state for HEADS_PER_WARP heads: head_local = warp * HEADS_PER_WARP + r_idx.
     float row_max[HEADS_PER_WARP];
@@ -306,9 +221,9 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
             const __nv_bfloat16* src =
                 cache_ptr + ((safe_tok * KV_HEADS + kv_head) * D) + chunk * 8;
             const uint32_t dst = smem_u32(smem_buf + r * D + swiz_chunk * 8);
-            cp_async_cg_16_zfill(dst, src, valid);
+            cp16_zfill(dst, src, valid);
         }
-        cp_async_commit();
+        cp_commit();
     };
 
     if (tile_start < tile_end) {
@@ -362,7 +277,7 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
             const bool has_next = (tile + 1) < tile_end;
 
             // Wait for K[tile]; V[tile] remains in flight in group 0.
-            cp_async_wait<1>();
+            cp_wait<1>();
             __syncthreads();
 
             // 1. Partial Q @ K[tile]^T for this warp's 64-dim slice: [16, 64] x [64, 32] -> [16, 32].
@@ -452,9 +367,9 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
 
             // Wait for V[tile]; K[tile + 1] (if has_next) remains in flight.
             if (has_next) {
-                cp_async_wait<1>();
+                cp_wait<1>();
             } else {
-                cp_async_wait<0>();
+                cp_wait<0>();
             }
             __syncthreads();
 
@@ -594,72 +509,12 @@ __device__ __forceinline__ void qsa_prefill_attn_impl(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 4) void qsa_prefill_attn_direct_cuda(
-    const __nv_bfloat16* __restrict__ q_ptr,
-    const __nv_bfloat16* __restrict__ qkv_ptr,
-    const __nv_bfloat16* __restrict__ k_cache_ptr,
-    const __nv_bfloat16* __restrict__ v_cache_ptr,
-    const int32_t* __restrict__ selection_ptr,
-    const int32_t* __restrict__ page_table_ptr,
-    int32_t page_table_stride,
-    const int32_t* __restrict__ token_request_ptr,
-    __nv_bfloat16* __restrict__ out_ptr,
-    float* __restrict__ partial_out_ptr,
-    float* __restrict__ partial_lse_ptr,
-    int32_t num_splits,
-    float scale,
-    int32_t direct_pages
-) {
-    qsa_prefill_attn_impl<true>(
-        q_ptr,
-        qkv_ptr,
-        k_cache_ptr,
-        v_cache_ptr,
-        selection_ptr,
-        page_table_ptr,
-        page_table_stride,
-        token_request_ptr,
-        out_ptr,
-        partial_out_ptr,
-        partial_lse_ptr,
-        num_splits,
-        scale,
-        direct_pages
-    );
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 4) void qsa_prefill_attn_direct_cuda(ATTN_PARAMS) {
+    qsa_prefill_attn_impl<true>(ATTN_ARGS);
 }
 
-extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 4) void qsa_prefill_attn_split_cuda(
-    const __nv_bfloat16* __restrict__ q_ptr,
-    const __nv_bfloat16* __restrict__ qkv_ptr,
-    const __nv_bfloat16* __restrict__ k_cache_ptr,
-    const __nv_bfloat16* __restrict__ v_cache_ptr,
-    const int32_t* __restrict__ selection_ptr,
-    const int32_t* __restrict__ page_table_ptr,
-    int32_t page_table_stride,
-    const int32_t* __restrict__ token_request_ptr,
-    __nv_bfloat16* __restrict__ out_ptr,
-    float* __restrict__ partial_out_ptr,
-    float* __restrict__ partial_lse_ptr,
-    int32_t num_splits,
-    float scale,
-    int32_t direct_pages
-) {
-    qsa_prefill_attn_impl<false>(
-        q_ptr,
-        qkv_ptr,
-        k_cache_ptr,
-        v_cache_ptr,
-        selection_ptr,
-        page_table_ptr,
-        page_table_stride,
-        token_request_ptr,
-        out_ptr,
-        partial_out_ptr,
-        partial_lse_ptr,
-        num_splits,
-        scale,
-        direct_pages
-    );
+extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 4) void qsa_prefill_attn_split_cuda(ATTN_PARAMS) {
+    qsa_prefill_attn_impl<false>(ATTN_ARGS);
 }
 
 extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 8) void qsa_prefill_attn_merge_cuda(

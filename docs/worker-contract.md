@@ -1,6 +1,6 @@
 # Worker and policy contract v0
 
-Status: implemented in the CPU-only `runtime/` prototype; pending review. The protocol identifier is `sm80-worker/v0`. This contract covers lifecycle and ownership, not tensor layouts, CUDA buffers, HTTP, or a Bend transport.
+Status: historical. The CPU-only `runtime/` prototype that implemented it was removed on 2026-12-24, and `sm80-frontend` before that. The last commit with the prototype is `ad4c2d3d`. The protocol identifier is `sm80-worker/v0`. This contract covers lifecycle and ownership, not tensor layouts, CUDA buffers, HTTP, or a Bend transport.
 
 ## Identity and capabilities
 

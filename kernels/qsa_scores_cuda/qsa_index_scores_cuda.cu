@@ -55,6 +55,7 @@
 #include <stdint.h>
 
 #include "../qsa_cuda/qsa_histogram.cuh"
+#include "../common_cuda/sm80_primitives.cuh"
 
 namespace {
 
@@ -78,61 +79,6 @@ __device__ __forceinline__ int imax(int a, int b) {
     return a > b ? a : b;
 }
 
-__device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
-    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
-}
-
-__device__ __forceinline__ void cp_async_cg_16_zfill(
-    uint32_t dst_smem,
-    const void* src_gmem,
-    bool valid
-) {
-    const int src_size = valid ? 16 : 0;
-    asm volatile(
-        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-        :: "r"(dst_smem), "l"(src_gmem), "r"(src_size)
-        : "memory"
-    );
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
-}
-
-__device__ __forceinline__ void ldmatrix_x4(
-    uint32_t& r0,
-    uint32_t& r1,
-    uint32_t& r2,
-    uint32_t& r3,
-    uint32_t smem_addr
-) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr)
-        : "memory"
-    );
-}
-
-__device__ __forceinline__ void mma_m16n8k16_bf16(
-    float (&d)[4],
-    const uint32_t (&a)[4],
-    uint32_t b0,
-    uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
-    );
-}
-
 // Every lane reaching here owns one visible score in the same row. A partial
 // final warp may contribute, and the selector never clears short rows.
 template <bool HIST>
@@ -151,20 +97,14 @@ __device__ __forceinline__ void store_score(
     }
 }
 
-template <int BLOCK_M, bool PERSIST = false, bool HIST = false>
-__device__ __forceinline__ void qsa_index_scores_tiled_impl(
-    const __nv_bfloat16* __restrict__ index_q_ptr,
-    const __nv_bfloat16* __restrict__ compressed_ptr,
-    const int32_t* __restrict__ page_table_ptr,
-    int32_t page_table_stride,
-    const int32_t* __restrict__ positions_ptr,
-    const int32_t* __restrict__ token_request_ptr,
-    float* __restrict__ scores_ptr,
-    int32_t scores_stride,
-    int32_t num_tokens,
-    int32_t direct_pages,
-    uint32_t* global_hist_ptr = nullptr
-) {
+#define SCORE_PARAMS \
+    const __nv_bfloat16* __restrict__ index_q_ptr, const __nv_bfloat16* __restrict__ compressed_ptr, \
+    const int32_t* __restrict__ page_table_ptr, int32_t page_table_stride, \
+    const int32_t* __restrict__ positions_ptr, const int32_t* __restrict__ token_request_ptr, \
+    float* __restrict__ scores_ptr, int32_t scores_stride, int32_t num_tokens, int32_t direct_pages
+
+template <int BLOCK_M, bool PERSIST, bool HIST>
+__device__ __forceinline__ void qsa_index_scores_tiled_impl(SCORE_PARAMS, uint32_t* global_hist_ptr) {
     static_assert(
         BLOCK_M == 8 || BLOCK_M == 16 || BLOCK_M == 32,
         "BLOCK_M must be 8, 16, or 32"
@@ -256,12 +196,12 @@ __device__ __forceinline__ void qsa_index_scores_tiled_impl(
                 const int swiz = c ^ ((q_row >> 1) & 3);
                 const bool valid = q_row < tile_rows * INDEX_HEADS;
                 const int64_t src_row = valid ? int64_t(first_row) * INDEX_HEADS + q_row : 0;
-                cp_async_cg_16_zfill(smem_u32(&saved_q[ks][q_row][swiz * 8]),
+                cp16_zfill(smem_u32(&saved_q[ks][q_row][swiz * 8]),
                     index_q_ptr + src_row * D + ks * BK + c * 8, valid);
             }
         }
-        cp_async_commit();
-        cp_async_wait<0>();
+        cp_commit();
+        cp_wait<0>();
         __syncthreads();
     }
 
@@ -326,7 +266,7 @@ __device__ __forceinline__ void qsa_index_scores_tiled_impl(
                     const __nv_bfloat16* src =
                         compressed_ptr + safe_phys * D + k_dim_base + c * 8;
                     const uint32_t dst = smem_u32(&smem.stage.k[stage][k_row][swiz_c * 8]);
-                    cp_async_cg_16_zfill(dst, src, valid);
+                    cp16_zfill(dst, src, valid);
                 }
 
                 if constexpr (!PERSIST) {
@@ -346,21 +286,14 @@ __device__ __forceinline__ void qsa_index_scores_tiled_impl(
                         const __nv_bfloat16* src =
                             index_q_ptr + safe_q_row * D + k_dim_base + c * 8;
                         const uint32_t dst = smem_u32(&smem.stage.q[stage][q_local][swiz_c * 8]);
-                        cp_async_cg_16_zfill(dst, src, valid);
+                        cp16_zfill(dst, src, valid);
                     }
 
                 }
-                cp_async_commit();
+                cp_commit();
             };
 
-            float acc[N_TILES][4];
-            #pragma unroll
-            for (int nt = 0; nt < N_TILES; ++nt) {
-                acc[nt][0] = 0.0f;
-                acc[nt][1] = 0.0f;
-                acc[nt][2] = 0.0f;
-                acc[nt][3] = 0.0f;
-            }
+            float acc[N_TILES][4] = {};
 
             // Prologue: prefetch K-slice 0 into stage 0.
             issue_slice_async(0, 0);
@@ -372,9 +305,9 @@ __device__ __forceinline__ void qsa_index_scores_tiled_impl(
 
                 if (ks + 1 < K_SLICES) {
                     issue_slice_async(ks + 1, nxt);
-                    cp_async_wait<1>();
+                    cp_wait<1>();
                 } else {
-                    cp_async_wait<0>();
+                    cp_wait<0>();
                 }
                 __syncthreads();
 
@@ -484,19 +417,7 @@ __device__ __forceinline__ void qsa_index_scores_tiled_impl(
 // draft steps while saturating HBM2e bandwidth via coalesced 16-lane half-warp 256-byte
 // compressed_k transactions (8 half-warps x 8 keys = BLOCK_N = 64 keys per CTA).
 template <bool PERSIST, bool HIST>
-__device__ __forceinline__ void score_m1(
-    const __nv_bfloat16* __restrict__ index_q_ptr,
-    const __nv_bfloat16* __restrict__ compressed_ptr,
-    const int32_t* __restrict__ page_table_ptr,
-    int32_t page_table_stride,
-    const int32_t* __restrict__ positions_ptr,
-    const int32_t* __restrict__ token_request_ptr,
-    float* __restrict__ scores_ptr,
-    int32_t scores_stride,
-    int32_t num_tokens,
-    int32_t direct_pages,
-    uint32_t* global_hist_ptr
-) {
+__device__ __forceinline__ void score_m1(SCORE_PARAMS, uint32_t* global_hist_ptr) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= num_tokens) {
         return;
@@ -622,11 +543,6 @@ __device__ __forceinline__ void score_m1(
 }
 
 
-#define SCORE_PARAMS \
-    const __nv_bfloat16* __restrict__ index_q_ptr, const __nv_bfloat16* __restrict__ compressed_ptr, \
-    const int32_t* __restrict__ page_table_ptr, int32_t page_table_stride, \
-    const int32_t* __restrict__ positions_ptr, const int32_t* __restrict__ token_request_ptr, \
-    float* __restrict__ scores_ptr, int32_t scores_stride, int32_t num_tokens, int32_t direct_pages
 #define SCORE_ARGS \
     index_q_ptr, compressed_ptr, page_table_ptr, page_table_stride, positions_ptr, \
     token_request_ptr, scores_ptr, scores_stride, num_tokens, direct_pages

@@ -1,6 +1,5 @@
 import hashlib
 from itertools import groupby
-import math
 import shutil
 import subprocess
 import tempfile
@@ -17,7 +16,7 @@ CPU_KERNEL_HARNESS = r'''
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <barrier>
+#include "cuda_fibers.hpp"
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -28,7 +27,6 @@ CPU_KERNEL_HARNESS = r'''
 #include <limits>
 #include <random>
 #include <stdexcept>
-#include <thread>
 #include <vector>
 
 #define __global__
@@ -95,7 +93,6 @@ static inline float __int_as_float(int32_t v) {
 }
 static inline int min(int a, int b) { return a < b ? a : b; }
 #define __expf(x) std::exp(x)
-static inline int __clz(int x) { return std::countl_zero(static_cast<uint32_t>(x)); }
 
 struct Dim3 {
   int x, y, z;
@@ -106,8 +103,8 @@ Dim3 blockDim{1, 1, 1};
 
 void __trap() { std::abort(); }
 
-static std::barrier<>* g_block_barrier = nullptr;
-static std::vector<std::barrier<>*> g_warp_barriers;
+static fibers::barrier* g_block_barrier = nullptr;
+static std::vector<fibers::barrier*> g_warp_barriers;
 static std::array<uint32_t, 1024> g_exchange;
 
 static void init_sync(int threads) {
@@ -115,9 +112,9 @@ static void init_sync(int threads) {
   for (auto* b : g_warp_barriers) delete b;
   g_warp_barriers.clear();
   blockDim = Dim3{threads, 1, 1};
-  g_block_barrier = new std::barrier<>(threads);
+  g_block_barrier = new fibers::barrier(threads);
   for (int w = 0; w < threads / 32; ++w) {
-    g_warp_barriers.push_back(new std::barrier<>(32));
+    g_warp_barriers.push_back(new fibers::barrier(32));
   }
 }
 
@@ -212,19 +209,6 @@ unsigned atomicAdd(uint32_t* p, unsigned x) {
   return std::atomic_ref<uint32_t>(*p).fetch_add(x);
 }
 
-unsigned __ballot_sync(unsigned mask, int predicate) {
-  assert(mask == 0xffffffffu);
-  g_exchange[threadIdx.x] = predicate ? 1u : 0u;
-  __syncwarp();
-  unsigned bits = 0u;
-  const int base = (threadIdx.x / 32) * 32;
-  for (int l = 0; l < 32; ++l) {
-    if (g_exchange[base + l]) bits |= (1u << l);
-  }
-  __syncwarp();
-  return bits;
-}
-
 #define asm(...) throw std::logic_error("PTX instruction in CPU harness")
 #include "router_kernels.inc"
 #undef asm
@@ -232,16 +216,8 @@ unsigned __ballot_sync(unsigned mask, int predicate) {
 template <typename Fn>
 static void run_cta(int threads, int bx, Fn fn) {
   init_sync(threads);
-  std::vector<std::thread> pool;
-  pool.reserve(threads);
-  for (int t = 0; t < threads; ++t) {
-    pool.emplace_back([&, t] {
-      threadIdx = Dim3{t, 0, 0};
-      blockIdx = Dim3{bx, 0, 0};
-      fn();
-    });
-  }
-  for (auto& th : pool) th.join();
+  blockIdx = Dim3{bx, 0, 0};
+  fibers::run(threads, threadIdx, fn);
 }
 
 static void ref_align(const std::vector<int32_t>& ids, int block_size,
@@ -643,78 +619,9 @@ int main() {
     ++ple_conv_cases;
   }
 
-  // 7. Wave V3 (Astra A13): Exhaustive 65,536 BF16 pattern round-trip + per-bw + LLM normal test.
-  int pp_pack_cases = 0;
-  auto check_pp_pack = [&](const std::vector<__nv_bfloat16>& src, bool expect_compress) {
-    assert(src.size() % 128 == 0);
-    const int num_blocks = static_cast<int>(src.size() / 128);
-    const uint32_t raw_bytes = static_cast<uint32_t>(num_blocks) * 256u;
-    const uint32_t data_base = 16u + (((static_cast<uint32_t>(num_blocks) * 4u) + 7u) & ~7u);
-    const uint32_t max_packed = data_base + static_cast<uint32_t>(num_blocks) * 264u;
-    std::vector<uint8_t> packed(max_packed, 0xaa);
-    uint32_t* meta = reinterpret_cast<uint32_t*>(packed.data());
-    meta[0] = data_base;
-    meta[1] = static_cast<uint32_t>(num_blocks);
-    meta[2] = raw_bytes;
-    meta[3] = data_base;
-
-    const int grid_x = (num_blocks + 3) / 4;
-    for (int bx = 0; bx < grid_x; ++bx) {
-      run_cta(128, bx, [&] {
-        bf16_pp_pack_cuda(src.data(), packed.data(), num_blocks, static_cast<int32_t>(max_packed));
-      });
-    }
-    const uint32_t packed_bytes = meta[0];
-    assert(packed_bytes > data_base && packed_bytes <= max_packed);
-    if (expect_compress) {
-      assert(packed_bytes < raw_bytes);
-    }
-
-    std::vector<__nv_bfloat16> dst(src.size(), __nv_bfloat16{0xdead});
-    for (int bx = 0; bx < grid_x; ++bx) {
-      run_cta(128, bx, [&] {
-        bf16_pp_unpack_cuda(packed.data(), dst.data(), num_blocks);
-      });
-    }
-    for (size_t i = 0; i < src.size(); ++i) {
-      assert(dst[i].raw == src[i].raw);
-    }
-    ++pp_pack_cases;
-  };
-
-  // 7a. All 65,536 BF16 bit patterns in sequential order (covers bw=0..1, NaNs, Infs, +/-0, subnormals).
-  {
-    std::vector<__nv_bfloat16> all(65536);
-    for (int i = 0; i < 65536; ++i) all[i] = __nv_bfloat16{static_cast<uint16_t>(i)};
-    check_pp_pack(all, true);
-    // 7b. Shuffled all 65,536 patterns (exercises bw=8 literal fallback on wide-span blocks).
-    std::shuffle(all.begin(), all.end(), rng);
-    check_pp_pack(all, false);
-  }
-  // 7c. Explicit per-bit-width coverage for bw = 0, 1, 2, 3, 4, 5, 6, 7, 8 + realistic normal activations.
-  {
-    std::vector<__nv_bfloat16> per_bw(9 * 128);
-    const uint32_t spans[9] = {0, 1, 3, 7, 15, 31, 63, 127, 255};
-    for (int b = 0; b < 9; ++b) {
-      for (int i = 0; i < 128; ++i) {
-        uint32_t exp = (b == 8) ? ((i == 0) ? 0u : 255u) : (100u + (i == 127 ? spans[b] : (i % (spans[b] + 1u))));
-        uint32_t sign = (i & 1u);
-        uint32_t mant = static_cast<uint32_t>(i & 0x7fu);
-        per_bw[b * 128 + i] = __nv_bfloat16{static_cast<uint16_t>((sign << 15) | (exp << 7) | mant)};
-      }
-    }
-    check_pp_pack(per_bw, true);
-
-    std::normal_distribution<float> ndist(0.0f, 0.5f);
-    std::vector<__nv_bfloat16> llm(4 * 10240);
-    for (auto& v : llm) v = __float2bfloat16_rn(ndist(rng));
-    check_pp_pack(llm, true);
-  }
-
   std::cout << "PASS align=" << align_cases << " fused=" << fused_cases
             << " v2=" << v2_cases << " reduce_v2=" << reduce_v2_cases
-            << " align3072=" << align3072_cases << " ple=" << ple_conv_cases
-            << " pp_pack=" << pp_pack_cases << "\n";
+            << " align3072=" << align3072_cases << " ple=" << ple_conv_cases << "\n";
   return 0;
 }
 '''
@@ -737,7 +644,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / router_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 23)
+            self.assertEqual(len(manifest["kernels"]), 21)
             names = [k["name"] for k in manifest["kernels"]]
             self.assertEqual(
                 names,
@@ -758,8 +665,6 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "embed_broadcast_ple_fp8_lut_cuda",
                     "marlin_moe_align32_fast3072_e512_k10",
                     "ple_short_conv_prefill_cuda",
-                    "bf16_pp_pack_cuda",
-                    "bf16_pp_unpack_cuda",
                     "router_top10_align8_m64_v2_e512_k10",
                     "silu_and_mul_strided_bf16_v2",
                     "moe_reduce_shared_gate_strided_bf16_v4",
@@ -839,11 +744,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         kernel["constexprs"],
                         {"C": 10240, "DILATION": 3, "KERNEL_SIZE": 4, "STATE_LEN": 9, "TILE_T": 8},
                     )
-                elif index in (16, 17):
-                    expected_warps = 4
-                    self.assertEqual(kernel["grid"], "(cdiv(M, 4), 1, 1)")
-                    self.assertEqual(kernel["constexprs"], {"BLOCK_ELEMS": 128})
-                elif index == 18:
+                elif index == 16:
                     expected_warps = 32
                     self.assertEqual(
                         kernel["arguments"],
@@ -854,7 +755,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         kernel["constexprs"],
                         {"EXPERTS": 512, "MAX_TOKENS": 64, "MOE_BLOCK_SIZE": 8, "TOPK": 10},
                     )
-                elif index in (19, 20):
+                elif index in (17, 18):
                     expected_warps = 5
                 self.assertEqual(kernel["num_warps"], expected_warps)
                 self.assertEqual(kernel["shared_memory_bytes"], 0)
@@ -863,7 +764,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
 
             # Verify tools/build_kernels.py --set router_cuda dispatches to build_router_cuda.
             self.assertIn("router_cuda", build_kernels.KERNEL_SETS)
-            assert_build_dispatch(self, "router_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 23)
+            assert_build_dispatch(self, "router_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 21)
 
     def test_test_router_cuda_default_dry_run_writes_no_files(self):
         payload = dry_run(self, "test_router_cuda.py")
@@ -879,7 +780,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
         self.assertEqual(payload["router_align_m64_v2_m_values"], [0, 1, 5, 8, 9, 16, 32, 40, 64])
         self.assertEqual(payload["moe_reduce_v2_m_values"], [1, 2, 5, 7, 8, 20, 40, 80])
         self.assertTrue(payload["ptxas_spill_check"])
-        self.assertEqual(len(payload["kernels"]), 23)
+        self.assertEqual(len(payload["kernels"]), 21)
 
     def test_reference_marlin_align8_python_handles_up_to_256_tokens(self):
         for m in test_router_cuda.ALIGN256_TEST_MS:
@@ -927,54 +828,6 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                         self.assertEqual(cursor, total)
                         self.assertEqual(expected_experts, expert_ids)
 
-    def test_reference_router_top10_exact_tie_breaking(self):
-        # All zeros -> lowest 10 indices, uniform 0.1 weights.
-        ids, weights = test_router_cuda.reference_router_top10_python([0.0] * 512)
-        self.assertEqual(ids, list(range(10)))
-        for w in weights:
-            self.assertAlmostEqual(w, 0.1, places=7)
-
-        # 12-way tie across warp lanes -> lowest 10 tied indices in ascending order.
-        row = [-2.0] * 512
-        tied = [3, 7, 19, 35, 67, 100, 131, 200, 300, 400, 450, 511]
-        for idx in tied:
-            row[idx] = 5.0
-        ids, weights = test_router_cuda.reference_router_top10_python(row)
-        self.assertEqual(ids, tied[:10])
-        for w in weights:
-            self.assertAlmostEqual(w, 0.1, places=7)
-
-        # Intra-lane stride-32 tie -> lowest 10 slots in that lane.
-        row2 = [-5.0] * 512
-        lane_tied = [5 + 32 * k for k in range(16)]
-        for idx in lane_tied:
-            row2[idx] = 4.0
-        ids, weights = test_router_cuda.reference_router_top10_python(row2)
-        self.assertEqual(ids, lane_tied[:10])
-        self.assertAlmostEqual(sum(weights), 1.0, places=7)
-
-    def test_reference_router_top10_non_finite_cases(self):
-        # Single NaN at index 0, single NaN mid-row, +Inf, and all -Inf must
-        # return in-bounds expert IDs (0..9, all < 512) and NaN weights.
-        nan_first = [0.0] * 512
-        nan_first[0] = float("nan")
-        nan_mid = [1.0] * 512
-        nan_mid[17] = float("nan")
-        pos_inf = [0.0] * 512
-        pos_inf[300] = float("inf")
-        all_neg_inf = [float("-inf")] * 512
-
-        for label, row in [
-            ("nan_first", nan_first),
-            ("nan_mid", nan_mid),
-            ("pos_inf", pos_inf),
-            ("all_neg_inf", all_neg_inf),
-        ]:
-            ids, weights = test_router_cuda.reference_router_top10_python(row)
-            self.assertEqual(ids, list(range(10)), msg=label)
-            self.assertTrue(all(0 <= idx < 512 for idx in ids), msg=label)
-            self.assertTrue(all(math.isnan(w) for w in weights), msg=label)
-
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):
         assert_rejects_tampered_entry(self, router_cuda, 1)
 
@@ -993,7 +846,8 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
                     "-std=c++20",
                     "-O2",
                     "-fno-strict-aliasing",
-                    "-pthread",
+                    f"-I{ROOT / 'kernels/router_cuda'}",
+                    f"-I{ROOT / 'tests'}",
                     str(root / "check.cpp"),
                     "-o",
                     str(root / "check"),
@@ -1012,7 +866,7 @@ class RouterCudaBuildAndDryRunTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 result.stdout.strip(),
-                "PASS align=108 fused=74 v2=62 reduce_v2=12 align3072=6 ple=1 pp_pack=4",
+                "PASS align=108 fused=74 v2=62 reduce_v2=12 align3072=6 ple=1",
             )
 
 

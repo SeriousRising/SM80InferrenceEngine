@@ -2,15 +2,12 @@
 //!
 //! When disabled (`None`), consumes `0 B` VRAM and adds `0` kernel launches.
 //! When enabled on `QwenModelSpec::QWEN4_35B_A3B`, allocates a single contiguous
-//! `[max_flat_rows, 5, 2048]` BF16 buffer on GPU 0 and launches the fused
-//! `dflash2_hc_combine_mean_2048_cuda` kernel at the end of layers
-//! `[19, 23, 27, 31, 35]` (immediately after MLP completes, before the next
-//! layer's `hc_combine`). Captures cleanly inside CUDA Graphs with zero host sync
-//! and zero PCIe transfers.
+//! `[max_flat_rows, 5, 2048]` BF16 buffer on GPU 0 and copies into it the
+//! attention input of the layer after each of `[19, 23, 27, 31, 35]`.
+//! Captures cleanly inside CUDA Graphs with zero host sync and zero PCIe transfers.
 
 use super::*;
 
-pub const QWEN4_DFLASH2_TARGET_LAYERS: [u32; 5] = [19, 23, 27, 31, 35];
 pub const QWEN4_DFLASH2_NUM_TAPS: usize = 5;
 pub const QWEN4_DFLASH2_HIDDEN_SIZE: usize = 2048;
 
@@ -22,55 +19,32 @@ pub(super) struct DFlash2QsaSidecarTaps<'ctx> {
     final_hidden_buf: DeviceBuffer<'ctx, u16>,
     row_cap: usize,
     /// Minimum slot context length at which the QSA sidecar activates; target tap copies
-    /// are gated on `max_pos + 16 >= min_ctx` so short-context verify pays 0 D2D overhead.
+    /// are gated on `max_pos + 32 >= min_ctx` so short-context verify pays 0 D2D overhead.
     min_ctx: usize,
 }
 
 pub(super) struct DFlash2Taps<'ctx> {
     target_layers: [u32; QWEN4_DFLASH2_NUM_TAPS],
     taps_buf: DeviceBuffer<'ctx, u16>,
-    #[allow(dead_code)]
-    combine_mean: Function<'ctx>,
-    #[allow(dead_code)]
-    combine_mean_num_warps: u32,
-    #[allow(dead_code)]
-    combine_mean_smem: u32,
-    use_stream_mean: bool,
     skip_capture: std::cell::Cell<bool>,
     qsa_taps_active: std::cell::Cell<bool>,
-    ready_rows: Option<usize>,
     qsa_sidecar: Option<DFlash2QsaSidecarTaps<'ctx>>,
 }
 
 impl<'ctx> Layer0Executor<'ctx> {
     /// Enables opt-in GPU-0 target hidden taps for `Qwen4-35B-A3B-Dflash2`.
     ///
-    /// Allocates `[max_flat_rows, 5, 2048]` BF16 on GPU 0 and installs the fused
-    /// `dflash2_hc_combine_mean_2048_cuda` hook at the end of `target_layers`.
-    /// Clears any previously captured CUDA graphs so subsequent captures include
-    /// the 5 tap nodes.
+    /// Allocates `[max_flat_rows, 5, 2048]` BF16 on GPU 0 and clears any previously
+    /// captured CUDA graphs so subsequent captures include the 5 tap copies.
     pub fn enable_dflash2_taps(
         &mut self,
-        combine_mean: Function<'ctx>,
-        num_warps: u32,
-        shared_memory_bytes: u32,
         target_layers: [u32; QWEN4_DFLASH2_NUM_TAPS],
     ) -> Result<(), ExecutorError> {
-        if self.mtp_head {
-            return Err(ExecutorError::InvalidPackage(
-                "DFlash2 taps require a target executor, not an MTP drafter".to_owned(),
-            ));
-        }
         if self.model != QwenModelSpec::QWEN4_35B_A3B {
             return Err(ExecutorError::InvalidPackage(format!(
                 "Qwen4 DFlash2 taps require {} (H=2048), got {}",
                 QwenModelSpec::QWEN4_35B_A3B.name,
                 self.model.name
-            )));
-        }
-        if num_warps == 0 || num_warps > 32 {
-            return Err(ExecutorError::Manifest(format!(
-                "invalid dflash2_hc_combine_mean_2048_cuda num_warps {num_warps}"
             )));
         }
         for (idx, &layer) in target_layers.iter().enumerate() {
@@ -94,34 +68,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ExecutorError::InvalidPackage("DFlash2 taps buffer size overflow".to_owned())
             })?;
         let taps_buf = self.context.allocate::<u16>(elems)?;
-        self.footprint.step_scratch = self
-            .footprint
-            .step_scratch
-            .saturating_add(taps_buf.byte_len());
-        // Previously captured CUDA graphs do not include the 5 tap launches.
+        // Previously captured CUDA graphs do not include the 5 tap copies.
         self.graphs.clear();
-        self.graph_nodes.clear();
         self.dflash2_taps = Some(DFlash2Taps {
             target_layers,
             taps_buf,
-            combine_mean,
-            combine_mean_num_warps: num_warps,
-            combine_mean_smem: shared_memory_bytes,
-            use_stream_mean: false,
             skip_capture: std::cell::Cell::new(false),
             qsa_taps_active: std::cell::Cell::new(false),
-            ready_rows: None,
             qsa_sidecar: None,
         });
         Ok(())
-    }
-
-    /// Enables opt-in GPU-0 QSA selection + final-hidden capture for `DFlash2 + DFly2 QSA-Sparse`.
-    /// Requires [`Self::enable_dflash2_taps`] to have been called first.
-    /// Allocates ~3.6 MiB (`[5, row_cap, 2052]` i32 + `[row_cap, 2048]` BF16) and clears any
-    /// previously captured CUDA graphs so subsequent captures include the D2D tap copies.
-    pub fn enable_dflash2_qsa_sidecar_taps(&mut self) -> Result<(), ExecutorError> {
-        self.enable_dflash2_qsa_sidecar_taps_with_min_ctx(0)
     }
 
     pub fn enable_dflash2_qsa_sidecar_taps_with_min_ctx(
@@ -167,10 +123,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             })?;
         let qsa_sel_buf = self.context.allocate::<i32>(sel_elems)?;
         let final_hidden_buf = self.context.allocate::<u16>(hid_elems)?;
-        let extra = qsa_sel_buf.byte_len() + final_hidden_buf.byte_len();
-        self.footprint.step_scratch = self.footprint.step_scratch.saturating_add(extra);
         self.graphs.clear();
-        self.graph_nodes.clear();
         if let Some(taps) = self.dflash2_taps.as_mut() {
             taps.qsa_taps_active.set(min_ctx == 0);
             taps.qsa_sidecar = Some(DFlash2QsaSidecarTaps {
@@ -195,10 +148,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         active
     }
 
-    pub(super) fn dflash2_qsa_taps_active(&self) -> bool {
-        self.dflash2_taps
+    /// The QSA sidecar taps, if the in-flight step captures them.
+    fn active_qsa_sidecar(&self) -> Option<&DFlash2QsaSidecarTaps<'ctx>> {
+        let taps = self.dflash2_taps.as_ref()?;
+        taps.qsa_sidecar
             .as_ref()
-            .is_some_and(|taps| taps.qsa_sidecar.is_some() && taps.qsa_taps_active.get())
+            .filter(|_| taps.qsa_taps_active.get())
+    }
+
+    pub(super) fn dflash2_qsa_taps_active(&self) -> bool {
+        self.active_qsa_sidecar().is_some()
     }
 
     pub fn dflash2_qsa_sidecar_taps_enabled(&self) -> bool {
@@ -251,15 +210,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         layer: u32,
         selection: &DeviceBuffer<'ctx, i32>,
         tokens: u32,
-        is_prefill: bool,
     ) -> Result<(), ExecutorError> {
-        let Some(taps) = self.dflash2_taps.as_ref() else {
-            return Ok(());
-        };
-        if !taps.qsa_taps_active.get() {
-            return Ok(());
-        }
-        let Some(sc) = taps.qsa_sidecar.as_ref() else {
+        let (Some(taps), Some(sc)) = (&self.dflash2_taps, self.active_qsa_sidecar()) else {
             return Ok(());
         };
         let Some(tap_idx) = taps.target_layers.iter().position(|&t| t == layer) else {
@@ -267,37 +219,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let stride = qsa::SELECTION_STRIDE;
         let layer_base = tap_idx * sc.row_cap * stride;
-        if is_prefill {
-            let last_rows = self.prefill_last_rows.borrow();
-            let count = if last_rows.len > 0 { last_rows.len } else { 1 };
-            let cap_count = count.min(sc.row_cap);
-            for i in 0..cap_count {
-                let row = if last_rows.len > 0 {
-                    last_rows.rows[i] as usize
-                } else {
-                    tokens.saturating_sub(1) as usize
-                };
-                self.stream.copy_device_range(
-                    selection,
-                    row * stride,
-                    &sc.qsa_sel_buf,
-                    layer_base + i * stride,
-                    stride,
-                )?;
-            }
-        } else {
-            let rows = (tokens as usize).min(sc.row_cap);
-            if rows > 0 {
-                self.stream.copy_device_range(
-                    selection,
-                    0,
-                    &sc.qsa_sel_buf,
-                    layer_base,
-                    rows * stride,
-                )?;
-            }
-        }
-        Ok(())
+        self.capture_rows(
+            selection,
+            &sc.qsa_sel_buf,
+            layer_base,
+            stride,
+            sc.row_cap,
+            tokens,
+        )
     }
 
     /// Captures a single target final-hidden row (`head_sample[src_row]`) into `final_hidden_buf[dst_row]`.
@@ -306,13 +235,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         src_row: usize,
         dst_row: usize,
     ) -> Result<(), ExecutorError> {
-        let Some(taps) = self.dflash2_taps.as_ref() else {
-            return Ok(());
-        };
-        if !taps.qsa_taps_active.get() {
-            return Ok(());
-        }
-        let Some(sc) = taps.qsa_sidecar.as_ref() else {
+        let Some(sc) = self.active_qsa_sidecar() else {
             return Ok(());
         };
         if dst_row < sc.row_cap {
@@ -331,45 +254,44 @@ impl<'ctx> Layer0Executor<'ctx> {
     pub(super) fn capture_dflash2_final_hidden_rows(
         &self,
         head_tokens: u32,
-        is_prefill: bool,
-        already_compacted_last_rows: bool,
     ) -> Result<(), ExecutorError> {
-        let Some(taps) = self.dflash2_taps.as_ref() else {
+        let Some(sc) = self.active_qsa_sidecar() else {
             return Ok(());
         };
-        if !taps.qsa_taps_active.get() {
-            return Ok(());
-        }
-        let Some(sc) = taps.qsa_sidecar.as_ref() else {
-            return Ok(());
-        };
-        if is_prefill && !already_compacted_last_rows {
-            let last_rows = self.prefill_last_rows.borrow();
-            let count = if last_rows.len > 0 { last_rows.len } else { 1 };
-            let cap_count = count.min(sc.row_cap);
-            for i in 0..cap_count {
-                let row = if last_rows.len > 0 {
-                    last_rows.rows[i] as usize
-                } else {
-                    head_tokens.saturating_sub(1) as usize
-                };
-                self.stream.copy_device_range(
-                    &self.scratch.head_sample,
-                    row * QWEN4_DFLASH2_HIDDEN_SIZE,
-                    &sc.final_hidden_buf,
-                    i * QWEN4_DFLASH2_HIDDEN_SIZE,
-                    QWEN4_DFLASH2_HIDDEN_SIZE,
-                )?;
-            }
+        self.capture_rows(
+            &self.scratch.head_sample,
+            &sc.final_hidden_buf,
+            0,
+            QWEN4_DFLASH2_HIDDEN_SIZE,
+            sc.row_cap,
+            head_tokens,
+        )
+    }
+
+    /// Copies the first `tokens` rows of `source` to `target` from `base` on. A prefill or prompt
+    /// step copies the last row of each request instead.
+    fn capture_rows<T: crate::cuda::Element>(
+        &self,
+        source: &DeviceBuffer<'ctx, T>,
+        target: &DeviceBuffer<'ctx, T>,
+        base: usize,
+        width: usize,
+        row_cap: usize,
+        tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        if self.step_kind.get() == StepKind::GenerationDecode {
+            let rows = (tokens as usize).min(row_cap);
+            self.stream
+                .copy_device_range(source, 0, target, base, rows * width)?;
         } else {
-            let rows = (head_tokens as usize).min(sc.row_cap);
-            if rows > 0 {
+            let last_rows = self.prefill_last_rows.borrow();
+            for (i, &row) in last_rows.iter().take(row_cap).enumerate() {
                 self.stream.copy_device_range(
-                    &self.scratch.head_sample,
-                    0,
-                    &sc.final_hidden_buf,
-                    0,
-                    rows * QWEN4_DFLASH2_HIDDEN_SIZE,
+                    source,
+                    row * width,
+                    target,
+                    base + i * width,
+                    width,
                 )?;
             }
         }
@@ -386,20 +308,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
     }
 
-    pub fn dflash2_taps_ready_rows(&self) -> Option<usize> {
-        self.dflash2_taps.as_ref().and_then(|taps| taps.ready_rows)
-    }
-
     pub fn dflash2_taps_buffer(&self) -> Option<&DeviceBuffer<'ctx, u16>> {
         self.dflash2_taps.as_ref().map(|taps| &taps.taps_buf)
-    }
-
-    /// Raw GPU-0 device address of `[max_flat_rows, 5, 2048]` BF16 taps for zero-copy
-    /// consumption by `Qwen4DFlash2Drafter`.
-    pub fn dflash2_taps_device_ptr(&self) -> Option<u64> {
-        self.dflash2_taps
-            .as_ref()
-            .map(|taps| taps.taps_buf.raw_address())
     }
 
     /// Captures the learned `attn_hyper_connection.mix` (`attn_input`) at layer
@@ -413,7 +323,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let Some(taps) = self.dflash2_taps.as_ref() else {
             return Ok(());
         };
-        if taps.use_stream_mean || taps.skip_capture.get() {
+        if taps.skip_capture.get() {
             return Ok(());
         }
         let Some(prev_layer) = layer.checked_sub(1) else {
@@ -433,45 +343,5 @@ impl<'ctx> Layer0Executor<'ctx> {
             tokens as usize,
         )?;
         Ok(())
-    }
-
-    pub(super) fn capture_dflash2_layer(&self, layer: u32, tokens: u32) -> Result<(), ExecutorError> {
-        let Some(taps) = self.dflash2_taps.as_ref() else {
-            return Ok(());
-        };
-        if !taps.use_stream_mean || taps.skip_capture.get() {
-            return Ok(());
-        }
-        let Some(tap_idx) = taps.target_layers.iter().position(|&target| target == layer) else {
-            return Ok(());
-        };
-        let cfg = LaunchConfig::new(
-            [tokens, 1, 1],
-            [taps.combine_mean_num_warps * 32, 1, 1],
-            taps.combine_mean_smem,
-        );
-        let args = [
-            self.scratch.streams_b.as_arg(),
-            self.scratch.pending_block.as_arg(),
-            self.scratch.pending_injection.as_arg(),
-            taps.taps_buf.as_arg(),
-            (tap_idx as u32).into(),
-            (QWEN4_DFLASH2_NUM_TAPS as u32).into(),
-            tokens.into(),
-        ];
-        self.stream.launch(&taps.combine_mean, cfg, &args)?;
-        Ok(())
-    }
-
-    pub(super) fn invalidate_dflash2_taps(&mut self) {
-        if let Some(taps) = self.dflash2_taps.as_mut() {
-            taps.ready_rows = None;
-        }
-    }
-
-    pub(super) fn finish_dflash2_taps(&mut self, total_rows: usize) {
-        if let Some(taps) = self.dflash2_taps.as_mut() {
-            taps.ready_rows = Some(total_rows);
-        }
     }
 }

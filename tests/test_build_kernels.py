@@ -77,7 +77,7 @@ class KernelManifestTest(unittest.TestCase):
             self.manifest["target"],
             {"backend": "cuda", "architecture": 80, "warp_size": 32},
         )
-        self.assertEqual(len(self.manifest["kernels"]), 42)
+        self.assertEqual(len(self.manifest["kernels"]), 41)
         names = set()
         build = {
             "name", "entry_symbol", "hidden_arguments", "constexprs", "num_warps",
@@ -115,17 +115,6 @@ class KernelManifestTest(unittest.TestCase):
         self.assertTrue(cubin)
         self.assertTrue((self.out / kernel["ptx"]).read_text().strip())
         self.assertEqual(hashlib.sha256(cubin).hexdigest(), kernel["sha256"])
-
-    def test_mtp_hidden_norm_has_only_ieee_single_operations(self):
-        # The kernel must match the host norm bit for bit (docs/mtp.md): no fused multiply-add, no
-        # approximate divide, reciprocal or square root, and explicit rounding so ptxas contracts nothing.
-        kernel = next(k for k in self.manifest["kernels"] if k["name"] == "mtp_hidden_norm")
-        self.assertEqual(kernel["grid"], "(M, 1, 1)")
-        self.assertEqual(kernel["constexprs"], {"W": 10240, "LANES": 1024})
-        ptx = (self.out / kernel["ptx"]).read_text()
-        float_ops = set(re.findall(r"^\s*((?:fma|div|rcp|sqrt|rsqrt|mul|add|sub)(?:\.\w+)*\.f32)", ptx, re.M))
-        self.assertEqual(float_ops, {"mul.rn.f32", "add.rn.f32", "sub.rn.f32"})
-        self.assertEqual(set(re.findall(r"^\s*(cvt\.\S*f32\S*|cvt\.\S+\.f32)", ptx, re.M)), {"cvt.f32.bf16"})
 
     def test_w8a16_variants_cover_the_tile_space_once(self):
         kernel = next(k for k in self.manifest["kernels"] if k["name"] == "w8a16_gemm")
@@ -441,9 +430,9 @@ class MarlinKernelBuildTest(unittest.TestCase):
             self.assertEqual(len(FAST_DECODE_GEMM_CONFIGS), 4)
             self.assertEqual(len(N32_DECODE_GEMM_CONFIGS), 3)
             self.assertEqual(len(SK4_DECODE_GEMM_CONFIGS), 1)
-            self.assertEqual(len(BATCH_DECODE_GEMM_CONFIGS), 8)
+            self.assertEqual(len(BATCH_DECODE_GEMM_CONFIGS), 6)
             gemms = [k for k in manifest["kernels"] if k["name"].startswith("marlin_dense_u8_")]
-            self.assertEqual(len(gemms), 31)
+            self.assertEqual(len(gemms), 29)
             for gemm in gemms:
                 constexprs = gemm["constexprs"]
                 self.assertEqual(len(gemm["arguments"]), 18)
@@ -467,7 +456,6 @@ class MarlinKernelBuildTest(unittest.TestCase):
             # Every .cu entry is in the manifest and vice versa.
             source = (Path(__file__).resolve().parents[1] / "kernels/marlin_dense/marlin_dense.cu").read_text()
             entries = set(re.findall(r"MARLIN_DENSE_U8(?:(?:_N32|_N64_SK4)?_S3)?_ENTRY\((\w+),", source))
-            entries.update(re.findall(r'void (marlin_dense_u8_\w+)\(', source))
             self.assertEqual(entries, {g["name"] for g in gemms})
             grouped = [k for k in manifest["kernels"] if k["name"].startswith("marlin_dense_u4_g128_")]
             self.assertEqual({g["name"] for g in grouped}, {cfg[0] for cfg in U4_GEMM_CONFIGS})
@@ -486,7 +474,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
             root = Path(directory)
             manifest = build_topk_cuda(root / "out", fake_cuda_compiler(root))
             assert_raw_cuda_entries(self, manifest, root / "out")
-            self.assertEqual(len(manifest["kernels"]), 16)
+            self.assertEqual(len(manifest["kernels"]), 9)
             by_name = {kernel["name"]: kernel for kernel in manifest["kernels"]}
             self.assertEqual(
                 set(by_name),
@@ -496,26 +484,16 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "lm_topk20_split_cuda",
                     "lm_topk20_merge_cuda",
                     "lm_topk20_penalized_split_cuda",
-                    "lm_topk20_penalized_tree_split_cuda",
                     "lm_topk20_penalized_merge_cuda",
                     "lm_topk20_penalized_batch_split_cuda",
                     "lm_argmax_split_cuda",
                     "lm_argmax_merge_cuda",
-                    "mtp_chain_step_link_cuda",
-                    "mtp_chain_step_link_v2_cuda",
-                    "mtp_chain_step_link_v3_cuda",
-                    "mtp_chain_step_link_v4_cuda",
-                    "mtp_gather_last_rows_cuda",
-                    "mtp_chain_step_link_batch_cuda",
                 },
             )
             topk20 = {"TOPK": 20, "MAX_SPLITS": 64}
             argmax = {"MAX_SPLITS": 64}
             for name, constants, argc in (
-                ("lm_topk20_penalized_tree_split_cuda", topk20, 9),
                 ("lm_topk20_penalized_batch_split_cuda", topk20, 11),
-                ("mtp_gather_last_rows_cuda", None, 7),
-                ("mtp_chain_step_link_batch_cuda", None, 29),
                 ("lm_topk20_penalized_split_cuda", topk20, 8),
                 ("lm_topk20_penalized_merge_cuda", topk20, 9),
                 ("lm_argmax_split_cuda", argmax, 4),
@@ -524,54 +502,13 @@ class MarlinKernelBuildTest(unittest.TestCase):
                 ("lm_topk20_merge_cuda", topk20, None),
             ):
                 with self.subTest(kernel=name):
-                    if constants is not None:
-                        self.assertEqual(by_name[name]["constexprs"], constants)
+                    self.assertEqual(by_name[name]["constexprs"], constants)
                     if argc is not None:
                         self.assertEqual(len(by_name[name]["arguments"]), argc)
-            for version, argc in (("", 22), ("_v2", 24), ("_v3", 24), ("_v4", 27)):
-                name = f"mtp_chain_step_link{version}_cuda"
-                entry = by_name[name]
-                self.assertEqual(entry["num_warps"], 4)
-                if version:
-                    self.assertEqual(entry["shared_memory_bytes"], 0)
-                self.assertEqual(entry["constexprs"], {"TOPK": 64, "HIDDEN_SIZE": 2560, "HC_STREAMS": 4})
-                self.assertEqual(len(entry["arguments"]), argc)
-            for v_name in ("mtp_chain_step_link_v2_cuda", "mtp_chain_step_link_v3_cuda"):
-                self.assertEqual(
-                    by_name[v_name]["arguments"][-2:],
-                    [
-                        {"name": "absorb_last_row_ptr", "type": "*i32"},
-                        {"name": "streams_a_ptr", "type": "*bf16"},
-                    ],
-                )
-            from tools.test_topk_cuda import CHAIN_LINK_V2_CASES
-
-            for greedy in (0, 1):
-                rows = {
-                    c["absorb_last_row"] for c in CHAIN_LINK_V2_CASES
-                    if c["step_idx"] == 0 and c["src_row"] == -1
-                    and c["is_greedy"] == greedy and c["advance"] == 1
-                }
-                self.assertEqual(rows, set(range(7)))
             source = (Path(__file__).resolve().parents[1] / "kernels/topk_cuda/lm_topk_splitv.cu").read_text()
             self.assertNotIn("#include <torch", source)
             for kernel in manifest["kernels"]:
                 self.assertIn(kernel["name"], source)
-
-            # Verify Python reference_draft_pick matches sample::draft tie/top-k/top-p/NaN rules.
-            from tools.test_topk_cuda import reference_draft_pick
-
-            tok, _, _ = reference_draft_pick([2.0, 1.0], [10, 20], 99, 0.0, 64, 1.0, 0.5)
-            self.assertEqual(tok, 99)
-            tok_nan, _, _ = reference_draft_pick([float("nan"), 1.0], [10, 20], 77, 1.0, 64, 1.0, 0.5)
-            self.assertEqual(tok_nan, 77)
-            # Equal logits sort by ascending global ID: id 5 precedes id 42.
-            tok_tie, vals_tie, ids_tie = reference_draft_pick(
-                [3.0, 3.0, 1.0], [42, 5, 9], 42, 1.0, 1, 1.0, 0.0
-            )
-            self.assertEqual(tok_tie, 5)
-            self.assertEqual(ids_tie, [5, 42, 9])
-            self.assertEqual(vals_tie, [3.0, 3.0, 1.0])
 
     def test_gdn_cuda_set_has_raw_cuda_abi_and_hashed_cubin(self):
         from tools.gdn_cuda import (
@@ -614,11 +551,7 @@ class MarlinKernelBuildTest(unittest.TestCase):
                     "gdn_gated_rms_norm_cuda",
                     "gdn_gated_rms_norm_v2_cuda",
                     "gdn_batch_commit_restore_cuda",
-                    "gdn_recurrent_warp_tree_k8",
-                    "gdn_conv_prepare_ba_tree_k8_cuda",
-                    "ple_short_conv_tree_k8_cuda",
                     "gdn_recurrent_delta_replay_k8",
-                    "gdn_recurrent_delta_replay_tree_k8",
                     "gdn_flush_delta_replay_cuda",
                 },
             )

@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
-import shutil
-import subprocess
 from typing import Any
 
 if __package__:
-    from ._cuda_test_common import parse_ptxas_v, verify_ptxas
+    from . import _cuda_pack as pack
+    from ._cuda_test_common import parse_ptxas_v, verify_ptxas  # parse_ptxas_v: used by the tests
 else:
+    import _cuda_pack as pack
     from _cuda_test_common import parse_ptxas_v, verify_ptxas
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,19 +19,10 @@ SOURCE_DIR = ROOT / "kernels" / "gdn_chunk_cuda"
 SOURCE_FILE = SOURCE_DIR / "gdn_chunk_prefill.cu"
 CUBIN_NAME = "gdn_chunk_prefill.cubin"
 
-ARCH_CHOICES = ("qwen38", "qwen4_35b")
-SM_CHOICES = (80, 86)
-
-
-def _validate_sm(sm: int) -> int:
-    if isinstance(sm, bool) or sm not in SM_CHOICES:
-        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
-    return sm
 ARCH_HV: dict[str, int] = {"qwen38": 48, "qwen4_35b": 32}
 
 GDN_H = 16
 GDN_HV = 48
-GDN_GROUP = GDN_HV // GDN_H
 GDN_K = 128
 GDN_V = 128
 GDN_CHUNK = 64
@@ -46,7 +35,6 @@ GDN_VALUE_DIM = GDN_HV * GDN_V
 GDN_CONV_DIM = 2 * GDN_KEY_DIM + GDN_VALUE_DIM
 GDN_CONV_CHUNKS = GDN_CONV_DIM // GDN_K
 GDN_CONV_STATE_STRIDE = 7
-GDN_CONV_STATE_SEQ_STRIDE = GDN_CONV_DIM * GDN_CONV_STATE_STRIDE
 GDN_BA_STRIDE = 2 * GDN_HV
 MAX_STATIC_SMEM_BYTES = 32 * 1024
 
@@ -129,26 +117,6 @@ STATE_SCAN_V5_ARGUMENTS: list[tuple[str, str]] = [
     ("T", "i64"),
 ]
 
-WY_PREP_CONSTEXPRS: dict[str, int] = {
-    "H": GDN_H,
-    "HV": GDN_HV,
-    "K": GDN_K,
-    "V": GDN_V,
-    "CHUNK": GDN_CHUNK,
-    "INDICES_SEQ_STRIDE": GDN_INDICES_SEQ_STRIDE,
-}
-
-STATE_SCAN_CONSTEXPRS: dict[str, int] = {
-    "H": GDN_H,
-    "HV": GDN_HV,
-    "K": GDN_K,
-    "V": GDN_V,
-    "CHUNK": GDN_CHUNK,
-    "BV": GDN_BV,
-    "V_TILES": GDN_V_TILES,
-    "INDICES_SEQ_STRIDE": GDN_INDICES_SEQ_STRIDE,
-}
-
 CONV_PREPARE_BA_PREFILL_ARGUMENTS: list[tuple[str, str]] = [
     ("x_ptr", "*bf16"),
     ("w_ptr", "*bf16"),
@@ -183,114 +151,18 @@ CONV_PREPARE_BA_PREFILL_V5_ARGUMENTS: list[tuple[str, str]] = list(
     CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS
 )
 
-CONV_PREPARE_BA_PREFILL_CONSTEXPRS: dict[str, int] = {
-    "H": GDN_H,
-    "HV": GDN_HV,
-    "K": GDN_K,
-    "V": GDN_V,
-    "CONV_DIM": GDN_CONV_DIM,
-    "STATE_LEN": GDN_CONV_STATE_STRIDE,
-    "STRIDE_CONV_STATE_SEQ": GDN_CONV_STATE_SEQ_STRIDE,
-    "STRIDE_STATE_INDICES": GDN_INDICES_SEQ_STRIDE,
-    "BA_STRIDE": GDN_BA_STRIDE,
-    "TILE_T": GDN_CHUNK,
-}
 
-# (name, arguments, num_warps, shared_memory_bytes, grid, constexprs)
-KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = [
-    (
-        WY_PREP_KERNEL,
-        WY_PREP_ARGUMENTS,
-        GDN_NUM_WARPS,
-        0,
-        "(cdiv(M, 64), B * 48, 1)",
-        WY_PREP_CONSTEXPRS,
-    ),
-    (
-        STATE_SCAN_KERNEL,
-        STATE_SCAN_ARGUMENTS,
-        GDN_NUM_WARPS,
-        0,
-        f"({GDN_V_TILES}, B * 48, 1)",
-        STATE_SCAN_CONSTEXPRS,
-    ),
-    (
-        CONV_PREPARE_BA_PREFILL_KERNEL,
-        CONV_PREPARE_BA_PREFILL_ARGUMENTS,
-        GDN_NUM_WARPS,
-        0,
-        f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",
-        CONV_PREPARE_BA_PREFILL_CONSTEXPRS,
-    ),
-    (
-        STATE_SCAN_V4_KERNEL,
-        STATE_SCAN_V4_ARGUMENTS,
-        GDN_NUM_WARPS,
-        0,
-        f"({GDN_V_TILES}, B * 48, 1)",
-        STATE_SCAN_CONSTEXPRS,
-    ),
-    (
-        CONV_PREPARE_BA_PREFILL_V4_KERNEL,
-        CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS,
-        GDN_NUM_WARPS,
-        0,
-        f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",
-        CONV_PREPARE_BA_PREFILL_CONSTEXPRS,
-    ),
-    (
-        WY_PREP_V5_KERNEL,
-        WY_PREP_V5_ARGUMENTS,
-        GDN_NUM_WARPS,
-        0,
-        "(cdiv(M, 64), B * 48, 1)",
-        WY_PREP_CONSTEXPRS,
-    ),
-    (
-        STATE_SCAN_V5_KERNEL,
-        STATE_SCAN_V5_ARGUMENTS,
-        GDN_NUM_WARPS,
-        0,
-        f"({GDN_V_TILES}, B * 48, 1)",
-        STATE_SCAN_CONSTEXPRS,
-    ),
-    (
-        CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-        CONV_PREPARE_BA_PREFILL_V5_ARGUMENTS,
-        GDN_NUM_WARPS,
-        0,
-        f"(cdiv(M, 64), B * {GDN_CONV_CHUNKS}, 1)",
-        CONV_PREPARE_BA_PREFILL_CONSTEXPRS,
-    ),
-]
-
-
-def _arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
-    return [{"name": name, "type": kind} for name, kind in values]
-
-
-def verify_ptxas_stats(
-    ptxas_stats: dict[str, dict[str, int]],
-    *,
-    max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
-    require_all_kernels: bool = True,
-) -> None:
+def verify_ptxas_stats(ptxas_stats: dict[str, dict[str, int]], *, require_all_kernels: bool = True) -> None:
     expected = [entry[0] for entry in KERNEL_CONFIGS] if require_all_kernels else ()
-    verify_ptxas(ptxas_stats, expected_names=expected, max_smem_bytes=max_smem_bytes)
+    verify_ptxas(ptxas_stats, expected_names=expected, max_smem_bytes=MAX_STATIC_SMEM_BYTES)
     for name, info in ptxas_stats.items():
         registers = info.get("registers", 0)
         if not 0 < registers <= 168:
             raise RuntimeError(f"{name}: expected register count in 1..168, got {registers}")
 
 
-def _arch_hv(arch: str) -> int:
-    if arch not in ARCH_HV:
-        raise ValueError(f"unsupported arch {arch!r}; expected one of {ARCH_CHOICES}")
-    return ARCH_HV[arch]
-
-
 def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
-    hv = _arch_hv(arch)
+    hv = pack.for_arch(ARCH_HV, arch)
     if arch == "qwen38":
         return ()
     return (f"-DGDN_HV={hv}",)
@@ -299,7 +171,7 @@ def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
 def kernel_configs_for_arch(
     arch: str = "qwen38",
 ) -> list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]]:
-    hv = _arch_hv(arch)
+    hv = pack.for_arch(ARCH_HV, arch)
     value_dim = hv * GDN_V
     conv_dim = 2 * GDN_KEY_DIM + value_dim
     conv_chunks = conv_dim // GDN_K
@@ -323,7 +195,7 @@ def kernel_configs_for_arch(
         "V_TILES": GDN_V_TILES,
         "INDICES_SEQ_STRIDE": GDN_INDICES_SEQ_STRIDE,
     }
-    conv_prepare_constexprs = {
+    conv_constexprs = {
         "H": GDN_H,
         "HV": hv,
         "K": GDN_K,
@@ -335,104 +207,32 @@ def kernel_configs_for_arch(
         "BA_STRIDE": ba_stride,
         "TILE_T": GDN_CHUNK,
     }
+    prep_grid = f"(cdiv(M, 64), B * {hv}, 1)"
+    scan_grid = f"({GDN_V_TILES}, B * {hv}, 1)"
+    conv_grid = f"(cdiv(M, 64), B * {conv_chunks}, 1)"
+    warps = GDN_NUM_WARPS
+    # (name, arguments, num_warps, shared_memory_bytes, grid, constexprs)
     return [
-        (
-            WY_PREP_KERNEL,
-            WY_PREP_ARGUMENTS,
-            GDN_NUM_WARPS,
-            0,
-            f"(cdiv(M, 64), B * {hv}, 1)",
-            wy_prep_constexprs,
-        ),
-        (
-            STATE_SCAN_KERNEL,
-            STATE_SCAN_ARGUMENTS,
-            GDN_NUM_WARPS,
-            0,
-            f"({GDN_V_TILES}, B * {hv}, 1)",
-            state_scan_constexprs,
-        ),
-        (
-            CONV_PREPARE_BA_PREFILL_KERNEL,
-            CONV_PREPARE_BA_PREFILL_ARGUMENTS,
-            GDN_NUM_WARPS,
-            0,
-            f"(cdiv(M, 64), B * {conv_chunks}, 1)",
-            conv_prepare_constexprs,
-        ),
-        (
-            STATE_SCAN_V4_KERNEL,
-            STATE_SCAN_V4_ARGUMENTS,
-            GDN_NUM_WARPS,
-            0,
-            f"({GDN_V_TILES}, B * {hv}, 1)",
-            state_scan_constexprs,
-        ),
-        (
-            CONV_PREPARE_BA_PREFILL_V4_KERNEL,
-            CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS,
-            GDN_NUM_WARPS,
-            0,
-            f"(cdiv(M, 64), B * {conv_chunks}, 1)",
-            conv_prepare_constexprs,
-        ),
-        (
-            WY_PREP_V5_KERNEL,
-            WY_PREP_V5_ARGUMENTS,
-            GDN_NUM_WARPS,
-            0,
-            f"(cdiv(M, 64), B * {hv}, 1)",
-            wy_prep_constexprs,
-        ),
-        (
-            STATE_SCAN_V5_KERNEL,
-            STATE_SCAN_V5_ARGUMENTS,
-            GDN_NUM_WARPS,
-            0,
-            f"({GDN_V_TILES}, B * {hv}, 1)",
-            state_scan_constexprs,
-        ),
-        (
-            CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-            CONV_PREPARE_BA_PREFILL_V5_ARGUMENTS,
-            GDN_NUM_WARPS,
-            0,
-            f"(cdiv(M, 64), B * {conv_chunks}, 1)",
-            conv_prepare_constexprs,
-        ),
+        (WY_PREP_KERNEL, WY_PREP_ARGUMENTS, warps, 0, prep_grid, wy_prep_constexprs),
+        (STATE_SCAN_KERNEL, STATE_SCAN_ARGUMENTS, warps, 0, scan_grid, state_scan_constexprs),
+        (CONV_PREPARE_BA_PREFILL_KERNEL, CONV_PREPARE_BA_PREFILL_ARGUMENTS, warps, 0, conv_grid, conv_constexprs),
+        (STATE_SCAN_V4_KERNEL, STATE_SCAN_V4_ARGUMENTS, warps, 0, scan_grid, state_scan_constexprs),
+        (CONV_PREPARE_BA_PREFILL_V4_KERNEL, CONV_PREPARE_BA_PREFILL_V4_ARGUMENTS, warps, 0, conv_grid, conv_constexprs),
+        (WY_PREP_V5_KERNEL, WY_PREP_V5_ARGUMENTS, warps, 0, prep_grid, wy_prep_constexprs),
+        (STATE_SCAN_V5_KERNEL, STATE_SCAN_V5_ARGUMENTS, warps, 0, scan_grid, state_scan_constexprs),
+        (CONV_PREPARE_BA_PREFILL_V5_KERNEL, CONV_PREPARE_BA_PREFILL_V5_ARGUMENTS, warps, 0, conv_grid, conv_constexprs),
     ]
 
 
+KERNEL_CONFIGS = kernel_configs_for_arch()
+
+
 def compile_cubin(
-    nvcc: str,
-    source: Path,
-    output: Path,
-    *,
-    arch: str = "qwen38",
-    sm: int = 80,
-) -> tuple[str, dict[str, dict[str, int]]]:
-    _validate_sm(sm)
-    proc = subprocess.run(
-        [
-            nvcc,
-            "-std=c++17",
-            "-O3",
-            f"-arch=sm_{sm}",
-            "--cubin",
-            "--ptxas-options=-v",
-            *arch_defines(arch),
-            "-o",
-            str(output),
-            str(source),
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-    ptxas_stats = parse_ptxas_v(combined)
-    return combined, ptxas_stats
+    nvcc: str, source: Path, output: Path, *, arch: str = "qwen38", sm: int = 80
+) -> dict[str, dict[str, int]]:
+    return pack.run_nvcc(pack.nvcc_command(
+        nvcc, source, output, "--cubin", "--ptxas-options=-v", *arch_defines(arch), sm=sm
+    ))
 
 
 def manifest_for_digest(
@@ -442,33 +242,12 @@ def manifest_for_digest(
     arch: str = "qwen38",
     sm: int = 80,
 ) -> dict[str, Any]:
-    _validate_sm(sm)
-    kernels = []
-    for name, args, warps, shared, grid, constexprs in kernel_configs_for_arch(arch):
-        entry: dict[str, Any] = {
-            "name": name,
-            "entry_symbol": name,
-            "arguments": _arguments(args),
-            "hidden_arguments": [],
-            "constexprs": dict(constexprs),
-            "num_warps": warps,
-            "num_stages": 1,
-            "shared_memory_bytes": shared,
-            "grid": grid,
-            "cubin": CUBIN_NAME,
-            "sha256": sha256_hex,
-        }
-        if ptxas_stats and name in ptxas_stats:
-            entry["ptxas"] = dict(ptxas_stats[name])
-        kernels.append(entry)
-    manifest: dict[str, Any] = {
-        "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
-        "kernels": kernels,
-    }
-    if ptxas_stats:
-        manifest["ptxas"] = {k: dict(v) for k, v in sorted(ptxas_stats.items())}
-    return manifest
+    pack.validate_sm(sm)
+    kernels = [
+        pack.kernel_entry(*config, CUBIN_NAME, sha256_hex, ptxas_stats)
+        for config in kernel_configs_for_arch(arch)
+    ]
+    return pack.cuda_manifest(kernels, sm, ptxas_stats)
 
 
 def build_gdn_chunk_cuda(
@@ -479,25 +258,16 @@ def build_gdn_chunk_cuda(
     arch: str = "qwen38",
     sm: int = 80,
 ) -> dict[str, Any]:
-    _arch_hv(arch)
-    _validate_sm(sm)
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError(
-            "nvcc is required for --set gdn_chunk_cuda (serving image: /usr/local/cuda/bin/nvcc)"
-        )
+    pack.for_arch(ARCH_HV, arch)
+    pack.validate_sm(sm)
+    nvcc = pack.find_nvcc(nvcc, "gdn_chunk_cuda")
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch, sm=sm)
+    ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch, sm=sm)
     if check_spills:
         verify_ptxas_stats(ptxas_stats, require_all_kernels=True)
-    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats or None, arch=arch, sm=sm)
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    manifest = manifest_for_digest(pack.sha256_file(cubin), ptxas_stats, arch=arch, sm=sm)
+    pack.write_manifest(out, manifest)
     return manifest
 
 
@@ -512,14 +282,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--nvcc", type=str, default=None, help="path to nvcc binary")
     parser.add_argument(
         "--arch",
-        choices=ARCH_CHOICES,
+        choices=pack.ARCH_CHOICES,
         default="qwen38",
         help="target model geometry (default: qwen38)",
     )
     parser.add_argument(
         "--sm",
         type=int,
-        choices=SM_CHOICES,
+        choices=pack.SM_CHOICES,
         default=80,
         help="target CUDA SM architecture (default: 80)",
     )

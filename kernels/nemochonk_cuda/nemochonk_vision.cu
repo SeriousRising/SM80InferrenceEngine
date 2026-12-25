@@ -13,27 +13,12 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "../common_cuda/sm80_primitives.cuh"
+
 namespace {
-
-__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
-  return __uint_as_float(static_cast<uint32_t>(bits) << 16);
-}
-
-__device__ __forceinline__ uint16_t f32_to_bf16(float v) {
-  __nv_bfloat16 b = __float2bfloat16_rn(v);
-  return *reinterpret_cast<const uint16_t*>(&b);
-}
 
 __device__ __forceinline__ float silu_f32(float x) {
   return x / (1.0f + __expf(-x));
-}
-
-__device__ __forceinline__ float warp_reduce_sum(float v) {
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    v += __shfl_xor_sync(0xffffffffu, v, off);
-  }
-  return v;
 }
 
 }  // namespace
@@ -63,7 +48,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_vit_patchify_bf16(
   const int y = pr * patch_size + kh;
   const int x = pc * patch_size + kw;
   const float val = img_chw[(static_cast<size_t>(c) * h_px + y) * w_px + x];
-  patches[static_cast<size_t>(p_idx) * feat_dim + f_idx] = f32_to_bf16(val);
+  patches[static_cast<size_t>(p_idx) * feat_dim + f_idx] = f32_to_bf16_bits(val);
 }
 
 // Mistral-native INTERLEAVED 2D RoPE with asymmetric even/odd freq split (head_dim=128).
@@ -98,48 +83,19 @@ extern "C" __global__ __launch_bounds__(64) void nemochonk_vit_rope_interleaved_
   __sincosf(phi, &sn, &cs);
 
   const size_t base = (static_cast<size_t>(idx) * n_heads + head) * 128 + 2 * p;
-  const float q0 = bf16_to_f32(q[base]);
-  const float q1 = bf16_to_f32(q[base + 1]);
-  q[base] = f32_to_bf16(q0 * cs - q1 * sn);
-  q[base + 1] = f32_to_bf16(q0 * sn + q1 * cs);
+  const float q0 = bf16_bits_to_f32(q[base]);
+  const float q1 = bf16_bits_to_f32(q[base + 1]);
+  q[base] = f32_to_bf16_bits(q0 * cs - q1 * sn);
+  q[base + 1] = f32_to_bf16_bits(q0 * sn + q1 * cs);
 
-  const float k0 = bf16_to_f32(k[base]);
-  const float k1 = bf16_to_f32(k[base + 1]);
-  k[base] = f32_to_bf16(k0 * cs - k1 * sn);
-  k[base + 1] = f32_to_bf16(k0 * sn + k1 * cs);
-}
-
-__device__ __forceinline__ uint32_t vit_smem_u32(const void* p) {
-  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+  const float k0 = bf16_bits_to_f32(k[base]);
+  const float k1 = bf16_bits_to_f32(k[base + 1]);
+  k[base] = f32_to_bf16_bits(k0 * cs - k1 * sn);
+  k[base + 1] = f32_to_bf16_bits(k0 * sn + k1 * cs);
 }
 
 __device__ __forceinline__ int vit_swz128_bf16_c8(int row, int c8) {
   return c8 ^ (row & 7);
-}
-
-__device__ __forceinline__ void vit_cp16(void* dst, const void* src) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-               :: "r"(vit_smem_u32(dst)), "l"(src) : "memory");
-}
-
-__device__ __forceinline__ void vit_cp_commit() {
-  asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void vit_cp_wait0() {
-  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void vit_ldmatrix_x4(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
-}
-
-__device__ __forceinline__ void vit_ldmatrix_x4_trans(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
 __device__ __forceinline__ void vit_mma_m16n8k16_bf16(
@@ -203,7 +159,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_vit_attn_bf16(
       const int c8 = tid & 15;
       __nv_bfloat16* d = dst + r * 128 + vit_swz128_bf16_c8(r, c8) * 8;
       if (k0 + r < num_tokens) {
-        vit_cp16(d, base + static_cast<size_t>(r) * row_stride + c8 * 8);
+        cp16(d, base + static_cast<size_t>(r) * row_stride + c8 * 8);
       } else {
         *reinterpret_cast<uint4*>(d) = make_uint4(0, 0, 0, 0);
       }
@@ -212,22 +168,22 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_vit_attn_bf16(
 
   // Stage Q tile into sm.k temporarily, load into warp fragments, then prefetch K[0]
   load_tile(q, sm.k, t0);
-  vit_cp_commit();
-  vit_cp_wait0();
+  cp_commit();
+  cp_wait<0>();
   __syncthreads();
 
   uint32_t qf[8][4];
   const int a_row = w * 16 + (ld_mat & 1) * 8 + ld_row;
 #pragma unroll
   for (int kt = 0; kt < 8; ++kt) {
-    vit_ldmatrix_x4(
+    ldmatrix_x4(
         qf[kt][0], qf[kt][1], qf[kt][2], qf[kt][3],
-        vit_smem_u32(&sm.k[a_row * 128 + vit_swz128_bf16_c8(a_row, kt * 2 + (ld_mat >> 1)) * 8]));
+        smem_u32(&sm.k[a_row * 128 + vit_swz128_bf16_c8(a_row, kt * 2 + (ld_mat >> 1)) * 8]));
   }
   __syncthreads();
 
   load_tile(k_in, sm.k, 0);
-  vit_cp_commit();
+  cp_commit();
 
   float o[16][4];
 #pragma unroll
@@ -240,10 +196,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_vit_attn_bf16(
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
   for (int k0 = 0; k0 < num_tokens; k0 += 64) {
-    vit_cp_wait0();
+    cp_wait<0>();
     __syncthreads();
     load_tile(v_in, sm.v, k0);
-    vit_cp_commit();
+    cp_commit();
 
     float s[8][4];
 #pragma unroll
@@ -259,9 +215,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_vit_attn_bf16(
       for (int np = 0; np < 4; ++np) {
         const int br = np * 16 + (ld_mat >> 1) * 8 + ld_row;
         uint32_t x0, x1, x2, x3;
-        vit_ldmatrix_x4(
+        ldmatrix_x4(
             x0, x1, x2, x3,
-            vit_smem_u32(&sm.k[br * 128 + vit_swz128_bf16_c8(br, kt * 2 + (ld_mat & 1)) * 8]));
+            smem_u32(&sm.k[br * 128 + vit_swz128_bf16_c8(br, kt * 2 + (ld_mat & 1)) * 8]));
         vit_mma_m16n8k16_bf16(s[np * 2], qf[kt], x0, x1);
         vit_mma_m16n8k16_bf16(s[np * 2 + 1], qf[kt], x2, x3);
       }
@@ -317,12 +273,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_vit_attn_bf16(
       o[nt][3] *= al1;
     }
 
-    vit_cp_wait0();
+    cp_wait<0>();
     __syncthreads();
     if (k0 + 64 < num_tokens) {
       load_tile(k_in, sm.k, k0 + 64);
     }
-    vit_cp_commit();
+    cp_commit();
 
 #pragma unroll
     for (int kt = 0; kt < 4; ++kt) {
@@ -330,9 +286,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_vit_attn_bf16(
 #pragma unroll
       for (int np = 0; np < 8; ++np) {
         uint32_t x0, x1, x2, x3;
-        vit_ldmatrix_x4_trans(
+        ldmatrix_x4_trans(
             x0, x1, x2, x3,
-            vit_smem_u32(&sm.v[vr * 128 + vit_swz128_bf16_c8(vr, np * 2 + (ld_mat >> 1)) * 8]));
+            smem_u32(&sm.v[vr * 128 + vit_swz128_bf16_c8(vr, np * 2 + (ld_mat >> 1)) * 8]));
         vit_mma_m16n8k16_bf16(o[np * 2], pf[kt], x0, x1);
         vit_mma_m16n8k16_bf16(o[np * 2 + 1], pf[kt], x2, x3);
       }
@@ -363,7 +319,7 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_vit_swiglu_bf16(
     int64_t numel) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= numel) return;
-  out[i] = f32_to_bf16(silu_f32(bf16_to_f32(gate[i])) * bf16_to_f32(up[i]));
+  out[i] = f32_to_bf16_bits(silu_f32(bf16_bits_to_f32(gate[i])) * bf16_bits_to_f32(up[i]));
 }
 
 // Channel-major (F.unfold) 2x2 spatial patch merger:
@@ -399,8 +355,8 @@ extern "C" __global__ __launch_bounds__(256) void nemochonk_vit_gelu_tanh_bf16(
     uint16_t* __restrict__ data, int64_t numel) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= numel) return;
-  const float x = bf16_to_f32(data[i]);
+  const float x = bf16_bits_to_f32(data[i]);
   constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
   const float inner = SQRT_2_OVER_PI * (x + 0.044715f * x * x * x);
-  data[i] = f32_to_bf16(0.5f * x * (1.0f + tanhf(inner)));
+  data[i] = f32_to_bf16_bits(0.5f * x * (1.0f + tanhf(inner)));
 }

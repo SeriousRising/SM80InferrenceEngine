@@ -374,11 +374,10 @@ impl ToolCallStream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::serve::openai::PrefixDetokenizer;
 
     fn tools() -> Vec<Value> {
         vec![
@@ -439,28 +438,22 @@ mod tests {
         (text, calls)
     }
 
-    fn every_split(reply: &str) -> (String, Vec<(String, Value)>) {
+    /// `collect` must not depend on where the reply is cut: whole, in two at every byte and
+    /// one byte at a time. The detokenizer holds an incomplete character back, so a cut inside
+    /// one moves to its start.
+    pub fn every_split<T: PartialEq + std::fmt::Debug>(
+        reply: &str,
+        collect: impl Fn(&[&str]) -> T,
+    ) -> T {
         let expected = collect(&[reply]);
-        let bytes = reply.as_bytes();
-        let through_detokenizer = |cuts: &[usize]| {
-            let mut detok = PrefixDetokenizer::default();
-            let mut deltas: Vec<String> = cuts
-                .iter()
-                .map(|cut| detok.push(&String::from_utf8_lossy(&bytes[..*cut]), false))
-                .collect();
-            deltas.push(detok.push(reply, true));
-            let deltas: Vec<&str> = deltas.iter().map(String::as_str).collect();
-            collect(&deltas)
-        };
-        for cut in 0..=bytes.len() {
-            assert_eq!(through_detokenizer(&[cut]), expected, "split at byte {cut}");
+        for cut in 0..=reply.len() {
+            let (head, tail) = reply.split_at(reply.floor_char_boundary(cut));
+            assert_eq!(collect(&[head, tail]), expected, "split at byte {cut}");
         }
-        let every_byte: Vec<usize> = (0..=bytes.len()).collect();
-        assert_eq!(
-            through_detokenizer(&every_byte),
-            expected,
-            "one byte per delta"
-        );
+        let every_byte: Vec<&str> = (0..reply.len())
+            .map(|at| &reply[reply.floor_char_boundary(at)..reply.floor_char_boundary(at + 1)])
+            .collect();
+        assert_eq!(collect(&every_byte), expected, "one byte per delta");
         expected
     }
 
@@ -473,7 +466,7 @@ mod tests {
         let next = block("search", &[("days", "12")]);
         let incomplete = format!("{OPEN}\n<function=get_weather>\n");
         let reply = format!("literal <tool_call>\n{call}{next}{incomplete}");
-        let (content, calls) = every_split(&reply);
+        let (content, calls) = every_split(&reply, collect);
         assert_eq!(
             content,
             "literal <tool_call>\n<tool_call>\n<function=get_weather>\n"

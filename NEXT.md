@@ -1,5 +1,12 @@
 # Next steps
 
+## December 24 dead code and slow tool calls
+
+| Unit | Evidence and next step | Investigation and review |
+|---|---|---|
+| **Dead and duplicate code** | [Removed, and checked on the desktop and on VM131](docs/dead-code-2026-12-24.md). The 22 GPU checks found no fault from the clean-up, and all four new servers gave the same replies as the old ones in 44 chats. Next, on Cody's word: commit, then deploy as described there. Cody also decides on the few leftovers listed there. | Claude Opus 5.6 max, at Cody's word for this task only: 12 authors, one replay harness and 12 independent reviewers in three rounds. No finding that had to be fixed. The last step (three flags, prototype, five scripts) had no independent review. |
+| **Slow agent tool calls** | [Audit of 188,214 calls](docs/slow-tool-calls-2026-12-24.md). Start runs longer than 10 minutes in the background and wait for the finish message. Use more `--workers` in `tools/v7_harness.py` when only the score counts. | Claude Opus 5.6 max. No independent review. |
+
 ## December 24 Qwen4 reasoning
 
 | Unit | Evidence and next step | Investigation and review |

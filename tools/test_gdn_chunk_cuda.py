@@ -318,11 +318,10 @@ def check_parity(
     chunk_fns: dict[str, Any],
     gdn_cuda_fns: dict[str, Any],
     device: str,
-) -> list[dict[str, Any]]:
+) -> None:
     import torch
 
     stream_ptr = torch.cuda.current_stream().cuda_stream
-    results: list[dict[str, Any]] = []
     print(
         "=== Parity: gdn_chunk64 (wy_prep + state_scan) vs gdn_prefill_warp ==="
     )
@@ -346,18 +345,6 @@ def check_parity(
         print(
             f"  {case['name']:40s} o_max={o_max:.3e} o_cos={o_cos:.6f}  "
             f"ht_max={h_max:.3e} ht_cos={h_cos:.6f}"
-        )
-        results.append(
-            {
-                "name": case["name"],
-                "seq_lens": case["seq_lens"],
-                "alias_h": alias_h,
-                "max_abs_o": o_max,
-                "max_abs_ht": h_max,
-                "cos_sim_o": o_cos,
-                "cos_sim_ht": h_cos,
-                "non_finite": non_finite,
-            }
         )
         if (
             non_finite
@@ -396,7 +383,6 @@ def check_parity(
                     f"o_max={v5_o_max:.3e} (<= {V5_VS_V1_MAX_ABS_O_TOL}), "
                     f"ht_cos={v5_h_cos:.7f} (>= {V5_VS_V1_MIN_COS_SIM_HT})"
                 )
-    return results
 
 
 def run_benchmark(
@@ -407,12 +393,11 @@ def run_benchmark(
     *,
     warmup: int,
     iters: int,
-) -> list[dict[str, Any]]:
+) -> None:
     import torch
 
     stream_ptr = torch.cuda.current_stream().cuda_stream
     warp_entry = gdn_cuda_fns["gdn_prefill_warp"]
-    rows: list[dict[str, Any]] = []
     print(
         f"=== Batched CUDA-event benchmark (warmup={warmup}, iters={iters}, x{NUM_GDN_LAYERS_RANK0}L projected) ==="
     )
@@ -436,24 +421,9 @@ def run_benchmark(
         warp_ms = measure(warp_launch(driver, warp_entry, data, o_warp, h_warp, h_warp, stream_ptr))
         wy_ms, scan_ms, total_chunk_ms = measure_chunk(v5=False)
         speedup = warp_ms / total_chunk_ms if total_chunk_ms > 0.0 else 0.0
-        row: dict[str, Any] = {
-            "T": t,
-            "warp_ms": warp_ms,
-            "warp_20l_ms": warp_ms * NUM_GDN_LAYERS_RANK0,
-            "wy_prep_ms": wy_ms,
-            "state_scan_ms": scan_ms,
-            "chunk64_ms": total_chunk_ms,
-            "chunk64_20l_ms": total_chunk_ms * NUM_GDN_LAYERS_RANK0,
-            "speedup": speedup,
-        }
         v5_suffix = ""
         if WY_PREP_V5_KERNEL in chunk_fns and STATE_SCAN_V5_KERNEL in chunk_fns:
             wy_v5_ms, scan_v5_ms, total_v5_ms = measure_chunk(v5=True)
-            row["wy_prep_v5_ms"] = wy_v5_ms
-            row["state_scan_v5_ms"] = scan_v5_ms
-            row["chunk64_v5_ms"] = total_v5_ms
-            row["chunk64_v5_20l_ms"] = total_v5_ms * NUM_GDN_LAYERS_RANK0
-            row["v5_vs_v1_speedup"] = total_chunk_ms / total_v5_ms if total_v5_ms > 0.0 else 0.0
             v5_suffix = (
                 f"  v5={total_v5_ms:.3f} ms [wy5={wy_v5_ms:.3f} + scan5={scan_v5_ms:.3f}] "
                 f"(x20L={total_v5_ms * NUM_GDN_LAYERS_RANK0:5.2f} ms)"
@@ -463,8 +433,6 @@ def run_benchmark(
             f"chunk64={total_chunk_ms:.3f} ms [wy={wy_ms:.3f} + scan={scan_ms:.3f}] "
             f"(x20L={total_chunk_ms * NUM_GDN_LAYERS_RANK0:5.2f} ms)  speedup={speedup:5.2f}x{v5_suffix}"
         )
-        rows.append(row)
-    return rows
 
 
 def reference_conv_prepare_ba_prefill_torch(
@@ -653,7 +621,6 @@ def _make_conv_prepare_inputs(
         "batch": batch,
         "total": total,
         "num_cache_lines": num_cache_lines,
-        "seq_lens": seq_lens,
     }
 
 
@@ -664,6 +631,19 @@ def conv_prepare_args(data, state, o, q, k, v, decay, beta):
         o, q, k, v, data["A_log"], data["ba"], data["dt_bias"], decay, beta,
         Q_SCALE, 1.0, 20.0, data["batch"], data["num_cache_lines"], GDN_QKVZ_WIDTH, GDN_CONV_DIM,
     ]
+
+
+def conv_prepare_outputs(rows, q_dtype, device):
+    """Output buffers q, k, v, decay (its log for v5) and beta."""
+    import torch
+
+    return (
+        torch.full((rows, GDN_H, GDN_K), -5.0, dtype=q_dtype, device=device),
+        torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.float32, device=device),
+        torch.full((rows, GDN_HV, GDN_V), -5.0, dtype=torch.bfloat16, device=device),
+        torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device),
+        torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device),
+    )
 
 
 def conv_prepare_reference(data):
@@ -684,16 +664,15 @@ def check_conv_prepare_parity(
     driver: Driver,
     chunk_fns: dict[str, Any],
     device: str,
-) -> list[dict[str, Any]]:
+) -> None:
     import torch
 
     if CONV_PREPARE_BA_PREFILL_KERNEL not in chunk_fns:
         print(f"=== Skipping {CONV_PREPARE_BA_PREFILL_KERNEL} (legacy v2 pack) ===")
-        return []
+        return
 
     stream_ptr = torch.cuda.current_stream().cuda_stream
     entry = chunk_fns[CONV_PREPARE_BA_PREFILL_KERNEL]
-    results: list[dict[str, Any]] = []
     print(f"=== Parity: {CONV_PREPARE_BA_PREFILL_KERNEL} vs PyTorch reference ===")
 
     def _run_one(label: str, data: dict[str, Any], write_o: bool):
@@ -701,11 +680,7 @@ def check_conv_prepare_parity(
         got_state = data["conv_state"].clone()
         rows = max(data["total"], 1)
         got_o = torch.full((rows, GDN_CONV_DIM), -5.0, dtype=torch.bfloat16, device=device)
-        got_q = torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.float32, device=device)
-        got_k = torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.float32, device=device)
-        got_v = torch.full((rows, GDN_HV, GDN_V), -5.0, dtype=torch.bfloat16, device=device)
-        got_decay = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
-        got_beta = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
+        got_q, got_k, got_v, got_decay, got_beta = conv_prepare_outputs(rows, torch.float32, device)
 
         max_tiles = max(1, (data["total"] + GDN_CHUNK - 1) // GDN_CHUNK)
         driver.launch_manifest(
@@ -740,19 +715,6 @@ def check_conv_prepare_parity(
                 f"state={state_max}, q={q_max}, k={k_max}, v={v_max}, "
                 f"dec={dec_max}, bet={bet_max}, o={o_max}"
             )
-        results.append(
-            {
-                "name": label,
-                "seq_lens": data["seq_lens"],
-                "state_max": state_max,
-                "q_max": q_max,
-                "k_max": k_max,
-                "v_max": v_max,
-                "decay_max": dec_max,
-                "beta_max": bet_max,
-                "o_max": o_max,
-            }
-        )
         return got_state
 
     for case in CONV_PREPARE_PARITY_CASES:
@@ -777,11 +739,7 @@ def check_conv_prepare_parity(
             ref = conv_prepare_reference(data)
             got_state = data["conv_state"].clone()
             rows = max(data["total"], 1)
-            got_q = torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.bfloat16, device=device)
-            got_k = torch.full((rows, GDN_H, GDN_K), -5.0, dtype=torch.float32, device=device)
-            got_v = torch.full((rows, GDN_HV, GDN_V), -5.0, dtype=torch.bfloat16, device=device)
-            got_g = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
-            got_beta = torch.full((rows, GDN_HV), -5.0, dtype=torch.float32, device=device)
+            got_q, got_k, got_v, got_g, got_beta = conv_prepare_outputs(rows, torch.bfloat16, device)
             max_tiles = max(1, (data["total"] + GDN_CHUNK - 1) // GDN_CHUNK)
             driver.launch_manifest(
                 v5_entry,
@@ -818,11 +776,7 @@ def check_conv_prepare_parity(
         ov["ba"][:, GDN_HV + 0] = torch.tensor(20.0, dtype=torch.bfloat16, device=device)
         ov_ref = conv_prepare_reference(ov)
         ov_state = ov["conv_state"].clone()
-        ov_q = torch.empty((64, GDN_H, GDN_K), dtype=torch.bfloat16, device=device)
-        ov_k = torch.empty((64, GDN_H, GDN_K), dtype=torch.float32, device=device)
-        ov_v = torch.empty((64, GDN_HV, GDN_V), dtype=torch.bfloat16, device=device)
-        ov_g = torch.empty((64, GDN_HV), dtype=torch.float32, device=device)
-        ov_beta = torch.empty((64, GDN_HV), dtype=torch.float32, device=device)
+        ov_q, ov_k, ov_v, ov_g, ov_beta = conv_prepare_outputs(64, torch.bfloat16, device)
         driver.launch_manifest(
             v5_entry,
             (1, ov["batch"] * GDN_CONV_CHUNKS, 1),
@@ -837,7 +791,6 @@ def check_conv_prepare_parity(
             raise AssertionError(
                 f"conv_prepare_ba_prefill_v5 finite-overflow mismatch: max_abs={float((ov_g - ov_ref_g).abs().max().item())}"
             )
-    return results
 
 
 def run_conv_prepare_benchmark(
@@ -847,14 +800,13 @@ def run_conv_prepare_benchmark(
     *,
     warmup: int,
     iters: int,
-) -> list[dict[str, Any]]:
+) -> None:
     import torch
 
     if CONV_PREPARE_BA_PREFILL_KERNEL not in chunk_fns:
-        return []
+        return
     stream_ptr = torch.cuda.current_stream().cuda_stream
     entry = chunk_fns[CONV_PREPARE_BA_PREFILL_KERNEL]
-    rows: list[dict[str, Any]] = []
     print(
         f"=== Batched CUDA-event benchmark: {CONV_PREPARE_BA_PREFILL_KERNEL} "
         f"(warmup={warmup}, iters={iters}, x{NUM_GDN_LAYERS_RANK0}L projected) ==="
@@ -863,27 +815,15 @@ def run_conv_prepare_benchmark(
         data = _make_conv_prepare_inputs(
             [t], has_initial_state=True, include_null=False, seed=9500 + t, device=device
         )
-        q_buf = torch.empty((t, GDN_H, GDN_K), dtype=torch.float32, device=device)
-        k_buf = torch.empty((t, GDN_H, GDN_K), dtype=torch.float32, device=device)
-        v_buf = torch.empty((t, GDN_HV, GDN_V), dtype=torch.bfloat16, device=device)
-        dec_buf = torch.empty((t, GDN_HV), dtype=torch.float32, device=device)
-        bet_buf = torch.empty((t, GDN_HV), dtype=torch.float32, device=device)
+        outputs = conv_prepare_outputs(t, torch.float32, device)
         max_tiles = (t + GDN_CHUNK - 1) // GDN_CHUNK
-        args = conv_prepare_args(data, data["conv_state"], 0, q_buf, k_buf, v_buf, dec_buf, bet_buf)
+        args = conv_prepare_args(data, data["conv_state"], 0, *outputs)
         ms = time_batched_ms(
             lambda: driver.launch_manifest(entry, (max_tiles, GDN_CONV_CHUNKS, 1), args, stream_ptr),
             warmup=warmup,
             iters=iters,
         )
         print(f"  T={t:4d}: fused_conv_prepare={ms:.3f} ms (x20L={ms * NUM_GDN_LAYERS_RANK0:5.2f} ms)")
-        rows.append(
-            {
-                "T": t,
-                "conv_prepare_ms": ms,
-                "conv_prepare_20l_ms": ms * NUM_GDN_LAYERS_RANK0,
-            }
-        )
-    return rows
 
 
 def main(argv: list[str] | None = None) -> int:

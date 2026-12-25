@@ -1,5 +1,4 @@
 import hashlib
-import json
 import subprocess
 import sys
 import tempfile
@@ -8,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _cuda_pack_fixtures import dry_run, assert_build_dispatch, assert_rejects_tampered_entry, write_fake_nvcc
+from _cuda_pack_fixtures import dry_run, kernel_source, assert_build_dispatch, assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, hc_cuda, test_hc_cuda
 
@@ -302,7 +301,7 @@ class HcCudaPackTest(unittest.TestCase):
             hc_cuda.verify_ptxas_stats(bad_smem)
 
     def test_source_declares_all_five_extern_c_kernels_without_torch(self):
-        src = hc_cuda.SOURCE_FILE.read_text(encoding="utf-8")
+        src = kernel_source(hc_cuda.SOURCE_FILE)
         self.assertNotIn("torch/", src)
         self.assertNotIn("ATen/", src)
         for name, *_ in hc_cuda.KERNEL_CONFIGS:
@@ -356,80 +355,9 @@ class HcCudaPackTest(unittest.TestCase):
         self.assertEqual(payload_bench["bench_warmup"], 20)
         self.assertEqual(payload_bench["bench_iters"], 200)
 
-    def test_numpy_reference_math_and_edge_cases(self):
+    def test_repack_references_are_bijections(self):
         rng = np.random.default_rng(20261126)
-        weight = rng.normal(0.0, 0.2, size=(4, 2560)).astype(np.float32)
-
-        # M = 0 empty handling.
-        comb0, norm0 = test_hc_cuda.reference_hc_combine_norm_np(
-            np.empty((0, 4, 2560), dtype=np.float32), None, None, None, weight, combine=0
-        )
-        self.assertIsNone(comb0)
-        self.assertEqual(norm0.shape, (0, 4, 2560))
-
-        # combine=0 skips block/injection/has_pending and returns combined=None.
-        streams = rng.normal(0.0, 1.0, size=(3, 4, 2560)).astype(np.float32)
-        comb, norm = test_hc_cuda.reference_hc_combine_norm_np(
-            streams, None, None, None, weight, combine=0
-        )
-        self.assertIsNone(comb)
-        self.assertEqual(norm.shape, (3, 4, 2560))
-
-        # combine=1 with mixed has_pending.
-        block = rng.normal(0.0, 1.0, size=(3, 2560)).astype(np.float32)
-        injection = rng.normal(0.0, 1.5, size=(3, 4)).astype(np.float32)
-        has_pending = np.array([1, 0, 1], dtype=np.int32)
-        comb1, norm1 = test_hc_cuda.reference_hc_combine_norm_np(
-            streams, block, injection, has_pending, weight, combine=1
-        )
-        assert comb1 is not None
-        # Token 1 had has_pending=0 -> combined equals BF16(streams[1]).
-        self.assertEqual(
-            test_hc_cuda.bf16_ulp_diff_np(comb1[1], test_hc_cuda.f32_to_bf16_rn_np(streams[1])),
-            0,
-        )
-        # Token 0 had has_pending=1 -> combined differs from streams[0].
-        self.assertGreater(
-            test_hc_cuda.bf16_ulp_diff_np(comb1[0], test_hc_cuda.f32_to_bf16_rn_np(streams[0])),
-            0,
-        )
-
-        # Fused hc_down for N=320 (no injection), N=324, and N=336 (with injection).
-        x = norm1.reshape(3, 10240)
-        lr_last = None
-        for n in (320, 324, 336):
-            w = rng.normal(0.0, 0.02, size=(n, 10240)).astype(np.float32)
-            lr_bf16, inj_bf16 = test_hc_cuda.reference_hc_down_bf16_fused_np(x, w)
-            self.assertEqual(lr_bf16.shape, (3, 320))
-            lr_last = lr_bf16
-            if n == 320:
-                self.assertIsNone(inj_bf16)
-            else:
-                assert inj_bf16 is not None
-                self.assertEqual(inj_bf16.shape, (3, 4))
-
-            w_q, w_scales = test_hc_cuda.quantize_bf16_rows_w8a16_np(w)
-            self.assertEqual(w_q.dtype, np.int8)
-            self.assertEqual(w_scales.dtype, np.float32)
-            lr_w8, inj_w8 = test_hc_cuda.reference_hc_down_w8a16_fused_np(x, w_q, w_scales)
-            self.assertEqual(lr_w8.shape, (3, 320))
-            np.testing.assert_allclose(lr_w8, lr_bf16, atol=5e-2, rtol=5e-2)
-            if n == 320:
-                self.assertIsNone(inj_w8)
-            else:
-                assert inj_w8 is not None and inj_bf16 is not None
-                self.assertEqual(inj_w8.shape, (3, 4))
-                np.testing.assert_allclose(inj_w8, inj_bf16, atol=5e-2, rtol=5e-2)
-
-        # Fused up + gated mix BF16 and W8A16.
-        assert lr_last is not None
-        w_up = rng.normal(0.0, 0.1, size=(10240, 320)).astype(np.float32)
-        w_up_q, w_up_scales = test_hc_cuda.quantize_bf16_rows_w8a16_np(w_up)
-        out_bf16 = test_hc_cuda.reference_hc_up_gated_mix_bf16_np(lr_last, w_up, norm1)
-        out_w8 = test_hc_cuda.reference_hc_up_gated_mix_w8a16_np(lr_last, w_up_q, w_up_scales, norm1)
-        self.assertEqual(out_bf16.shape, (3, 2560))
-        self.assertEqual(out_w8.shape, (3, 2560))
-        np.testing.assert_allclose(out_w8, out_bf16, atol=5e-2, rtol=5e-2)
+        w_up_q = rng.integers(-127, 128, size=(10240, 320), dtype=np.int8)
 
         # Wave Q26-up repack bijection: exact same shape/bytes (3,276,800 B), pure permutation.
         repacked = test_hc_cuda.reference_hc_up_repack_w8a16_np(w_up_q)
@@ -467,21 +395,6 @@ class HcCudaPackTest(unittest.TestCase):
         self.assertEqual(
             test_hc_cuda.reference_hc_repack_down_w8a16_np(probe_down)[0, :16].tolist(),
             [0, 1, 8, 9, 16, 17, 24, 25, 32, 33, 40, 41, 48, 49, 56, 57],
-        )
-
-        # Wave P5b v7 hc_gated_mix_chunks NumPy reference parity with hc_up_gated_mix_bf16.
-        gates_bf16 = test_hc_cuda.f32_to_bf16_rn_np(
-            lr_last @ test_hc_cuda.f32_to_bf16_rn_np(w_up).T
-        ).reshape(3, 4, 2560)
-        mix_ref = test_hc_cuda.reference_hc_gated_mix_chunks_np(norm1, gates_bf16)
-        self.assertEqual(mix_ref.shape, (3, 2560))
-        self.assertEqual(test_hc_cuda.bf16_ulp_diff_np(mix_ref, out_bf16), 0)
-        self.assertEqual(
-            test_hc_cuda.reference_hc_gated_mix_chunks_np(
-                np.empty((0, 4, 2560), dtype=np.float32),
-                np.empty((0, 4, 2560), dtype=np.float32),
-            ).shape,
-            (0, 2560),
         )
 
     def test_driver_load_pack_verifies_sha256_on_every_kernel_entry(self):

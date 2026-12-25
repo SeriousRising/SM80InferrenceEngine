@@ -4,7 +4,8 @@ This inventory covers the Rust runtime at base `0403df8`, plus the pinned-buffer
 fix in `70cf0ec`. Configuration booleans, optional features, result values, and
 ordinary collection contents are not state machines by themselves. The entries
 below cover values whose combinations encode a phase, ownership lifetime, or
-transition protocol.
+transition protocol. SM22 and SM24 describe the request lifecycle prototype,
+which was removed on 2026-12-24.
 
 The Bend models are the control-plane reference. `experiments/bend/lifecycle.bend`
 defines `Idle`, `Running{started}`, `Cancelling`, and `Released`, with explicit
@@ -144,7 +145,7 @@ crate-internal APIs can still be misused by a future caller.
 ### SM08. Serial two-rank request lifecycle
 
 - **Encoding and states.** `TwoRankGenerator.request0/request1`, executor
-  positions, and `NativeEngine.dirty` at `runtime/src/serve/engine.rs:673`
+  positions, and `NativeEngine.dirty` at `runtime/src/serve/engine.rs:651`
   represent `Fresh`, `Prefilling`, `Verifying`, `PendingCommit`, `Dirty`, and
   `Released`.
 - **Transitions.** Chunk verify and commit are at
@@ -242,7 +243,7 @@ crate-internal APIs can still be misused by a future caller.
 ### SM14. Scheduler turn and deferred drain events
 
 - **Encoding and states.** `prefill_turn` and `queued_events` at
-  `runtime/src/serve/engine.rs:2083` encode `PrefillTurn`, `DecodeTurn`, and
+  `runtime/src/serve/engine.rs:2055` encode `PrefillTurn`, `DecodeTurn`, and
   whether a cancel drain has deferred events.
 - **Transitions.** Prefill selects and clears the turn at line 2431. Decode
   restores prefill preference at lines 2479 and 2483. Cancel queues drained
@@ -257,7 +258,7 @@ crate-internal APIs can still be misused by a future caller.
 ### SM15. MTP round-timing gap lifecycle
 
 - **Encoding and states.** `MtpRoundTiming.last_round_end` at
-  `runtime/src/serve/engine.rs:1304` represents `NoLiveRound` and
+  `runtime/src/serve/engine.rs:1276` represents `NoLiveRound` and
   `Live(last_round_end)`. Interval counters are independent measurements.
 - **Transitions.** Round start accounts a gap at line 1354. Round end records
   the instant at lines 1361 and 1380. `batch_drained` clears it at line 1405.
@@ -358,7 +359,7 @@ crate-internal APIs can still be misused by a future caller.
 - **Reachable illegal states.** None found.
 - **Hot path.** Every detok batch. Leave unchanged.
 
-### SM22. Frontend runtime delivery lifecycle
+### SM22. Frontend runtime delivery lifecycle (removed)
 
 - **Encoding and states.** `Delivery::Running { started } | Cancelling` plus
   active-map removal and `worker_alive` at `runtime/src/runtime.rs:9` closely
@@ -385,7 +386,7 @@ crate-internal APIs can still be misused by a future caller.
 - **Reachable illegal states.** None found.
 - **Hot path.** Per SSE frame, not per executor token. Leave unchanged.
 
-### SM24. Bend admission and reservation accounting
+### SM24. Bend admission and reservation accounting (removed)
 
 - **Encoding and states.** `Usage { admitted, reserved }`, `ReferencePolicy`,
   and `BendPolicy` represent the current reservation totals. There is no hidden

@@ -13,19 +13,21 @@ use std::sync::{Arc, mpsc};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 
+use sm80_runtime::chat_server::{
+    chunk_json, error_response, finish_reason, flag_number, flag_value, indexed_tool_calls, json_response,
+    models_json, or_exit, serve_connections, tool_calls_json,
+};
 use sm80_runtime::cuda::Context;
 use sm80_runtime::qwen38_27b::{
     DFlash2Config, GenerateRequest, GenerateStats, Qwen38Config, Qwen38Engine, Qwen38EngineConfig,
     Qwen38Tokenizer, resolve_thinking_mode,
 };
+use sm80_runtime::serve::openai::{sse_done, sse_event};
 use sm80_runtime::serve::tool_calls::ToolCall;
 
 const USAGE: &str = "\
@@ -103,56 +105,30 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--listen" => {
-                let v = it.next().ok_or("missing value for --listen")?;
+                let v = flag_value(&mut it, &flag)?;
                 args.listen = v
                     .parse()
                     .map_err(|e| format!("invalid --listen `{v}`: {e}"))?;
             }
-            "--model" => args.model_name = it.next().ok_or("missing value for --model")?,
-            "--model-dir" => {
-                args.model_dir = PathBuf::from(it.next().ok_or("missing value for --model-dir")?);
-            }
-            "--dflash2-dir" => {
-                args.dflash2_dir =
-                    Some(PathBuf::from(it.next().ok_or("missing value for --dflash2-dir")?));
-            }
-            "--kernels" => {
-                args.kernels_dir = PathBuf::from(it.next().ok_or("missing value for --kernels")?);
-            }
-            "--marlin-dense-dir" => {
-                args.marlin_dense_dir = Some(PathBuf::from(
-                    it.next().ok_or("missing value for --marlin-dense-dir")?,
-                ));
-            }
-            "--marlin-moe-dir" => {
-                args.marlin_moe_dir = Some(PathBuf::from(
-                    it.next().ok_or("missing value for --marlin-moe-dir")?,
-                ));
-            }
+            "--model" => args.model_name = flag_value(&mut it, &flag)?,
+            "--model-dir" => args.model_dir = PathBuf::from(flag_value(&mut it, &flag)?),
+            "--dflash2-dir" => args.dflash2_dir = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
+            "--kernels" => args.kernels_dir = PathBuf::from(flag_value(&mut it, &flag)?),
+            "--marlin-dense-dir" => args.marlin_dense_dir = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
+            "--marlin-moe-dir" => args.marlin_moe_dir = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
             "--marlin-moe-fast-dir" => {
-                args.marlin_moe_fast_dir = Some(PathBuf::from(
-                    it.next().ok_or("missing value for --marlin-moe-fast-dir")?,
-                ));
+                args.marlin_moe_fast_dir = Some(PathBuf::from(flag_value(&mut it, &flag)?));
             }
-            "--cublaslt" => {
-                args.cublaslt = Some(PathBuf::from(it.next().ok_or("missing value for --cublaslt")?));
-            }
-            "--device" => {
-                let v = it.next().ok_or("missing value for --device")?;
-                args.device = v.parse().map_err(|e| format!("invalid --device: {e}"))?;
-            }
+            "--cublaslt" => args.cublaslt = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
+            "--device" => args.device = flag_number(&mut it, &flag)?,
             "--max-context" => {
-                let v = it.next().ok_or("missing value for --max-context")?;
-                args.max_context = v.parse().map_err(|e| format!("invalid --max-context: {e}"))?;
+                args.max_context = flag_number(&mut it, &flag)?;
                 if args.max_context == 0 {
                     return Err("--max-context must be >= 1".to_owned());
                 }
             }
             "--thinking-answer-reserve" => {
-                let v = it.next().ok_or("missing value for --thinking-answer-reserve")?;
-                let n: usize = v
-                    .parse()
-                    .map_err(|e| format!("invalid --thinking-answer-reserve: {e}"))?;
+                let n: usize = flag_number(&mut it, &flag)?;
                 if n == 0 {
                     return Err("--thinking-answer-reserve must be >= 1".to_owned());
                 }
@@ -220,6 +196,10 @@ fn default_min_p() -> f32 {
     0.0
 }
 
+fn call_id(n: usize) -> String {
+    format!("call_{n:05}")
+}
+
 fn build_sse_response(
     model_name: &str,
     reasoning: &str,
@@ -230,78 +210,21 @@ fn build_sse_response(
     timings: &Value,
 ) -> String {
     let mut sse = String::new();
+    let mut push = |delta: Value| sse.push_str(&sse_event(&chunk_json(model_name, delta, None)));
     if !reasoning.is_empty() {
-        let chunk = json!({
-            "object": "chat.completion.chunk",
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "delta": {"role": "assistant", "reasoning_content": reasoning},
-                "finish_reason": Value::Null
-            }]
-        });
-        sse.push_str(&format!("data: {chunk}\n\n"));
+        push(json!({"role": "assistant", "reasoning_content": reasoning}));
     }
     if !content.is_empty() {
-        let chunk = json!({
-            "object": "chat.completion.chunk",
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "delta": {"role": "assistant", "content": content},
-                "finish_reason": Value::Null
-            }]
-        });
-        sse.push_str(&format!("data: {chunk}\n\n"));
+        push(json!({"role": "assistant", "content": content}));
     }
     if !tool_calls.is_empty() {
-        let tc_deltas: Vec<Value> = tool_calls
-            .iter()
-            .enumerate()
-            .map(|(idx, tc)| {
-                json!({
-                    "index": idx,
-                    "id": format!("call_{:05}", idx + 1),
-                    "type": "function",
-                    "function": {
-                        "name": tc.name,
-                        "arguments": tc.arguments
-                    }
-                })
-            })
-            .collect();
-        let chunk = json!({
-            "object": "chat.completion.chunk",
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "delta": {"role": "assistant", "tool_calls": tc_deltas},
-                "finish_reason": Value::Null
-            }]
-        });
-        sse.push_str(&format!("data: {chunk}\n\n"));
+        let calls = indexed_tool_calls(tool_calls_json(tool_calls, call_id));
+        push(json!({"role": "assistant", "tool_calls": calls}));
     }
-    let final_chunk = json!({
-        "object": "chat.completion.chunk",
-        "model": model_name,
-        "choices": [{
-            "index": 0,
-            "delta": {},
-            "finish_reason": finish_reason
-        }],
-        "usage": usage,
-        "timings": timings
-    });
-    sse.push_str(&format!("data: {final_chunk}\n\ndata: [DONE]\n\n"));
-    sse
-}
-
-fn json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body.to_string())))
-        .unwrap()
+    let mut last = chunk_json(model_name, json!({}), Some(finish_reason));
+    last["usage"] = usage.clone();
+    last["timings"] = timings.clone();
+    sse + &sse_event(&last) + sse_done()
 }
 
 type WorkerReply = Result<(Vec<i32>, GenerateStats), String>;
@@ -371,33 +294,20 @@ async fn handle_request(
     if method == Method::GET && path == "/v1/models" {
         return Ok(json_response(
             StatusCode::OK,
-            json!({
-                "object": "list",
-                "data": [{
-                    "id": state.model_name,
-                    "object": "model",
-                    "owned_by": "sm80-qwen38-27b-serve"
-                }]
-            }),
+            models_json(&state.model_name, "sm80-qwen38-27b-serve"),
         ));
     }
     if method == Method::POST && path == "/v1/chat/completions" {
         let body_bytes = match req.into_body().collect().await {
             Ok(b) => b.to_bytes(),
             Err(e) => {
-                return Ok(json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": format!("read body: {e}")}),
-                ));
+                return Ok(error_response(StatusCode::BAD_REQUEST, &format!("read body: {e}")));
             }
         };
         let chat_req: OpenAiChatRequest = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(e) => {
-                return Ok(json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": format!("invalid json: {e}")}),
-                ));
+                return Ok(error_response(StatusCode::BAD_REQUEST, &format!("invalid json: {e}")));
             }
         };
         let (enable_thinking, effort) = match resolve_thinking_mode(
@@ -405,7 +315,7 @@ async fn handle_request(
             chat_req.reasoning_effort.as_deref(),
         ) {
             Ok(v) => v,
-            Err(err) => return Ok(json_response(StatusCode::BAD_REQUEST, json!({"error": err}))),
+            Err(err) => return Ok(error_response(StatusCode::BAD_REQUEST, &err)),
         };
 
         let mut extra_kwargs = chat_req.chat_template_kwargs.clone().unwrap_or_default();
@@ -423,7 +333,7 @@ async fn handle_request(
             Some(&extra_kwargs),
         ) {
             Ok(v) => v,
-            Err(err) => return Ok(json_response(StatusCode::BAD_REQUEST, json!({"error": err}))),
+            Err(err) => return Ok(error_response(StatusCode::BAD_REQUEST, &err)),
         };
 
         let max_tokens = chat_req
@@ -459,15 +369,11 @@ async fn handle_request(
             })
             .is_err()
         {
-            return Ok(json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": "engine worker unavailable"}),
-            ));
+            return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE, "engine worker unavailable"));
         }
-        let result = match reply_rx.await {
-            Ok(r) => r,
-            Err(_) => Err("engine worker dropped request".to_owned()),
-        };
+        let result = reply_rx
+            .await
+            .unwrap_or_else(|_| Err("engine worker dropped request".to_owned()));
 
         match result {
             Ok((ids, stats)) => {
@@ -478,17 +384,10 @@ async fn handle_request(
                 ) {
                     Ok(p) => p,
                     Err(err) => {
-                        return Ok(json_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            json!({"error": err}),
-                        ));
+                        return Ok(error_response(StatusCode::INTERNAL_SERVER_ERROR, &err));
                     }
                 };
-                let finish_reason = if !parsed.tool_calls.is_empty() && stats.finish_reason != "length" {
-                    "tool_calls"
-                } else {
-                    stats.finish_reason.as_str()
-                };
+                let reason = finish_reason(&parsed.tool_calls, &stats.finish_reason);
                 let usage = json!({
                     "prompt_tokens": stats.prompt_tokens,
                     "completion_tokens": stats.generated_tokens,
@@ -511,7 +410,7 @@ async fn handle_request(
                         &parsed.reasoning_content,
                         &parsed.content,
                         &parsed.tool_calls,
-                        finish_reason,
+                        reason,
                         &usage,
                         &timings,
                     );
@@ -528,22 +427,7 @@ async fn handle_request(
                     "content": parsed.content
                 });
                 if !parsed.tool_calls.is_empty() {
-                    let tc_json: Vec<Value> = parsed
-                        .tool_calls
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, tc)| {
-                            json!({
-                                "id": format!("call_{:05}", idx + 1),
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": tc.arguments
-                                }
-                            })
-                        })
-                        .collect();
-                    msg_obj["tool_calls"] = Value::Array(tc_json);
+                    msg_obj["tool_calls"] = json!(tool_calls_json(&parsed.tool_calls, call_id));
                 }
 
                 return Ok(json_response(
@@ -554,7 +438,7 @@ async fn handle_request(
                         "choices": [{
                             "index": 0,
                             "message": msg_obj,
-                            "finish_reason": finish_reason
+                            "finish_reason": reason
                         }],
                         "usage": usage,
                         "timings": timings
@@ -562,18 +446,12 @@ async fn handle_request(
                 ));
             }
             Err(err) => {
-                return Ok(json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": err}),
-                ));
+                return Ok(error_response(StatusCode::INTERNAL_SERVER_ERROR, &err));
             }
         }
     }
 
-    Ok(json_response(
-        StatusCode::NOT_FOUND,
-        json!({"error": "not found"}),
-    ))
+    Ok(error_response(StatusCode::NOT_FOUND, "not found"))
 }
 
 #[tokio::main]
@@ -612,10 +490,7 @@ async fn main() {
     let dflash2_cfg = match &effective_dflash2_dir {
         Some(dir) => match DFlash2Config::from_dir(dir) {
             Ok(df) => {
-                if let Err(e) = df.validate_against(&cfg) {
-                    eprintln!("dflash2 config error: {e}");
-                    std::process::exit(1);
-                }
+                or_exit(df.validate_against(&cfg).map_err(|e| format!("dflash2 config error: {e}")));
                 Some(df)
             }
             Err(e) => {
@@ -678,13 +553,10 @@ async fn main() {
         return;
     }
 
-    let tokenizer = match Qwen38Tokenizer::from_dir(&args.model_dir, &cfg.eos_token_ids) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("tokenizer error: {e}");
-            std::process::exit(1);
-        }
-    };
+    let tokenizer = or_exit(
+        Qwen38Tokenizer::from_dir(&args.model_dir, &cfg.eos_token_ids)
+            .map_err(|e| format!("tokenizer error: {e}")),
+    );
 
     let ecfg = Qwen38EngineConfig {
         model_dir: args.model_dir,
@@ -735,23 +607,17 @@ async fn main() {
                 dflash2_marlin_u4_enabled: engine.has_dflash2_marlin_u4(),
             }));
             while let Ok(job) = worker_rx.recv() {
-                let res = engine.generate(&job.req, |_| {});
+                let res = engine.generate(&job.req);
                 let _ = job.reply.send(res);
             }
         })
         .expect("spawn qwen38-27b gpu worker");
 
-    let ready = match ready_rx.recv() {
-        Ok(Ok(info)) => info,
-        Ok(Err(e)) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-        Err(_) => {
-            eprintln!("engine worker exited during startup");
-            std::process::exit(1);
-        }
-    };
+    let ready = or_exit(
+        ready_rx
+            .recv()
+            .unwrap_or_else(|_| Err("engine worker exited during startup".to_owned())),
+    );
 
     eprintln!(
         "sm80-qwen38-27b-serve ready in {:.2}s on GPU {} (max_ctx={}, dflash2={}, dflash2_marlin_u4={}, marlin_dense={}, marlin_nvfp4={}, dual_scale={}, fused_swiglu={}, cuda_graphs={}, measured_vram={:.2} GiB, est_vram={:.2} GiB) listening on {}",
@@ -791,20 +657,7 @@ async fn main() {
     let listener = TcpListener::bind(args.listen)
         .await
         .expect("bind listen address");
-    loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let _ = stream.set_nodelay(true);
-        let st = Arc::clone(&state);
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let _ = http1::Builder::new()
-                .serve_connection(io, service_fn(move |req| handle_request(req, Arc::clone(&st))))
-                .await;
-        });
-    }
+    serve_connections(listener, move |req| handle_request(req, Arc::clone(&state))).await;
 }
 
 #[cfg(test)]

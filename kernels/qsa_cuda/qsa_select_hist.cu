@@ -70,6 +70,35 @@ __device__ __forceinline__ void bitonic_sort_u32(uint32_t* arr, int n, int tid) 
     }
 }
 
+// Warp 0 turns the per-warp totals into exclusive offsets, and stores their sum when TOTAL is set.
+template <bool TOTAL>
+__device__ __forceinline__ void scan_warp_totals(
+    int warp,
+    int lane,
+    const uint32_t* warp_totals,
+    uint32_t* warp_offsets,
+    uint32_t* s_total
+) {
+    if (warp == 0) {
+        uint32_t v = (lane < NUM_WARPS) ? warp_totals[lane] : 0u;
+        uint32_t incl = v;
+        #pragma unroll
+        for (int offset = 1; offset < NUM_WARPS; offset <<= 1) {
+            uint32_t up = __shfl_up_sync(0xffffffffu, incl, offset);
+            if (lane >= offset) {
+                incl += up;
+            }
+        }
+        if (lane < NUM_WARPS) {
+            warp_offsets[lane] = incl - v;
+            if (TOTAL && lane == NUM_WARPS - 1) {
+                *s_total = incl;
+            }
+        }
+    }
+    __syncthreads();
+}
+
 // Block-wide exclusive prefix sum of a boolean predicate `pred` across 512 threads.
 // Returns (exclusive_pos, total_count_in_block).
 __device__ __forceinline__ void block_ballot_scan(
@@ -89,24 +118,7 @@ __device__ __forceinline__ void block_ballot_scan(
         warp_totals[warp] = warp_cnt;
     }
     __syncthreads();
-    if (warp == 0) {
-        uint32_t v = (lane < NUM_WARPS) ? warp_totals[lane] : 0u;
-        uint32_t incl = v;
-        #pragma unroll
-        for (int offset = 1; offset < NUM_WARPS; offset <<= 1) {
-            uint32_t up = __shfl_up_sync(0xffffffffu, incl, offset);
-            if (lane >= offset) {
-                incl += up;
-            }
-        }
-        if (lane < NUM_WARPS) {
-            warp_offsets[lane] = incl - v;
-            if (lane == NUM_WARPS - 1) {
-                *s_total = incl;
-            }
-        }
-    }
-    __syncthreads();
+    scan_warp_totals<true>(warp, lane, warp_totals, warp_offsets, s_total);
     out_pos = warp_offsets[warp] + lane_excl;
     out_total = *s_total;
 }
@@ -114,6 +126,7 @@ __device__ __forceinline__ void block_ballot_scan(
 // Block-wide exclusive prefix sum of a per-thread uint32_t count (0..4) across 512 threads.
 // Used by vectorized float4 compaction loops to emit up to 4 surviving candidates per thread
 // in strictly ascending index order with 4x fewer barriers than scalar ballot scans.
+template <bool TOTAL = true>
 __device__ __forceinline__ void block_u32_scan(
     uint32_t val,
     int warp,
@@ -136,26 +149,11 @@ __device__ __forceinline__ void block_u32_scan(
         warp_totals[warp] = warp_incl;
     }
     __syncthreads();
-    if (warp == 0) {
-        uint32_t v = (lane < NUM_WARPS) ? warp_totals[lane] : 0u;
-        uint32_t incl = v;
-        #pragma unroll
-        for (int offset = 1; offset < NUM_WARPS; offset <<= 1) {
-            uint32_t up = __shfl_up_sync(0xffffffffu, incl, offset);
-            if (lane >= offset) {
-                incl += up;
-            }
-        }
-        if (lane < NUM_WARPS) {
-            warp_offsets[lane] = incl - v;
-            if (lane == NUM_WARPS - 1) {
-                *s_total = incl;
-            }
-        }
-    }
-    __syncthreads();
+    scan_warp_totals<TOTAL>(warp, lane, warp_totals, warp_offsets, s_total);
     out_pos = warp_offsets[warp] + (warp_incl - val);
-    out_total = *s_total;
+    if constexpr (TOTAL) {
+        out_total = *s_total;
+    }
 }
 
 // Descending prefix sum over `hist[0..BINS-1]` (BINS must be a multiple of 512)
@@ -181,34 +179,9 @@ __device__ __forceinline__ void find_descending_bin(
         uint32_t bin = (BINS - 1) - (tid * PER_THREAD + k);
         my_sum += hist[bin];
     }
-    uint32_t warp_incl = my_sum;
-    #pragma unroll
-    for (int offset = 1; offset < 32; offset <<= 1) {
-        uint32_t up = __shfl_up_sync(0xffffffffu, warp_incl, offset);
-        if (lane >= offset) {
-            warp_incl += up;
-        }
-    }
-    if (lane == 31) {
-        warp_totals[warp] = warp_incl;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        uint32_t v = (lane < NUM_WARPS) ? warp_totals[lane] : 0u;
-        uint32_t incl = v;
-        #pragma unroll
-        for (int offset = 1; offset < NUM_WARPS; offset <<= 1) {
-            uint32_t up = __shfl_up_sync(0xffffffffu, incl, offset);
-            if (lane >= offset) {
-                incl += up;
-            }
-        }
-        if (lane < NUM_WARPS) {
-            warp_offsets[lane] = incl - v;
-        }
-    }
-    __syncthreads();
-    uint32_t excl = warp_offsets[warp] + (warp_incl - my_sum);
+    uint32_t excl = 0u;
+    uint32_t total = 0u;
+    block_u32_scan<false>(my_sum, warp, lane, warp_totals, warp_offsets, nullptr, excl, total);
     uint32_t incl = excl + my_sum;
     if (excl < target && incl >= target) {
         uint32_t acc = excl;
@@ -225,6 +198,176 @@ __device__ __forceinline__ void find_descending_bin(
         }
     }
     __syncthreads();
+}
+
+// Walks `count` keys in ascending block order and writes the tokens of the first 512 blocks whose
+// key is above the threshold, or equal to it while ties are still needed (128-bit int4 stores).
+template <typename Index, typename KeyAt, typename BlockAt>
+__device__ __forceinline__ void emit_ascending(
+    Index count,
+    KeyAt key_at,
+    BlockAt block_at,
+    uint32_t threshold,
+    uint32_t ties_needed,
+    int tid,
+    int warp,
+    int lane,
+    uint32_t* warp_totals,
+    uint32_t* warp_offsets,
+    uint32_t* s_total,
+    int* __restrict__ output
+) {
+    uint32_t emitted = 0u;
+    uint32_t ties_seen = 0u;
+    int4* __restrict__ output_i4 = reinterpret_cast<int4*>(output);
+    for (Index base = 0; base < count; base += BLOCK_THREADS) {
+        Index i = base + static_cast<Index>(tid);
+        bool valid = i < count;
+        uint32_t k = valid ? key_at(i) : 0u;
+        bool is_gt = valid && (k > threshold);
+        bool is_eq = valid && (k == threshold);
+
+        uint32_t eq_pos = 0u;
+        uint32_t eq_cnt = 0u;
+        block_ballot_scan(
+            is_eq, warp, lane, warp_totals, warp_offsets, s_total, eq_pos, eq_cnt
+        );
+        bool take = is_gt || (is_eq && (ties_seen + eq_pos) < ties_needed);
+        ties_seen += eq_cnt;
+
+        uint32_t dest_pos = 0u;
+        uint32_t take_cnt = 0u;
+        block_ballot_scan(
+            take, warp, lane, warp_totals, warp_offsets, s_total, dest_pos, take_cnt
+        );
+        uint32_t dest = emitted + dest_pos;
+        if (take && dest < static_cast<uint32_t>(BLOCK_TOPK)) {
+            int tok = block_at(i) * RATIO;
+            output_i4[dest] = make_int4(tok, tok + 1, tok + 2, tok + 3);
+        }
+        emitted += take_cnt;
+        if (emitted >= static_cast<uint32_t>(BLOCK_TOPK)) {
+            break;
+        }
+    }
+}
+
+// Every visible block fits: tokens 0..position, -1 padding and the valid count.
+__device__ __forceinline__ void emit_every_token(int* __restrict__ output, int position, int tid) {
+    const int count = position + 1;
+    for (int col = tid; col < WIDTH; col += BLOCK_THREADS) {
+        output[col] = (col < count) ? col : -1;
+    }
+    if (tid == 0) {
+        output[WIDTH] = count;
+    }
+}
+
+// Open-group causal tail + -1 padding + valid count.
+__device__ __forceinline__ void emit_open_tail(
+    int* __restrict__ output, int position, int visible, int tid
+) {
+    const int tail_start = visible * RATIO;
+    const int count = BLOCK_TOPK * RATIO + (position + 1) - tail_start;
+    if (tid < RATIO) {
+        const int col = BLOCK_TOPK * RATIO + tid;
+        if (col < WIDTH) {
+            output[col] = (col < count) ? (tail_start + tid) : -1;
+        }
+    }
+    if (tid == 0) {
+        output[WIDTH] = count;
+    }
+}
+
+// Extends the 12-bit bucket b1 to the exact 32-bit cutoff with two 10-bit histogram passes in shared
+// memory. `for_each_key(f)` calls f on every key this thread owns.
+template <typename ForEachKey>
+__device__ __forceinline__ void refine_threshold(
+    ForEachKey for_each_key,
+    uint32_t b1,
+    uint32_t greater_b1,
+    uint32_t* hist,
+    int tid,
+    int warp,
+    int lane,
+    uint32_t* warp_totals,
+    uint32_t* warp_offsets,
+    uint32_t* s_found_bin,
+    uint32_t* s_found_greater,
+    uint32_t& threshold,
+    uint32_t& ties_needed
+) {
+    auto clear_hist = [&] {
+        for (int i = tid; i < HIST10_BINS; i += BLOCK_THREADS) {
+            hist[i] = 0u;
+        }
+        __syncthreads();
+    };
+    auto find_bin = [&](uint32_t greater) {
+        __syncthreads();
+        find_descending_bin<HIST10_BINS>(
+            hist,
+            static_cast<uint32_t>(BLOCK_TOPK) - greater,
+            tid,
+            warp,
+            lane,
+            warp_totals,
+            warp_offsets,
+            s_found_bin,
+            s_found_greater
+        );
+    };
+    // Bits [19..10] within bucket b1.
+    clear_hist();
+    for_each_key([&](uint32_t k) {
+        if ((k >> 20) == b1) atomicAdd(&hist[(k >> 10) & 0x3FFu], 1u);
+    });
+    find_bin(greater_b1);
+    const uint32_t b2 = *s_found_bin;
+    const uint32_t greater_12 = greater_b1 + *s_found_greater;
+
+    // Bits [9..0] within (b1, b2).
+    clear_hist();
+    const uint32_t prefix22 = (b1 << 10) | b2;
+    for_each_key([&](uint32_t k) {
+        if ((k >> 10) == prefix22) atomicAdd(&hist[k & 0x3FFu], 1u);
+    });
+    find_bin(greater_12);
+    const uint32_t b3 = *s_found_bin;
+    const uint32_t greater_all = greater_12 + *s_found_greater;
+    threshold = (b1 << 20) | (b2 << 10) | b3;
+    ties_needed = static_cast<uint32_t>(BLOCK_TOPK) - greater_all;
+}
+
+// Calls f(key) for the scores[0, count) this thread owns, four per load in the first `vec_count`
+// float4s when they are 16-byte aligned.
+template <typename F>
+__device__ __forceinline__ void for_each_score_key(
+    const float* __restrict__ scores, int count, bool f4_aligned, int vec_count, int tid, F f
+) {
+    if (f4_aligned) {
+        const float4* __restrict__ scores_f4 = reinterpret_cast<const float4*>(scores);
+        for (int v = tid; v < vec_count; v += BLOCK_THREADS) {
+            float4 vals = scores_f4[v];
+            uint32_t k0 = ordered_key(vals.x);
+            uint32_t k1 = ordered_key(vals.y);
+            uint32_t k2 = ordered_key(vals.z);
+            uint32_t k3 = ordered_key(vals.w);
+            f(k0);
+            f(k1);
+            f(k2);
+            f(k3);
+        }
+        const int tail_idx = (vec_count << 2) + tid;
+        if (tail_idx < count) {
+            f(ordered_key(scores[tail_idx]));
+        }
+    } else {
+        for (int idx = tid; idx < count; idx += BLOCK_THREADS) {
+            f(ordered_key(scores[idx]));
+        }
+    }
 }
 
 }  // namespace
@@ -256,13 +399,7 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void qsa_select_hist_c
 
     // Fast path: every visible block fits inside the 512-block budget.
     if (visible <= BLOCK_TOPK) {
-        const int count = position + 1;
-        for (int col = tid; col < WIDTH; col += BLOCK_THREADS) {
-            output[col] = (col < count) ? col : -1;
-        }
-        if (tid == 0) {
-            output[WIDTH] = count;
-        }
+        emit_every_token(output, position, tid);
         return;
     }
 
@@ -420,234 +557,45 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void qsa_select_hist_c
         }
         __syncthreads();
 
-        // Smem 10-bit histogram on bits [19..10] within bucket b1.
-        for (int i = tid; i < HIST10_BINS; i += BLOCK_THREADS) {
-            hist[i] = 0u;
-        }
-        __syncthreads();
-        for (uint32_t i = static_cast<uint32_t>(tid); i < written; i += BLOCK_THREADS) {
-            uint32_t k = cand_keys[i];
-            if ((k >> 20) == b1) {
-                atomicAdd(&hist[(k >> 10) & 0x3FFu], 1u);
-            }
-        }
-        __syncthreads();
-        find_descending_bin<HIST10_BINS>(
-            hist,
-            static_cast<uint32_t>(BLOCK_TOPK) - greater_b1,
-            tid,
-            warp,
-            lane,
-            warp_totals,
-            warp_offsets,
-            &s_found_bin,
-            &s_found_greater
+        refine_threshold(
+            [&](auto f) {
+                for (uint32_t i = static_cast<uint32_t>(tid); i < written; i += BLOCK_THREADS) {
+                    f(cand_keys[i]);
+                }
+            },
+            b1, greater_b1, hist, tid, warp, lane, warp_totals, warp_offsets,
+            &s_found_bin, &s_found_greater, threshold, ties_needed
         );
-        const uint32_t b2 = s_found_bin;
-        const uint32_t greater_12 = greater_b1 + s_found_greater;
-
-        // Smem 10-bit histogram on bits [9..0] within (b1, b2).
-        for (int i = tid; i < HIST10_BINS; i += BLOCK_THREADS) {
-            hist[i] = 0u;
-        }
-        __syncthreads();
-        const uint32_t prefix22 = (b1 << 10) | b2;
-        for (uint32_t i = static_cast<uint32_t>(tid); i < written; i += BLOCK_THREADS) {
-            uint32_t k = cand_keys[i];
-            if ((k >> 10) == prefix22) {
-                atomicAdd(&hist[k & 0x3FFu], 1u);
-            }
-        }
-        __syncthreads();
-        find_descending_bin<HIST10_BINS>(
-            hist,
-            static_cast<uint32_t>(BLOCK_TOPK) - greater_12,
-            tid,
-            warp,
-            lane,
-            warp_totals,
-            warp_offsets,
-            &s_found_bin,
-            &s_found_greater
-        );
-        const uint32_t b3 = s_found_bin;
-        const uint32_t greater_all = greater_12 + s_found_greater;
-        threshold = (b1 << 20) | (b2 << 10) | b3;
-        ties_needed = static_cast<uint32_t>(BLOCK_TOPK) - greater_all;
 
         // Emit directly from strictly-ascending smem candidates (128-bit int4 stores).
-        uint32_t emitted = 0u;
-        uint32_t ties_seen = 0u;
-        int4* __restrict__ output_i4 = reinterpret_cast<int4*>(output);
-        for (uint32_t base = 0u; base < written; base += BLOCK_THREADS) {
-            uint32_t i = base + static_cast<uint32_t>(tid);
-            bool valid = i < written;
-            uint32_t k = valid ? cand_keys[i] : 0u;
-            bool is_gt = valid && (k > threshold);
-            bool is_eq = valid && (k == threshold);
-
-            uint32_t eq_pos = 0u;
-            uint32_t eq_cnt = 0u;
-            block_ballot_scan(
-                is_eq, warp, lane, warp_totals, warp_offsets, &s_total, eq_pos, eq_cnt
-            );
-            bool take = is_gt || (is_eq && (ties_seen + eq_pos) < ties_needed);
-            ties_seen += eq_cnt;
-
-            uint32_t dest_pos = 0u;
-            uint32_t take_cnt = 0u;
-            block_ballot_scan(
-                take, warp, lane, warp_totals, warp_offsets, &s_total, dest_pos, take_cnt
-            );
-            uint32_t dest = emitted + dest_pos;
-            if (take && dest < static_cast<uint32_t>(BLOCK_TOPK)) {
-                int tok = cand_idx[i] * RATIO;
-                output_i4[dest] = make_int4(tok, tok + 1, tok + 2, tok + 3);
-            }
-            emitted += take_cnt;
-            if (emitted >= static_cast<uint32_t>(BLOCK_TOPK)) {
-                break;
-            }
-        }
+        emit_ascending(
+            written,
+            [&](uint32_t i) { return cand_keys[i]; },
+            [&](uint32_t i) { return cand_idx[i]; },
+            threshold, ties_needed, tid, warp, lane, warp_totals, warp_offsets, &s_total, output
+        );
     } else {
         // ---------------------------------------------------------------------
         // Exact fallback for massive ties (> 3840 blocks in bucket b1):
         // two 10-bit global histogram passes + one ascending emit pass (4 total).
         // ---------------------------------------------------------------------
-        for (int i = tid; i < HIST10_BINS; i += BLOCK_THREADS) {
-            hist[i] = 0u;
-        }
-        __syncthreads();
-        if (f4_aligned) {
-            for (int v = tid; v < vec_count; v += BLOCK_THREADS) {
-                float4 vals = row_scores_f4[v];
-                uint32_t k0 = ordered_key(vals.x);
-                uint32_t k1 = ordered_key(vals.y);
-                uint32_t k2 = ordered_key(vals.z);
-                uint32_t k3 = ordered_key(vals.w);
-                if ((k0 >> 20) == b1) atomicAdd(&hist[(k0 >> 10) & 0x3FFu], 1u);
-                if ((k1 >> 20) == b1) atomicAdd(&hist[(k1 >> 10) & 0x3FFu], 1u);
-                if ((k2 >> 20) == b1) atomicAdd(&hist[(k2 >> 10) & 0x3FFu], 1u);
-                if ((k3 >> 20) == b1) atomicAdd(&hist[(k3 >> 10) & 0x3FFu], 1u);
-            }
-            const int tail_idx = (vec_count << 2) + tid;
-            if (tail_idx < visible) {
-                uint32_t k = ordered_key(row_scores[tail_idx]);
-                if ((k >> 20) == b1) atomicAdd(&hist[(k >> 10) & 0x3FFu], 1u);
-            }
-        } else {
-            for (int idx = tid; idx < visible; idx += BLOCK_THREADS) {
-                uint32_t k = ordered_key(row_scores[idx]);
-                if ((k >> 20) == b1) atomicAdd(&hist[(k >> 10) & 0x3FFu], 1u);
-            }
-        }
-        __syncthreads();
-        find_descending_bin<HIST10_BINS>(
-            hist,
-            static_cast<uint32_t>(BLOCK_TOPK) - greater_b1,
-            tid,
-            warp,
-            lane,
-            warp_totals,
-            warp_offsets,
-            &s_found_bin,
-            &s_found_greater
+        refine_threshold(
+            [&](auto f) {
+                for_each_score_key(row_scores, visible, f4_aligned, vec_count, tid, f);
+            },
+            b1, greater_b1, hist, tid, warp, lane, warp_totals, warp_offsets,
+            &s_found_bin, &s_found_greater, threshold, ties_needed
         );
-        const uint32_t b2 = s_found_bin;
-        const uint32_t greater_12 = greater_b1 + s_found_greater;
 
-        for (int i = tid; i < HIST10_BINS; i += BLOCK_THREADS) {
-            hist[i] = 0u;
-        }
-        __syncthreads();
-        const uint32_t prefix22 = (b1 << 10) | b2;
-        if (f4_aligned) {
-            for (int v = tid; v < vec_count; v += BLOCK_THREADS) {
-                float4 vals = row_scores_f4[v];
-                uint32_t k0 = ordered_key(vals.x);
-                uint32_t k1 = ordered_key(vals.y);
-                uint32_t k2 = ordered_key(vals.z);
-                uint32_t k3 = ordered_key(vals.w);
-                if ((k0 >> 10) == prefix22) atomicAdd(&hist[k0 & 0x3FFu], 1u);
-                if ((k1 >> 10) == prefix22) atomicAdd(&hist[k1 & 0x3FFu], 1u);
-                if ((k2 >> 10) == prefix22) atomicAdd(&hist[k2 & 0x3FFu], 1u);
-                if ((k3 >> 10) == prefix22) atomicAdd(&hist[k3 & 0x3FFu], 1u);
-            }
-            const int tail_idx = (vec_count << 2) + tid;
-            if (tail_idx < visible) {
-                uint32_t k = ordered_key(row_scores[tail_idx]);
-                if ((k >> 10) == prefix22) atomicAdd(&hist[k & 0x3FFu], 1u);
-            }
-        } else {
-            for (int idx = tid; idx < visible; idx += BLOCK_THREADS) {
-                uint32_t k = ordered_key(row_scores[idx]);
-                if ((k >> 10) == prefix22) atomicAdd(&hist[k & 0x3FFu], 1u);
-            }
-        }
-        __syncthreads();
-        find_descending_bin<HIST10_BINS>(
-            hist,
-            static_cast<uint32_t>(BLOCK_TOPK) - greater_12,
-            tid,
-            warp,
-            lane,
-            warp_totals,
-            warp_offsets,
-            &s_found_bin,
-            &s_found_greater
+        emit_ascending(
+            visible,
+            [&](int idx) { return ordered_key(row_scores[idx]); },
+            [](int idx) { return idx; },
+            threshold, ties_needed, tid, warp, lane, warp_totals, warp_offsets, &s_total, output
         );
-        const uint32_t b3 = s_found_bin;
-        const uint32_t greater_all = greater_12 + s_found_greater;
-        threshold = (b1 << 20) | (b2 << 10) | b3;
-        ties_needed = static_cast<uint32_t>(BLOCK_TOPK) - greater_all;
-
-        uint32_t emitted = 0u;
-        uint32_t ties_seen = 0u;
-        int4* __restrict__ output_i4 = reinterpret_cast<int4*>(output);
-        for (int base = 0; base < visible; base += BLOCK_THREADS) {
-            int idx = base + tid;
-            bool valid = idx < visible;
-            uint32_t k = valid ? ordered_key(row_scores[idx]) : 0u;
-            bool is_gt = valid && (k > threshold);
-            bool is_eq = valid && (k == threshold);
-
-            uint32_t eq_pos = 0u;
-            uint32_t eq_cnt = 0u;
-            block_ballot_scan(
-                is_eq, warp, lane, warp_totals, warp_offsets, &s_total, eq_pos, eq_cnt
-            );
-            bool take = is_gt || (is_eq && (ties_seen + eq_pos) < ties_needed);
-            ties_seen += eq_cnt;
-
-            uint32_t dest_pos = 0u;
-            uint32_t take_cnt = 0u;
-            block_ballot_scan(
-                take, warp, lane, warp_totals, warp_offsets, &s_total, dest_pos, take_cnt
-            );
-            uint32_t dest = emitted + dest_pos;
-            if (take && dest < static_cast<uint32_t>(BLOCK_TOPK)) {
-                int tok = idx * RATIO;
-                output_i4[dest] = make_int4(tok, tok + 1, tok + 2, tok + 3);
-            }
-            emitted += take_cnt;
-            if (emitted >= static_cast<uint32_t>(BLOCK_TOPK)) {
-                break;
-            }
-        }
     }
 
-    // Open-group causal tail + -1 padding + valid count.
-    const int tail_start = visible * RATIO;
-    const int count = BLOCK_TOPK * RATIO + (position + 1) - tail_start;
-    if (tid < RATIO) {
-        const int col = BLOCK_TOPK * RATIO + tid;
-        if (col < WIDTH) {
-            output[col] = (col < count) ? (tail_start + tid) : -1;
-        }
-    }
-    if (tid == 0) {
-        output[WIDTH] = count;
-    }
+    emit_open_tail(output, position, visible, tid);
 }
 
 // =============================================================================
@@ -990,13 +938,7 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void qsa_select_split_
 
     // Fast path: every visible block fits inside the 512-block budget.
     if (visible <= BLOCK_TOPK) {
-        const int count = position + 1;
-        for (int col = tid; col < WIDTH; col += BLOCK_THREADS) {
-            output[col] = (col < count) ? col : -1;
-        }
-        if (tid == 0) {
-            output[WIDTH] = count;
-        }
+        emit_every_token(output, position, tid);
         return;
     }
 
@@ -1016,61 +958,17 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void qsa_select_split_
             cand_keys[i] = g_keys[i];
             cand_idx[i] = g_idx[i];
         }
-        for (int i = tid; i < HIST10_BINS; i += BLOCK_THREADS) {
-            hist[i] = 0u;
-        }
-        __syncthreads();
-
-        // Smem 10-bit histogram on bits [19..10] within bucket b1.
-        for (uint32_t i = static_cast<uint32_t>(tid); i < written; i += BLOCK_THREADS) {
-            uint32_t k = cand_keys[i];
-            if ((k >> 20) == b1) {
-                atomicAdd(&hist[(k >> 10) & 0x3FFu], 1u);
-            }
-        }
-        __syncthreads();
-        find_descending_bin<HIST10_BINS>(
-            hist,
-            static_cast<uint32_t>(BLOCK_TOPK) - greater_b1,
-            tid,
-            warp,
-            lane,
-            warp_totals,
-            warp_offsets,
-            &s_found_bin,
-            &s_found_greater
+        uint32_t threshold = 0u;
+        uint32_t ties_needed = 0u;
+        refine_threshold(
+            [&](auto f) {
+                for (uint32_t i = static_cast<uint32_t>(tid); i < written; i += BLOCK_THREADS) {
+                    f(cand_keys[i]);
+                }
+            },
+            b1, greater_b1, hist, tid, warp, lane, warp_totals, warp_offsets,
+            &s_found_bin, &s_found_greater, threshold, ties_needed
         );
-        const uint32_t b2 = s_found_bin;
-        const uint32_t greater_12 = greater_b1 + s_found_greater;
-
-        // Smem 10-bit histogram on bits [9..0] within (b1, b2).
-        for (int i = tid; i < HIST10_BINS; i += BLOCK_THREADS) {
-            hist[i] = 0u;
-        }
-        __syncthreads();
-        const uint32_t prefix22 = (b1 << 10) | b2;
-        for (uint32_t i = static_cast<uint32_t>(tid); i < written; i += BLOCK_THREADS) {
-            uint32_t k = cand_keys[i];
-            if ((k >> 10) == prefix22) {
-                atomicAdd(&hist[k & 0x3FFu], 1u);
-            }
-        }
-        __syncthreads();
-        find_descending_bin<HIST10_BINS>(
-            hist,
-            static_cast<uint32_t>(BLOCK_TOPK) - greater_12,
-            tid,
-            warp,
-            lane,
-            warp_totals,
-            warp_offsets,
-            &s_found_bin,
-            &s_found_greater
-        );
-        const uint32_t b3 = s_found_bin;
-        const uint32_t greater_all = greater_12 + s_found_greater;
-        const uint32_t threshold = (b1 << 20) | (b2 << 10) | b3;
-        const uint32_t ties_needed = static_cast<uint32_t>(BLOCK_TOPK) - greater_all;
 
         // Step 1: Compact all strictly-greater candidates into win_idx[0..gt_cnt).
         uint32_t gt_cnt = 0u;
@@ -1141,140 +1039,24 @@ extern "C" __global__ __launch_bounds__(BLOCK_THREADS, 2) void qsa_select_split_
             scores_ptr + static_cast<size_t>(row) * static_cast<size_t>(scores_stride);
         const bool f4_aligned = (reinterpret_cast<uintptr_t>(row_scores) & 15u) == 0u;
         const int vec_count = f4_aligned ? (visible >> 2) : 0;
-        const float4* __restrict__ row_scores_f4 = reinterpret_cast<const float4*>(row_scores);
 
-        for (int i = tid; i < HIST10_BINS; i += BLOCK_THREADS) {
-            hist[i] = 0u;
-        }
-        __syncthreads();
-        if (f4_aligned) {
-            for (int v = tid; v < vec_count; v += BLOCK_THREADS) {
-                float4 vals = row_scores_f4[v];
-                uint32_t k0 = ordered_key(vals.x);
-                uint32_t k1 = ordered_key(vals.y);
-                uint32_t k2 = ordered_key(vals.z);
-                uint32_t k3 = ordered_key(vals.w);
-                if ((k0 >> 20) == b1) atomicAdd(&hist[(k0 >> 10) & 0x3FFu], 1u);
-                if ((k1 >> 20) == b1) atomicAdd(&hist[(k1 >> 10) & 0x3FFu], 1u);
-                if ((k2 >> 20) == b1) atomicAdd(&hist[(k2 >> 10) & 0x3FFu], 1u);
-                if ((k3 >> 20) == b1) atomicAdd(&hist[(k3 >> 10) & 0x3FFu], 1u);
-            }
-            const int tail_idx = (vec_count << 2) + tid;
-            if (tail_idx < visible) {
-                uint32_t k = ordered_key(row_scores[tail_idx]);
-                if ((k >> 20) == b1) atomicAdd(&hist[(k >> 10) & 0x3FFu], 1u);
-            }
-        } else {
-            for (int idx = tid; idx < visible; idx += BLOCK_THREADS) {
-                uint32_t k = ordered_key(row_scores[idx]);
-                if ((k >> 20) == b1) atomicAdd(&hist[(k >> 10) & 0x3FFu], 1u);
-            }
-        }
-        __syncthreads();
-        find_descending_bin<HIST10_BINS>(
-            hist,
-            static_cast<uint32_t>(BLOCK_TOPK) - greater_b1,
-            tid,
-            warp,
-            lane,
-            warp_totals,
-            warp_offsets,
-            &s_found_bin,
-            &s_found_greater
+        uint32_t threshold = 0u;
+        uint32_t ties_needed = 0u;
+        refine_threshold(
+            [&](auto f) {
+                for_each_score_key(row_scores, visible, f4_aligned, vec_count, tid, f);
+            },
+            b1, greater_b1, hist, tid, warp, lane, warp_totals, warp_offsets,
+            &s_found_bin, &s_found_greater, threshold, ties_needed
         );
-        const uint32_t b2 = s_found_bin;
-        const uint32_t greater_12 = greater_b1 + s_found_greater;
 
-        for (int i = tid; i < HIST10_BINS; i += BLOCK_THREADS) {
-            hist[i] = 0u;
-        }
-        __syncthreads();
-        const uint32_t prefix22 = (b1 << 10) | b2;
-        if (f4_aligned) {
-            for (int v = tid; v < vec_count; v += BLOCK_THREADS) {
-                float4 vals = row_scores_f4[v];
-                uint32_t k0 = ordered_key(vals.x);
-                uint32_t k1 = ordered_key(vals.y);
-                uint32_t k2 = ordered_key(vals.z);
-                uint32_t k3 = ordered_key(vals.w);
-                if ((k0 >> 10) == prefix22) atomicAdd(&hist[k0 & 0x3FFu], 1u);
-                if ((k1 >> 10) == prefix22) atomicAdd(&hist[k1 & 0x3FFu], 1u);
-                if ((k2 >> 10) == prefix22) atomicAdd(&hist[k2 & 0x3FFu], 1u);
-                if ((k3 >> 10) == prefix22) atomicAdd(&hist[k3 & 0x3FFu], 1u);
-            }
-            const int tail_idx = (vec_count << 2) + tid;
-            if (tail_idx < visible) {
-                uint32_t k = ordered_key(row_scores[tail_idx]);
-                if ((k >> 10) == prefix22) atomicAdd(&hist[k & 0x3FFu], 1u);
-            }
-        } else {
-            for (int idx = tid; idx < visible; idx += BLOCK_THREADS) {
-                uint32_t k = ordered_key(row_scores[idx]);
-                if ((k >> 10) == prefix22) atomicAdd(&hist[k & 0x3FFu], 1u);
-            }
-        }
-        __syncthreads();
-        find_descending_bin<HIST10_BINS>(
-            hist,
-            static_cast<uint32_t>(BLOCK_TOPK) - greater_12,
-            tid,
-            warp,
-            lane,
-            warp_totals,
-            warp_offsets,
-            &s_found_bin,
-            &s_found_greater
+        emit_ascending(
+            visible,
+            [&](int idx) { return ordered_key(row_scores[idx]); },
+            [](int idx) { return idx; },
+            threshold, ties_needed, tid, warp, lane, warp_totals, warp_offsets, &s_total, output
         );
-        const uint32_t b3 = s_found_bin;
-        const uint32_t greater_all = greater_12 + s_found_greater;
-        const uint32_t threshold = (b1 << 20) | (b2 << 10) | b3;
-        const uint32_t ties_needed = static_cast<uint32_t>(BLOCK_TOPK) - greater_all;
-
-        uint32_t emitted = 0u;
-        uint32_t ties_seen = 0u;
-        int4* __restrict__ output_i4 = reinterpret_cast<int4*>(output);
-        for (int base = 0; base < visible; base += BLOCK_THREADS) {
-            int idx = base + tid;
-            bool valid = idx < visible;
-            uint32_t k = valid ? ordered_key(row_scores[idx]) : 0u;
-            bool is_gt = valid && (k > threshold);
-            bool is_eq = valid && (k == threshold);
-
-            uint32_t eq_pos = 0u;
-            uint32_t eq_cnt = 0u;
-            block_ballot_scan(
-                is_eq, warp, lane, warp_totals, warp_offsets, &s_total, eq_pos, eq_cnt
-            );
-            bool take = is_gt || (is_eq && (ties_seen + eq_pos) < ties_needed);
-            ties_seen += eq_cnt;
-
-            uint32_t dest_pos = 0u;
-            uint32_t take_cnt = 0u;
-            block_ballot_scan(
-                take, warp, lane, warp_totals, warp_offsets, &s_total, dest_pos, take_cnt
-            );
-            uint32_t dest = emitted + dest_pos;
-            if (take && dest < static_cast<uint32_t>(BLOCK_TOPK)) {
-                int tok = idx * RATIO;
-                output_i4[dest] = make_int4(tok, tok + 1, tok + 2, tok + 3);
-            }
-            emitted += take_cnt;
-            if (emitted >= static_cast<uint32_t>(BLOCK_TOPK)) {
-                break;
-            }
-        }
     }
 
-    // Open-group causal tail + -1 padding + valid count.
-    const int tail_start = visible * RATIO;
-    const int count = BLOCK_TOPK * RATIO + (position + 1) - tail_start;
-    if (tid < RATIO) {
-        const int col = BLOCK_TOPK * RATIO + tid;
-        if (col < WIDTH) {
-            output[col] = (col < count) ? (tail_start + tid) : -1;
-        }
-    }
-    if (tid == 0) {
-        output[WIDTH] = count;
-    }
+    emit_open_tail(output, position, visible, tid);
 }

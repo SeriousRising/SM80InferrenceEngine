@@ -261,32 +261,13 @@ def execute_device_checks(kernels_dir: Path, device_idx: int = 0) -> dict[str, A
             out, partial_out, partial_lse, splits, scale, 1 if direct_pages else 0,
         ]
         if splits == 1:
-            driver.launch(
-                pack["qsa_prefill_attn_direct_cuda"],
-                (m, KV_HEADS, 1),
-                (128, 1, 1),
-                0,
-                args,
-                stream,
-            )
+            driver.launch_manifest(pack["qsa_prefill_attn_direct_cuda"], (m, KV_HEADS, 1), args, stream)
         else:
-            driver.launch(
-                pack["qsa_prefill_attn_split_cuda"],
-                (m, splits, KV_HEADS),
-                (128, 1, 1),
-                0,
-                args,
-                stream,
+            driver.launch_manifest(pack["qsa_prefill_attn_split_cuda"], (m, splits, KV_HEADS), args, stream)
+            driver.launch_manifest(
+                pack["qsa_prefill_attn_merge_cuda"], (m, HEADS // 4, 1),
+                [partial_out, partial_lse, qkv, out, splits], stream,
             )
-            driver.launch(
-                pack["qsa_prefill_attn_merge_cuda"],
-                (m, HEADS // 4, 1),
-                (128, 1, 1),
-                0,
-                [partial_out, partial_lse, qkv, out, splits],
-                stream,
-            )
-
 
     # 1. Edge cases against exact FP32 PyTorch reference (and Triton direct_pages when applicable).
     edge_results = []

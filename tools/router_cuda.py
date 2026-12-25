@@ -2,27 +2,21 @@
 
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
 from pathlib import Path
-import shutil
 import subprocess
 from typing import Any
+
+if __package__:
+    from . import _cuda_pack as pack
+    from ._cuda_pack import arguments  # used by the tests
+else:
+    import _cuda_pack as pack
+    from _cuda_pack import arguments
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "kernels" / "router_cuda"
 SOURCE_FILE = SOURCE_DIR / "router_top10.cu"
 CUBIN_NAME = "router_top10.cubin"
-ARCH_CHOICES = ("qwen38", "qwen4_35b")
-SM_CHOICES = (80, 86)
-
-
-def _validate_sm(sm: int) -> int:
-    if isinstance(sm, bool) or sm not in SM_CHOICES:
-        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
-    return sm
 ARCH_GEOMETRY: dict[str, dict[str, int]] = {
     "qwen38": {
         "ROUTER_EXPERTS": 512,
@@ -58,9 +52,6 @@ FUSED_ROUTER_ALIGN8_M64_V2_KERNEL = "router_top10_align8_m64_v2_e512_k10"
 MOE_REDUCE_SHARED_GATE_V2_KERNEL = "moe_reduce_shared_gate_strided_bf16_v2"
 EMBED_BROADCAST_PLE_FP8_LUT_KERNEL = "embed_broadcast_ple_fp8_lut_cuda"
 PLE_SHORT_CONV_PREFILL_KERNEL = "ple_short_conv_prefill_cuda"
-BF16_PP_PACK_KERNEL = "bf16_pp_pack_cuda"
-BF16_PP_UNPACK_KERNEL = "bf16_pp_unpack_cuda"
-BF16_PP_BLOCK_ELEMS = 128
 ALIGN_ARGS = [
     ("topk_ids", "*i32"),
     ("sorted_token_ids", "*i32"),
@@ -197,14 +188,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         MOE_REDUCE_SHARED_GATE_V2_KERNEL,
-        [
-            ("partial", "*bf16"),
-            ("shared", "*bf16"),
-            ("shared_gate", "*bf16"),
-            ("out", "*bf16"),
-            ("shared_gate_stride", "i32"),
-            ("tokens", "i32"),
-        ],
+        MOE_REDUCE_STRIDED_ARGS,
         1,
         0,
         "(M, 10, 1)",
@@ -253,31 +237,6 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
         {"C": 10240, "DILATION": 3, "KERNEL_SIZE": 4, "STATE_LEN": 9, "TILE_T": 8},
     ),
     (
-        BF16_PP_PACK_KERNEL,
-        [
-            ("src", "*bf16"),
-            ("packed_buf", "*u8"),
-            ("num_blocks", "i32"),
-            ("max_packed_bytes", "i32"),
-        ],
-        4,
-        0,
-        "(cdiv(M, 4), 1, 1)",
-        {"BLOCK_ELEMS": BF16_PP_BLOCK_ELEMS},
-    ),
-    (
-        BF16_PP_UNPACK_KERNEL,
-        [
-            ("packed_buf", "*u8"),
-            ("dst", "*bf16"),
-            ("num_blocks", "i32"),
-        ],
-        4,
-        0,
-        "(cdiv(M, 4), 1, 1)",
-        {"BLOCK_ELEMS": BF16_PP_BLOCK_ELEMS},
-    ),
-    (
         FUSED_ROUTER_ALIGN8_M64_V2_KERNEL,
         FUSED_ROUTER_ALIGN8_ARGS,
         32,
@@ -305,43 +264,8 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
 ]
 
 
-def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
-    return [{"name": name, "type": kind} for name, kind in values]
-
-
-def kernel_entry(
-    name: str,
-    cubin: str,
-    sha256_hex: str,
-    args: list[tuple[str, str]],
-    warps: int,
-    shared: int,
-    grid: str,
-    constexprs: dict[str, int],
-) -> dict[str, Any]:
-    return {
-        "name": name,
-        "entry_symbol": name,
-        "arguments": arguments(args),
-        "hidden_arguments": [],
-        "constexprs": constexprs,
-        "num_warps": warps,
-        "num_stages": 1,
-        "shared_memory_bytes": shared,
-        "grid": grid,
-        "cubin": cubin,
-        "sha256": sha256_hex,
-    }
-
-
-def _arch_geometry(arch: str) -> dict[str, int]:
-    if arch not in ARCH_GEOMETRY:
-        raise ValueError(f"unsupported arch {arch!r}; expected one of {ARCH_CHOICES}")
-    return ARCH_GEOMETRY[arch]
-
-
 def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
-    g = _arch_geometry(arch)
+    g = pack.for_arch(ARCH_GEOMETRY, arch)
     if arch == "qwen38":
         return ()
     return (
@@ -361,7 +285,7 @@ def kernel_configs_for_arch(
 ) -> list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]]:
     if arch == "qwen38":
         return KERNEL_CONFIGS
-    g = _arch_geometry(arch)
+    g = pack.for_arch(ARCH_GEOMETRY, arch)
     experts = g["ROUTER_EXPERTS"]
     topk = g["ROUTER_TOPK"]
     h = g["ROUTER_H"]
@@ -436,36 +360,18 @@ def kernel_configs_for_arch(
 def compile_cubin(
     nvcc: str, source: Path, output: Path, *, arch: str = "qwen38", sm: int = 80
 ) -> None:
-    _validate_sm(sm)
-    subprocess.run(
-        [
-            nvcc,
-            "-std=c++17",
-            "-O3",
-            f"-arch=sm_{sm}",
-            "-cubin",
-            f"-I{SOURCE_DIR}",
-            *arch_defines(arch),
-            "-o",
-            str(output),
-            str(source),
-        ],
-        cwd=ROOT,
-        check=True,
+    command = pack.nvcc_command(
+        nvcc, source, output, "-cubin", f"-I{SOURCE_DIR}", *arch_defines(arch), sm=sm
     )
+    subprocess.run(command, cwd=ROOT, check=True)
 
 
 def manifest_for_digest(sha256_hex: str, *, arch: str = "qwen38", sm: int = 80) -> dict[str, Any]:
-    _validate_sm(sm)
+    pack.validate_sm(sm)
     kernels = [
-        kernel_entry(name, CUBIN_NAME, sha256_hex, args, warps, shared, grid, constexprs)
-        for name, args, warps, shared, grid, constexprs in kernel_configs_for_arch(arch)
+        pack.kernel_entry(*config, CUBIN_NAME, sha256_hex) for config in kernel_configs_for_arch(arch)
     ]
-    return {
-        "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
-        "kernels": kernels,
-    }
+    return pack.cuda_manifest(kernels, sm)
 
 
 def build_router_cuda(
@@ -475,48 +381,19 @@ def build_router_cuda(
     arch: str = "qwen38",
     sm: int = 80,
 ) -> dict[str, Any]:
-    _arch_geometry(arch)
-    _validate_sm(sm)
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError(
-            "nvcc is required for --set router_cuda (serving image: /usr/local/cuda/bin/nvcc)"
-        )
+    pack.for_arch(ARCH_GEOMETRY, arch)
+    pack.validate_sm(sm)
+    nvcc = pack.find_nvcc(nvcc, "router_cuda")
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
     compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch, sm=sm)
-    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, arch=arch, sm=sm)
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    manifest = manifest_for_digest(pack.sha256_file(cubin), arch=arch, sm=sm)
+    pack.write_manifest(out, manifest)
     return manifest
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "router_cuda")
-    parser.add_argument("--nvcc", type=str, default=None)
-    parser.add_argument("--arch", choices=ARCH_CHOICES, default="qwen38")
-    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
-    parser.add_argument("--execute", action="store_true", help="compile cubin and write manifest (default: dry-run)")
-    args = parser.parse_args(argv)
-    if not args.execute:
-        manifest = manifest_for_digest("0" * 64, arch=args.arch, sm=args.sm)
-        print(json.dumps({
-            "dry_run": True,
-            "arch": args.arch,
-            "sm": args.sm,
-            "target": manifest["target"],
-            "defines": list(arch_defines(args.arch)),
-            "kernels": len(manifest["kernels"]),
-        }))
-        return 0
-    manifest = build_router_cuda(args.out, nvcc=args.nvcc, arch=args.arch, sm=args.sm)
-    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
-    return 0
+    return pack.arch_main(argv, __doc__, "router_cuda", build_router_cuda, manifest_for_digest, arch_defines)
 
 
 if __name__ == "__main__":

@@ -9,12 +9,10 @@
 //!   grid `(cdiv(N, 8), 1, 1)` (225 CTAs for `FUSED_MLP_N = 1800` = 3.04 CTAs/SM
 //!   on CMP 170HX 74 SMs, 100% aligned, 4-deep `LDG.E.128` weight ring pipeline,
 //!   padded `s_reduce[4][8][9]`).
-//! - `bf16_gemm_tc_m8_n16_cuda`: `N_TILE = 16`, 4 K-warps (128 threads/CTA),
-//!   grid `(cdiv(N, 16), 1, 1)` (113 CTAs for `N = 1800` with tail guard,
-//!   transposed `mma.m16n8k16`, 3-deep `LDG.E.128` dual-row weight ring pipeline).
 //! - `bf16_silu_mul_gemm_tc_m8_{n8,n16}_cuda` (Wave V2A, `--qwen-fused-shared-down`):
 //!   fused `silu(gate) * up` (exact BF16 rounding matching `silu_and_mul_strided_bf16`)
 //!   + `shared_down` GEMM (`1 <= M <= 8`, `lda = 1800` or `1280`, `0 B` extra smem).
+//!   `n16` is the transposed `N_TILE = 16` layout with a 3-deep dual-row weight ring.
 //! - `bf16_repack_b_tc_m8_cuda`, `bf16_gemm_tc_m8_n8_prepacked_cuda`,
 //!   `bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda` (Wave V2A, `--small-gemm-prepack-b`):
 //!   dedicated tile-major MMA-ready prepacked copy of `B` (never mutating row-major
@@ -24,14 +22,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use crate::cuda::{Context, CudaError, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
+use crate::cuda::{
+    Context, CudaError, DeviceBuffer, Function, KernelArg, Stream, check_len, check_matrix,
+};
 
 use super::ExecutorError;
-use super::grid::{Grid, GridVariables};
-use super::manifest::{KernelManifest, KernelSpec};
+use super::cuda_pack::{
+    check_abi, check_constexprs, check_entry_symbol, constexpr_map, find_kernel, launch_config,
+    load_functions, read_native_manifest, require_kernels,
+};
+use super::grid::GridVariables;
+use super::manifest::{KernelSpec, verify_cubins};
 
 pub(crate) const TC_M8_N8_KERNEL: &str = "bf16_gemm_tc_m8_n8_cuda";
-pub(crate) const TC_M8_N16_KERNEL: &str = "bf16_gemm_tc_m8_n16_cuda";
 pub(crate) const TC_M8_SILU_MUL_N8_KERNEL: &str = "bf16_silu_mul_gemm_tc_m8_n8_cuda";
 pub(crate) const TC_M8_SILU_MUL_N16_KERNEL: &str = "bf16_silu_mul_gemm_tc_m8_n16_cuda";
 pub(crate) const TC_M8_REPACK_B_KERNEL: &str = "bf16_repack_b_tc_m8_cuda";
@@ -42,6 +45,9 @@ pub(crate) const TC_M8_SILU_MUL_N16_PREPACKED_KERNEL: &str =
     "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda";
 pub(crate) const TC_M8_SMALL_N_SK_KERNEL: &str = "bf16_gemm_tc_m8_small_n_sk_cuda";
 const CUBIN_NAME: &str = "small_gemm_cuda.cubin";
+
+/// Older packs still hold this one; nothing launches it.
+const IGNORED_KERNELS: &[&str] = &["bf16_gemm_tc_m8_n16_cuda"];
 
 pub(crate) const TC_M8_MAX_M: u32 = 8;
 pub(crate) const TC_M8_K_WARPS: u32 = 4;
@@ -97,23 +103,13 @@ const REPACK_B_ARGS: &[(&str, &str)] = &[
     ("k", "i32"),
 ];
 
-/// Tile selector between the two compiled SM80 `bf16_gemm_tc_m8` variants.
+/// Tile width of the fused `silu_mul` shared-expert down projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SmallGemmTile {
-    /// `N_TILE = 8`, 4 K-warps (128 threads), 225 CTAs at `N = 1800` (100% aligned).
+    /// `N_TILE = 8`, 4 K-warps (128 threads).
     N8,
-    /// `N_TILE = 16`, 4 K-warps (128 threads), 113 CTAs at `N = 1800` (transposed MMA).
-    #[allow(dead_code)]
+    /// `N_TILE = 16`, 4 K-warps (128 threads), transposed MMA.
     N16,
-}
-
-impl SmallGemmTile {
-    pub const fn kernel_name(self) -> &'static str {
-        match self {
-            Self::N8 => TC_M8_N8_KERNEL,
-            Self::N16 => TC_M8_N16_KERNEL,
-        }
-    }
 }
 
 pub(crate) struct SmallGemmCudaBackend<'ctx> {
@@ -124,47 +120,20 @@ pub(crate) struct SmallGemmCudaBackend<'ctx> {
 
 impl<'ctx> SmallGemmCudaBackend<'ctx> {
     pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
-        let path = directory.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let manifest = KernelManifest::parse_any(&text)?;
-        manifest.validate_device(&ctx.device_info())?;
-        if !manifest.is_native_cuda() {
-            return Err(ExecutorError::Manifest(
-                "small_gemm_cuda kernel set must use format sm80-cuda-kernels/v1".to_owned(),
-            ));
-        }
+        let manifest = read_native_manifest(ctx, directory, "small_gemm_cuda")?;
 
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
+            if IGNORED_KERNELS.contains(&spec.name.as_str()) {
+                continue;
+            }
             validate_abi(&spec)?;
-            if specs.insert(spec.name.clone(), spec).is_some() {
-                return Err(ExecutorError::Manifest(
-                    "small_gemm_cuda manifest contains duplicate kernel entry".to_owned(),
-                ));
-            }
+            specs.insert(spec.name.clone(), spec);
         }
-        for required in [TC_M8_N8_KERNEL, TC_M8_N16_KERNEL] {
-            if !specs.contains_key(required) {
-                return Err(ExecutorError::Manifest(format!(
-                    "small_gemm_cuda kernel set is missing {required}"
-                )));
-            }
-        }
+        require_kernels(&specs, "small_gemm_cuda", &[TC_M8_N8_KERNEL])?;
 
-        let images = super::manifest::verify_cubins(directory, specs.values())?;
-
-        let mut modules = HashMap::new();
-        let mut functions = HashMap::new();
-        for spec in specs.values() {
-            if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
-            }
-            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-            functions.insert(spec.name.clone(), function);
-        }
+        let images = verify_cubins(directory, specs.values())?;
+        let functions = load_functions(ctx, &images, specs.values())?;
 
         Ok(Self {
             sm_count: ctx.sm_count(),
@@ -210,31 +179,23 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
         select_small_n_split_k_for_sms(m, n, k, self.sm_count)
     }
 
-    /// Selects the default SM80 tile for `(m, n, k)`, or `None` when the shape
-    /// should remain on cuBLASLt (`m == 0`, `m > 8`, unaligned `n`/`k`).
+    /// Whether [`Self::launch`] takes `(m, n, k)`; other shapes stay on cuBLASLt.
     ///
-    /// Wave D13a: defaults to `N8` across all aligned `1 <= m <= 8` shapes. On
-    /// CMP 170HX (74 SMs) inside CUDA graphs, `N8` launches `cdiv(1800, 8) = 225`
-    /// CTAs (`3.04` full waves, `99%` SM balance) whereas `N16` launches `113`
-    /// CTAs (`1.53` waves with a 39-CTA wave-2 tail, regressing graphed verify
-    /// by `+0.20 ms`). `SmallGemmTile::N16` remains loaded and launchable.
-    pub fn select(&self, m: u32, n: u32, k: u32) -> Option<SmallGemmTile> {
-        if !(1..=TC_M8_MAX_M).contains(&m)
-            || n < TC_M8_N_ALIGN
-            || !n.is_multiple_of(TC_M8_N_ALIGN)
-            || k < TC_M8_K_ALIGN
-            || !k.is_multiple_of(TC_M8_K_ALIGN)
-        {
-            return None;
-        }
-        Some(SmallGemmTile::N8)
+    /// There is no 16-column tile (Wave D13a): in CUDA graphs on a CMP 170HX (74 SMs),
+    /// `cdiv(1800, 8) = 225` CTAs fill `3.04` waves, while its `113` left a 39-CTA tail
+    /// and made graphed verify `0.20 ms` slower.
+    pub fn covers(&self, m: u32, n: u32, k: u32) -> bool {
+        (1..=TC_M8_MAX_M).contains(&m)
+            && n >= TC_M8_N_ALIGN
+            && n.is_multiple_of(TC_M8_N_ALIGN)
+            && k >= TC_M8_K_ALIGN
+            && k.is_multiple_of(TC_M8_K_ALIGN)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn launch(
         &self,
         stream: &Stream<'ctx>,
-        tile: SmallGemmTile,
         input: &DeviceBuffer<'ctx, u16>,
         weight: &DeviceBuffer<'ctx, u16>,
         output: &DeviceBuffer<'ctx, u16>,
@@ -243,17 +204,7 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
         k: u32,
         ldc: u32,
     ) -> Result<(), ExecutorError> {
-        self.launch_gemm_named(
-            stream,
-            tile.kernel_name(),
-            input,
-            weight,
-            output,
-            m,
-            n,
-            k,
-            ldc,
-        )
+        self.launch_gemm_named(stream, TC_M8_N8_KERNEL, input, weight, output, m, n, k, ldc)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -306,45 +257,23 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
             )
             .into());
         }
-        for (what, actual, rows, cols) in [
-            ("small_gemm_cuda input", input.len(), m, k),
-            ("small_gemm_cuda weight", weight.len(), n, k),
-            ("small_gemm_cuda output", output.len(), m, ldc),
-        ] {
-            let needed = (rows as usize)
-                .checked_mul(cols as usize)
-                .ok_or(CudaError::SizeOverflow(what))?;
-            if actual < needed {
-                return Err(CudaError::InvalidLength {
-                    what,
-                    expected: needed,
-                    actual,
-                }
-                .into());
-            }
-        }
-        let spec = self.specs.get(name).ok_or_else(|| {
-            ExecutorError::Manifest(format!("small_gemm_cuda kernel set is missing {name}"))
-        })?;
-        let function = self.functions.get(name).ok_or_else(|| {
-            ExecutorError::Manifest(format!("small_gemm_cuda kernel set is missing {name}"))
-        })?;
-        let grid = spec.grid.evaluate(GridVariables { m, b: m, n })?;
-        let args = [
-            input.as_arg(),
-            weight.as_arg(),
-            output.as_arg(),
-            (m as i32).into(),
-            (n as i32).into(),
-            (k as i32).into(),
-            (ldc as i32).into(),
-        ];
-        stream.launch(
-            function,
-            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
-            &args,
-        )?;
-        Ok(())
+        check_matrix("small_gemm_cuda input", input.len(), m, k)?;
+        check_matrix("small_gemm_cuda weight", weight.len(), n, k)?;
+        check_matrix("small_gemm_cuda output", output.len(), m, ldc)?;
+        self.launch_kernel(
+            stream,
+            name,
+            GridVariables { m, b: m, n },
+            &[
+                input.as_arg(),
+                weight.as_arg(),
+                output.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+                (k as i32).into(),
+                (ldc as i32).into(),
+            ],
+        )
     }
 
     pub fn launch_repack_b(
@@ -371,45 +300,19 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
             )
             .into());
         }
-        let needed = (n as usize)
-            .checked_mul(k as usize)
-            .ok_or(CudaError::SizeOverflow("small_gemm_cuda repack_b"))?;
-        for (what, actual) in [
-            ("small_gemm_cuda repack_b input", b_in.len()),
-            ("small_gemm_cuda repack_b output", b_out.len()),
-        ] {
-            if actual < needed {
-                return Err(CudaError::InvalidLength {
-                    what,
-                    expected: needed,
-                    actual,
-                }
-                .into());
-            }
-        }
-        let spec = self.specs.get(TC_M8_REPACK_B_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "small_gemm_cuda kernel set is missing {TC_M8_REPACK_B_KERNEL}"
-            ))
-        })?;
-        let function = self.functions.get(TC_M8_REPACK_B_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "small_gemm_cuda kernel set is missing {TC_M8_REPACK_B_KERNEL}"
-            ))
-        })?;
-        let grid = spec.grid.evaluate(GridVariables { m: 1, b: 1, n })?;
-        let args = [
-            b_in.as_arg(),
-            b_out.as_arg(),
-            (n as i32).into(),
-            (k as i32).into(),
-        ];
-        stream.launch(
-            function,
-            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
-            &args,
-        )?;
-        Ok(())
+        check_matrix("small_gemm_cuda repack_b input", b_in.len(), n, k)?;
+        check_matrix("small_gemm_cuda repack_b output", b_out.len(), n, k)?;
+        self.launch_kernel(
+            stream,
+            TC_M8_REPACK_B_KERNEL,
+            GridVariables { m: 1, b: 1, n },
+            &[
+                b_in.as_arg(),
+                b_out.as_arg(),
+                (n as i32).into(),
+                (k as i32).into(),
+            ],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -441,23 +344,9 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
             )
             .into());
         }
-        for (what, actual, rows, cols) in [
-            ("small_gemm_cuda small_n_sk input", input.len(), m, k),
-            ("small_gemm_cuda small_n_sk weight", weight.len(), n, k),
-            ("small_gemm_cuda small_n_sk output", output.len(), m, ldc),
-        ] {
-            let needed = (rows as usize)
-                .checked_mul(cols as usize)
-                .ok_or(CudaError::SizeOverflow(what))?;
-            if actual < needed {
-                return Err(CudaError::InvalidLength {
-                    what,
-                    expected: needed,
-                    actual,
-                }
-                .into());
-            }
-        }
+        check_matrix("small_gemm_cuda small_n_sk input", input.len(), m, k)?;
+        check_matrix("small_gemm_cuda small_n_sk weight", weight.len(), n, k)?;
+        check_matrix("small_gemm_cuda small_n_sk output", output.len(), m, ldc)?;
         let n_tiles = (n / TC_M8_N8_TILE) as usize;
         if split_k > 1 {
             let needed_partials = n_tiles
@@ -466,82 +355,29 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
                 .ok_or(CudaError::SizeOverflow(
                     "small_gemm_cuda small_n_sk partials",
                 ))?;
-            if partials.len() < needed_partials {
-                return Err(CudaError::InvalidLength {
-                    what: "small_gemm_cuda small_n_sk partials",
-                    expected: needed_partials,
-                    actual: partials.len(),
-                }
-                .into());
-            }
-            if locks.len() < n_tiles {
-                return Err(CudaError::InvalidLength {
-                    what: "small_gemm_cuda small_n_sk locks",
-                    expected: n_tiles,
-                    actual: locks.len(),
-                }
-                .into());
-            }
+            check_len(
+                "small_gemm_cuda small_n_sk partials",
+                partials.len(),
+                needed_partials,
+            )?;
+            check_len("small_gemm_cuda small_n_sk locks", locks.len(), n_tiles)?;
         }
-        let spec = self.specs.get(TC_M8_SMALL_N_SK_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "small_gemm_cuda kernel set is missing {TC_M8_SMALL_N_SK_KERNEL}"
-            ))
-        })?;
-        let function = self.functions.get(TC_M8_SMALL_N_SK_KERNEL).ok_or_else(|| {
-            ExecutorError::Manifest(format!(
-                "small_gemm_cuda kernel set is missing {TC_M8_SMALL_N_SK_KERNEL}"
-            ))
-        })?;
-        let grid = spec.grid.evaluate(GridVariables { m, b: split_k, n })?;
-        let args = [
-            input.as_arg(),
-            weight.as_arg(),
-            output.as_arg(),
-            partials.as_arg(),
-            locks.as_arg(),
-            (m as i32).into(),
-            (n as i32).into(),
-            (k as i32).into(),
-            (ldc as i32).into(),
-            (split_k as i32).into(),
-        ];
-        stream.launch(
-            function,
-            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
-            &args,
-        )?;
-        Ok(())
-    }
-
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn launch_silu_mul(
-        &self,
-        stream: &Stream<'ctx>,
-        prepacked: bool,
-        gate_up: KernelArg<'ctx, '_>,
-        gate_up_len: usize,
-        weight: &DeviceBuffer<'ctx, u16>,
-        output: &DeviceBuffer<'ctx, u16>,
-        m: u32,
-        n: u32,
-        k: u32,
-        lda: u32,
-        ldc: u32,
-    ) -> Result<(), ExecutorError> {
-        self.launch_silu_mul_tiled(
+        self.launch_kernel(
             stream,
-            SmallGemmTile::N8,
-            prepacked,
-            gate_up,
-            gate_up_len,
-            weight,
-            output,
-            m,
-            n,
-            k,
-            lda,
-            ldc,
+            TC_M8_SMALL_N_SK_KERNEL,
+            GridVariables { m, b: split_k, n },
+            &[
+                input.as_arg(),
+                weight.as_arg(),
+                output.as_arg(),
+                partials.as_arg(),
+                locks.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+                (k as i32).into(),
+                (ldc as i32).into(),
+                (split_k as i32).into(),
+            ],
         )
     }
 
@@ -585,68 +421,53 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
             .checked_mul(lda as usize)
             .and_then(|v| v.checked_add(2 * k as usize)))
         .ok_or(CudaError::SizeOverflow("small_gemm_cuda silu_mul gate_up"))?;
-        if gate_up_len < needed_gate_up {
-            return Err(CudaError::InvalidLength {
-                what: "small_gemm_cuda silu_mul gate_up",
-                expected: needed_gate_up,
-                actual: gate_up_len,
-            }
-            .into());
-        }
-        for (what, actual, rows, cols) in [
-            ("small_gemm_cuda silu_mul weight", weight.len(), n, k),
-            ("small_gemm_cuda silu_mul output", output.len(), m, ldc),
-        ] {
-            let needed = (rows as usize)
-                .checked_mul(cols as usize)
-                .ok_or(CudaError::SizeOverflow(what))?;
-            if actual < needed {
-                return Err(CudaError::InvalidLength {
-                    what,
-                    expected: needed,
-                    actual,
-                }
-                .into());
-            }
-        }
-        let spec = self.specs.get(name).ok_or_else(|| {
-            ExecutorError::Manifest(format!("small_gemm_cuda kernel set is missing {name}"))
-        })?;
-        let function = self.functions.get(name).ok_or_else(|| {
-            ExecutorError::Manifest(format!("small_gemm_cuda kernel set is missing {name}"))
-        })?;
-        let grid = spec.grid.evaluate(GridVariables { m, b: m, n })?;
-        let args = [
-            gate_up,
-            weight.as_arg(),
-            output.as_arg(),
-            (m as i32).into(),
-            (n as i32).into(),
-            (k as i32).into(),
-            (lda as i32).into(),
-            (ldc as i32).into(),
-        ];
-        stream.launch(
-            function,
-            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
-            &args,
+        check_len(
+            "small_gemm_cuda silu_mul gate_up",
+            gate_up_len,
+            needed_gate_up,
         )?;
-        Ok(())
+        check_matrix("small_gemm_cuda silu_mul weight", weight.len(), n, k)?;
+        check_matrix("small_gemm_cuda silu_mul output", output.len(), m, ldc)?;
+        self.launch_kernel(
+            stream,
+            name,
+            GridVariables { m, b: m, n },
+            &[
+                gate_up,
+                weight.as_arg(),
+                output.as_arg(),
+                (m as i32).into(),
+                (n as i32).into(),
+                (k as i32).into(),
+                (lda as i32).into(),
+                (ldc as i32).into(),
+            ],
+        )
+    }
+
+    /// Launches kernel `name` over the grid its manifest entry gives for `variables`.
+    fn launch_kernel(
+        &self,
+        stream: &Stream<'ctx>,
+        name: &str,
+        variables: GridVariables,
+        args: &[KernelArg<'ctx, '_>],
+    ) -> Result<(), ExecutorError> {
+        let (spec, function) = find_kernel("small_gemm_cuda", &self.specs, &self.functions, name)?;
+        let grid = spec.grid.evaluate(variables)?;
+        Ok(stream.launch(function, launch_config(spec, grid), args)?)
     }
 }
 
 fn expected_constexprs(n_tile: u32) -> BTreeMap<String, u32> {
-    [
+    constexpr_map(&[
         ("MAX_M", TC_M8_MAX_M),
         ("N_TILE", n_tile),
         ("K_WARPS", TC_M8_K_WARPS),
         ("K_ALIGN", TC_M8_K_ALIGN),
         ("N_ALIGN", TC_M8_N_ALIGN),
         ("THREADS", TC_M8_THREADS),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name.to_owned(), value))
-    .collect()
+    ])
 }
 
 fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
@@ -654,7 +475,6 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
         TC_M8_N8_KERNEL | TC_M8_N8_PREPACKED_KERNEL => {
             (TC_M8_N8_TILE, "(cdiv(N, 8), 1, 1)", GEMM_ARGS)
         }
-        TC_M8_N16_KERNEL => (TC_M8_N16_TILE, "(cdiv(N, 16), 1, 1)", GEMM_ARGS),
         TC_M8_SILU_MUL_N8_KERNEL | TC_M8_SILU_MUL_N8_PREPACKED_KERNEL => {
             (TC_M8_N8_TILE, "(cdiv(N, 8), 1, 1)", SILU_MUL_GEMM_ARGS)
         }
@@ -670,12 +490,7 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             )));
         }
     };
-    if spec.entry_symbol != spec.name {
-        return Err(ExecutorError::Manifest(format!(
-            "{}: entry_symbol must match kernel name",
-            spec.name
-        )));
-    }
+    check_entry_symbol(spec)?;
     if spec.cubin != CUBIN_NAME {
         return Err(ExecutorError::Manifest(format!(
             "{}: expected cubin {CUBIN_NAME}, got {}",
@@ -688,35 +503,14 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             spec.name
         )));
     }
-    let actual: Vec<_> = spec
-        .arguments
-        .iter()
-        .map(|arg| (arg.name.as_str(), arg.argument_type.as_str()))
-        .collect();
-    if actual != expected_args {
-        return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
-    }
-    if spec.num_warps != TC_M8_K_WARPS || spec.shared_memory_bytes != 0 {
-        return Err(ExecutorError::Manifest(format!(
-            "invalid small_gemm_cuda launch config for {} (warps={}, shared={})",
-            spec.name, spec.num_warps, spec.shared_memory_bytes
-        )));
-    }
-    let expected_grid = Grid::parse(expected_grid_str)?;
-    if spec.grid != expected_grid {
-        return Err(ExecutorError::Manifest(format!(
-            "invalid small_gemm_cuda grid for {}: expected {expected_grid_str}",
-            spec.name
-        )));
-    }
-    let expected_consts = expected_constexprs(n_tile);
-    if spec.constexprs != expected_consts {
-        return Err(ExecutorError::Manifest(format!(
-            "invalid small_gemm_cuda constexprs for {}: expected {expected_consts:?}, got {:?}",
-            spec.name, spec.constexprs
-        )));
-    }
-    Ok(())
+    check_abi(
+        spec,
+        "small_gemm_cuda",
+        expected_args,
+        TC_M8_K_WARPS,
+        expected_grid_str,
+    )?;
+    check_constexprs(spec, "small_gemm_cuda", &expected_constexprs(n_tile))
 }
 
 #[cfg(test)]
@@ -743,8 +537,9 @@ fn write_mock_pack_entries(directory: &Path, include_v2a: bool) {
             GEMM_ARGS,
             1152,
         ),
+        // Retired: the loader must skip it. Spelled out, so a name missing there fails the tests.
         (
-            TC_M8_N16_KERNEL,
+            "bf16_gemm_tc_m8_n16_cuda",
             TC_M8_N16_TILE,
             "(cdiv(N, 16), 1, 1)",
             3u32,
@@ -841,8 +636,38 @@ mod tests {
     use crate::cuda::ffi::mock;
     use crate::executor::cuda_pack_test::TempDir;
 
+    /// The shared-expert down projection on `rows` rows that start 512 columns into its input.
+    fn launch_silu_mul<'ctx>(
+        ctx: &'ctx Context,
+        backend: &SmallGemmCudaBackend<'ctx>,
+        stream: &Stream<'ctx>,
+        tile: SmallGemmTile,
+        prepacked: bool,
+        rows: u32,
+    ) {
+        let input = ctx.allocate::<u16>(8 * 1800).unwrap();
+        let weight = ctx.allocate::<u16>(2560 * 640).unwrap();
+        let output = ctx.allocate::<u16>(8 * 2560).unwrap();
+        backend
+            .launch_silu_mul_tiled(
+                stream,
+                tile,
+                prepacked,
+                input.as_arg_at(512).unwrap(),
+                input.len() - 512,
+                &weight,
+                &output,
+                rows,
+                2560,
+                640,
+                1800,
+                2560,
+            )
+            .unwrap();
+    }
+
     #[test]
-    fn load_validates_manifest_sha256_abi_and_dispatches_n8_and_n16() {
+    fn load_validates_manifest_sha256_abi_and_dispatches() {
         mock::reset();
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
@@ -862,58 +687,41 @@ mod tests {
         assert!(backend.has_fused_shared_down());
         assert!(backend.has_prepack_b());
 
-        // Selection rules: 1..=8, N >= 8 && N % 8 == 0, K >= 64 && K % 64 == 0;
-        // Wave D13a restores wave-balanced N8 as default across all aligned shapes.
-        assert_eq!(backend.select(1, 1800, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(5, 1800, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(7, 1800, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(8, 1800, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(1, 1600, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(1, 1592, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(1, 1280, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(5, 1280, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(8, 1280, 2560), Some(SmallGemmTile::N8));
-        assert_eq!(backend.select(0, 1800, 2560), None);
-        assert_eq!(backend.select(9, 1800, 2560), None);
-        assert_eq!(backend.select(16, 1800, 2560), None);
-        assert_eq!(backend.select(5, 1796, 2560), None);
-        assert_eq!(backend.select(5, 1800, 32), None);
+        assert!(!backend.functions.contains_key("bf16_gemm_tc_m8_n16_cuda"));
+
+        // 1 <= M <= 8, N >= 8 && N % 8 == 0, K >= 64 && K % 64 == 0.
+        for (m, n) in [
+            (1, 1800),
+            (5, 1800),
+            (7, 1800),
+            (8, 1800),
+            (1, 1600),
+            (1, 1592),
+            (1, 1280),
+            (5, 1280),
+            (8, 1280),
+        ] {
+            assert!(backend.covers(m, n, 2560), "M={m} N={n}");
+        }
+        for (m, n, k) in [
+            (0, 1800, 2560),
+            (9, 1800, 2560),
+            (16, 1800, 2560),
+            (5, 1796, 2560),
+            (5, 1800, 32),
+        ] {
+            assert!(!backend.covers(m, n, k), "M={m} N={n} K={k}");
+        }
 
         let stream = ctx.stream().unwrap();
         let input = ctx.allocate::<u16>(8 * 2560).unwrap();
         let weight = ctx.allocate::<u16>(1800 * 2560).unwrap();
         let weight_pre = ctx.allocate::<u16>(1800 * 2560).unwrap();
         let output = ctx.allocate::<u16>(8 * 1808).unwrap();
-        let fused_buf = ctx.allocate::<u16>(8 * 1800).unwrap();
-        let down_w = ctx.allocate::<u16>(2560 * 640).unwrap();
-        let down_out = ctx.allocate::<u16>(8 * 2560).unwrap();
 
         mock::clear_launches();
         backend
-            .launch(
-                &stream,
-                SmallGemmTile::N8,
-                &input,
-                &weight,
-                &output,
-                7,
-                1800,
-                2560,
-                1800,
-            )
-            .unwrap();
-        backend
-            .launch(
-                &stream,
-                SmallGemmTile::N16,
-                &input,
-                &weight,
-                &output,
-                7,
-                1800,
-                2560,
-                1808,
-            )
+            .launch(&stream, &input, &weight, &output, 7, 1800, 2560, 1808)
             .unwrap();
         backend
             .launch_repack_b(&stream, &weight, &weight_pre, 1800, 2560)
@@ -921,66 +729,32 @@ mod tests {
         backend
             .launch_prepacked(&stream, &input, &weight_pre, &output, 5, 1800, 2560, 1800)
             .unwrap();
-        backend
-            .launch_silu_mul(
-                &stream,
-                false,
-                fused_buf.as_arg_at(512).unwrap(),
-                fused_buf.len() - 512,
-                &down_w,
-                &down_out,
-                8,
-                2560,
-                640,
-                1800,
-                2560,
-            )
-            .unwrap();
-        backend
-            .launch_silu_mul(
-                &stream,
-                true,
-                fused_buf.as_arg_at(512).unwrap(),
-                fused_buf.len() - 512,
-                &down_w,
-                &down_out,
-                5,
-                2560,
-                640,
-                1800,
-                2560,
-            )
-            .unwrap();
+        launch_silu_mul(&ctx, &backend, &stream, SmallGemmTile::N8, false, 8);
+        launch_silu_mul(&ctx, &backend, &stream, SmallGemmTile::N8, true, 5);
 
         let launches = mock::launches();
-        assert_eq!(launches.len(), 6);
+        assert_eq!(launches.len(), 5);
         assert_eq!(launches[0].name, TC_M8_N8_KERNEL);
         assert_eq!(launches[0].grid, [225, 1, 1]);
         assert_eq!(launches[0].block, [128, 1, 1]);
         assert_eq!(launches[0].shared_memory_bytes, 0);
-        assert_eq!(launches[0].arguments[3..], [7, 1800, 2560, 1800]);
+        assert_eq!(launches[0].arguments[3..], [7, 1800, 2560, 1808]);
 
-        assert_eq!(launches[1].name, TC_M8_N16_KERNEL);
-        assert_eq!(launches[1].grid, [113, 1, 1]);
-        assert_eq!(launches[1].block, [128, 1, 1]);
-        assert_eq!(launches[1].shared_memory_bytes, 0);
-        assert_eq!(launches[1].arguments[3..], [7, 1800, 2560, 1808]);
+        assert_eq!(launches[1].name, TC_M8_REPACK_B_KERNEL);
+        assert_eq!(launches[1].grid, [225, 1, 1]);
+        assert_eq!(launches[1].arguments[2..], [1800, 2560]);
 
-        assert_eq!(launches[2].name, TC_M8_REPACK_B_KERNEL);
+        assert_eq!(launches[2].name, TC_M8_N8_PREPACKED_KERNEL);
         assert_eq!(launches[2].grid, [225, 1, 1]);
-        assert_eq!(launches[2].arguments[2..], [1800, 2560]);
+        assert_eq!(launches[2].arguments[3..], [5, 1800, 2560, 1800]);
 
-        assert_eq!(launches[3].name, TC_M8_N8_PREPACKED_KERNEL);
-        assert_eq!(launches[3].grid, [225, 1, 1]);
-        assert_eq!(launches[3].arguments[3..], [5, 1800, 2560, 1800]);
+        assert_eq!(launches[3].name, TC_M8_SILU_MUL_N8_KERNEL);
+        assert_eq!(launches[3].grid, [320, 1, 1]);
+        assert_eq!(launches[3].arguments[3..], [8, 2560, 640, 1800, 2560]);
 
-        assert_eq!(launches[4].name, TC_M8_SILU_MUL_N8_KERNEL);
+        assert_eq!(launches[4].name, TC_M8_SILU_MUL_N8_PREPACKED_KERNEL);
         assert_eq!(launches[4].grid, [320, 1, 1]);
-        assert_eq!(launches[4].arguments[3..], [8, 2560, 640, 1800, 2560]);
-
-        assert_eq!(launches[5].name, TC_M8_SILU_MUL_N8_PREPACKED_KERNEL);
-        assert_eq!(launches[5].grid, [320, 1, 1]);
-        assert_eq!(launches[5].arguments[3..], [5, 2560, 640, 1800, 2560]);
+        assert_eq!(launches[4].arguments[3..], [5, 2560, 640, 1800, 2560]);
 
         // Aliasing repack rejected cleanly.
         let err = backend
@@ -995,17 +769,7 @@ mod tests {
         // Undersized output buffer and invalid ldc rejected cleanly.
         let small_out = ctx.allocate::<u16>(4 * 1800).unwrap();
         let err = backend
-            .launch(
-                &stream,
-                SmallGemmTile::N8,
-                &input,
-                &weight,
-                &small_out,
-                5,
-                1800,
-                2560,
-                1800,
-            )
+            .launch(&stream, &input, &weight, &small_out, 5, 1800, 2560, 1800)
             .err()
             .unwrap();
         assert!(
@@ -1013,17 +777,7 @@ mod tests {
             "{err}"
         );
         let err = backend
-            .launch(
-                &stream,
-                SmallGemmTile::N8,
-                &input,
-                &weight,
-                &output,
-                5,
-                1800,
-                2560,
-                1799,
-            )
+            .launch(&stream, &input, &weight, &output, 5, 1800, 2560, 1799)
             .err()
             .unwrap();
         assert!(
@@ -1097,9 +851,6 @@ mod tests {
         let c_ba = ctx.allocate::<u16>(8 * 96).unwrap();
         let partials = ctx.allocate::<f32>(TC_M8_SMALL_N_PARTIALS_FLOATS).unwrap();
         let locks = ctx.allocate::<u32>(TC_M8_SMALL_N_MAX_N_TILES).unwrap();
-        let fused_buf = ctx.allocate::<u16>(8 * 1800).unwrap();
-        let down_w = ctx.allocate::<u16>(2560 * 640).unwrap();
-        let down_out = ctx.allocate::<u16>(8 * 2560).unwrap();
 
         mock::clear_launches();
         backend
@@ -1107,38 +858,8 @@ mod tests {
                 &stream, &a, &b_ba, &c_ba, &partials, &locks, 5, 96, 2560, 96, 8,
             )
             .unwrap();
-        backend
-            .launch_silu_mul_tiled(
-                &stream,
-                SmallGemmTile::N16,
-                false,
-                fused_buf.as_arg_at(512).unwrap(),
-                fused_buf.len() - 512,
-                &down_w,
-                &down_out,
-                8,
-                2560,
-                640,
-                1800,
-                2560,
-            )
-            .unwrap();
-        backend
-            .launch_silu_mul_tiled(
-                &stream,
-                SmallGemmTile::N16,
-                true,
-                fused_buf.as_arg_at(512).unwrap(),
-                fused_buf.len() - 512,
-                &down_w,
-                &down_out,
-                5,
-                2560,
-                640,
-                1800,
-                2560,
-            )
-            .unwrap();
+        launch_silu_mul(&ctx, &backend, &stream, SmallGemmTile::N16, false, 8);
+        launch_silu_mul(&ctx, &backend, &stream, SmallGemmTile::N16, true, 5);
 
         let launches = mock::launches();
         assert_eq!(launches.len(), 3);

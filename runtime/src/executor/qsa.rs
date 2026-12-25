@@ -1,21 +1,20 @@
-//! One QSA decoder-layer decode step as an ordered launch plan (docs/kernels-qsa.md).
+//! The attention section of a QSA decoder-layer step as an ordered launch plan
+//! (docs/kernels-qsa.md).
 //!
-//! [`plan`] is the whole layer (HC, attention, MoE) and stays pure for tests; the range executor
-//! runs its own HC/MoE launches and interprets [`attention_ops`], resolving each [`Buffer`] to
-//! executor-owned scratch, metadata and per-slot caches.
+//! The range executor runs its own HC/MoE launches and interprets [`attention_ops`], resolving
+//! each [`Buffer`] to executor-owned scratch, metadata and per-slot caches.
 
-use super::{
-    ExecutorError, HC_STREAMS, HIDDEN_SIZE, MAX_FLAT_ROWS, MAX_REQUESTS, QwenModelSpec, RMS_EPS,
-};
+use super::{ExecutorError, MAX_REQUESTS, QwenModelSpec, RMS_EPS};
 
+#[cfg(test)]
 pub const NUM_HEADS: usize = 24;
 pub const KV_HEADS: usize = 2;
 pub const HEAD_DIM: usize = 256;
 pub const INDEX_HEADS: usize = 4;
 pub const INDEX_DIM: usize = 128;
+#[cfg(test)]
 pub const QKV_INDEX_ROWS: usize =
     2 * NUM_HEADS * HEAD_DIM + 2 * KV_HEADS * HEAD_DIM + (INDEX_HEADS + 1) * INDEX_DIM;
-pub const ATTENTION_WIDTH: usize = NUM_HEADS * HEAD_DIM;
 pub const COMPRESS_RATIO: usize = 4;
 pub const BLOCK_TOPK: usize = 512;
 /// Positions per KV page; compressed pages hold PAGE / COMPRESS_RATIO blocks under the same table.
@@ -47,10 +46,6 @@ pub(super) const SCORE_BUCKET: u32 = 4096;
 /// Coarse Tier-1 compressed-block ceiling for `--qsa-coarse-graph-buckets` (20,480 blocks = 80k tokens).
 pub const COARSE_SCORE_TIER1: u32 = 20_480;
 pub(super) const PARALLEL_KERNEL_NAMES: [&str; 3] = [SELECT_TILES, SELECT_JOIN, SELECT_PACK];
-const LOWRANK: usize = 320;
-const DOWN_INJECT_ROWS: usize = 336;
-const EXPERTS: usize = 512;
-const INTERMEDIATE: usize = 640;
 const ATTENTION_TILE: usize = 32;
 
 pub(crate) const QSA_KERNEL_NAMES: [&str; 8] = [
@@ -189,21 +184,7 @@ pub(crate) fn qsa_expected_arguments(
 /// Executor-owned device buffers a plan names.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Buffer {
-    Inputs,
-    EntryBlock,
-    EntryInjection,
-    HasEntry,
-    Ones,
-    StreamsA,
-    StreamsB,
-    Normed,
-    DownProjection,
-    Lowrank,
-    Gates,
     AttnInput,
-    MlpInput,
-    AttnInjection,
-    MlpInjection,
     Qkv,
     Query,
     IndexQuery,
@@ -214,16 +195,6 @@ pub enum Buffer {
     PartialLse,
     Gated,
     AttnOutput,
-    RouterLogits,
-    RouterIds,
-    RouterWeights,
-    ExpertAct,
-    ExpertPartial,
-    SharedGateUp,
-    SharedHidden,
-    SharedOutput,
-    SharedGate,
-    PendingBlock,
     Positions,
     TokenRequest,
     QueryStart,
@@ -245,23 +216,14 @@ pub enum Operand {
     F32(f32),
 }
 
+/// One kernel launch.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Op {
-    Launch {
-        kernel: &'static str,
-        m: u32,
-        b: u32,
-        n: u32,
-        args: Vec<Operand>,
-    },
-    /// BF16 element copy between scratch buffers.
-    Copy {
-        source: Buffer,
-        source_offset: usize,
-        destination: Buffer,
-        destination_offset: usize,
-        len: usize,
-    },
+pub struct Op {
+    pub kernel: &'static str,
+    pub m: u32,
+    pub b: u32,
+    pub n: u32,
+    pub args: Vec<Operand>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -281,11 +243,6 @@ pub struct QsaStep {
 }
 
 /// Split the attention so a small batch still fills the GPU; untuned heuristic (docs/kernels-qsa.md).
-pub fn default_splits(tokens: u32, max_position: u32) -> u32 {
-    default_splits_for_sms(tokens, max_position, 74)
-}
-
-/// Dynamic SM-aware split-K heuristic for Triton QSA attention.
 /// Preserves the exact `128`-CTA target on `<= 80` SMs and scales to `sm_count * 2`
 /// (`216`/`244`/`252` CTAs) on `108/122/126`-SM A100s.
 pub fn default_splits_for_sms(tokens: u32, max_position: u32, sm_count: u32) -> u32 {
@@ -304,12 +261,7 @@ pub fn default_splits_for_sms(tokens: u32, max_position: u32, sm_count: u32) -> 
 /// Position-independent split-K for short decode (`max_position < 4096`).
 /// Empty splits carry zero weight; like `--qsa-decode-splits-v2`, changing split-K
 /// count is exact in real arithmetic but alters BF16 local-max softmax rounding
-/// according to the split partitioning versus `default_splits`.
-pub fn stable_splits(tokens: u32) -> u32 {
-    stable_splits_for_sms(tokens, 74)
-}
-
-/// Dynamic SM-aware position-independent split-K for short decode (`max_position < 4096`).
+/// according to the split partitioning versus `default_splits_for_sms`.
 pub fn stable_splits_for_sms(tokens: u32, sm_count: u32) -> u32 {
     let tokens = tokens.max(1);
     if sm_count <= 80 {
@@ -374,17 +326,14 @@ pub fn select_scratch_stride(max_context: usize) -> usize {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub(super) enum RingMode {
-    Skip = 0,
     Direct = 1,
     Snapshot = 2,
     Prefill = 3,
 }
 
 impl RingMode {
-    pub(super) fn for_step(prefill: bool, extended: bool, skip: bool) -> Self {
-        if skip {
-            Self::Skip
-        } else if prefill {
+    pub(super) fn for_step(prefill: bool, extended: bool) -> Self {
+        if prefill {
             Self::Prefill
         } else if extended {
             Self::Snapshot
@@ -394,7 +343,7 @@ impl RingMode {
     }
 }
 
-/// The exact selector launch shape. A tree bucket covers every staged row.
+/// The exact selector launch shape.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Selector {
     Single,
@@ -438,34 +387,7 @@ fn invalid(reason: &str) -> ExecutorError {
 
 /// The attention section of a step: the qkv/indexer GEMM through o_proj, reading `AttnInput`
 /// and writing `AttnOutput`.
-pub fn attention_ops(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
-    attention_ops_with_fast(step, false, MAX_FLAT_ROWS)
-}
-
-pub(crate) fn attention_ops_with_fast(
-    step: &QsaStep,
-    fast_decode: bool,
-    max_flat_rows: usize,
-) -> Result<Vec<Op>, ExecutorError> {
-    attention_ops_with_bucketing(step, fast_decode, false, max_flat_rows)
-}
-
-pub(crate) fn attention_ops_with_bucketing(
-    step: &QsaStep,
-    fast_decode: bool,
-    coarse_buckets: bool,
-    max_flat_rows: usize,
-) -> Result<Vec<Op>, ExecutorError> {
-    attention_ops_with_spec(
-        step,
-        fast_decode,
-        coarse_buckets,
-        max_flat_rows,
-        QwenModelSpec::QWEN38_FLASH_NEXT,
-    )
-}
-
-pub(crate) fn attention_ops_with_spec(
+pub(crate) fn attention_ops(
     step: &QsaStep,
     fast_decode: bool,
     coarse_buckets: bool,
@@ -495,7 +417,7 @@ pub(crate) fn attention_ops_with_spec(
     let scores_stride = I32((step.max_context as usize / COMPRESS_RATIO) as i32);
     let mut ops = Vec::new();
     let launch = |ops: &mut Vec<Op>, kernel, n, args: Vec<Operand>| {
-        ops.push(Op::Launch {
+        ops.push(Op {
             kernel,
             m,
             b,
@@ -512,7 +434,7 @@ pub(crate) fn attention_ops_with_spec(
             I32(n as i32),
             I32(k as i32),
         ];
-        ops.push(Op::Launch {
+        ops.push(Op {
             kernel: "bf16_gemm",
             m,
             b: m,
@@ -643,196 +565,6 @@ pub(crate) fn attention_ops_with_spec(
         model.hidden_size,
         model.qsa_attention_width(),
     );
-    Ok(ops)
-}
-
-/// The ordered launches and copies of one QSA layer step.
-pub fn plan(step: &QsaStep) -> Result<Vec<Op>, ExecutorError> {
-    let attention = attention_ops(step)?;
-    let (m, b) = (step.tokens, step.requests);
-    use Buffer as B;
-    use Operand::{Buffer as Buf, F32, I32, Weight};
-    let mut ops = Vec::new();
-    let launch = |ops: &mut Vec<Op>, kernel, n, args: Vec<Operand>| {
-        ops.push(Op::Launch {
-            kernel,
-            m,
-            b,
-            n,
-            args,
-        })
-    };
-    let gemm = |ops: &mut Vec<Op>, input, weight, output, n: usize, k: usize| {
-        let args = vec![
-            Buf(input),
-            Weight(weight),
-            Buf(output),
-            I32(m as i32),
-            I32(n as i32),
-            I32(k as i32),
-        ];
-        ops.push(Op::Launch {
-            kernel: "bf16_gemm",
-            m,
-            b: m,
-            n: n as u32,
-            args,
-        })
-    };
-    let mix = |ops: &mut Vec<Op>, role: &str, streams, output, injection| {
-        let [norm, down, up] = if role == "attn" {
-            [
-                "attn_hyper_connection.hc_norm.weight",
-                "attn_hyper_connection.input_mix_weight_down_block_inject.weight",
-                "attn_hyper_connection.input_mix_weight_up.weight",
-            ]
-        } else {
-            [
-                "mlp_hyper_connection.hc_norm.weight",
-                "mlp_hyper_connection.input_mix_weight_down_block_inject.weight",
-                "mlp_hyper_connection.input_mix_weight_up.weight",
-            ]
-        };
-        let args = vec![Buf(streams), Weight(norm), Buf(B::Normed), F32(RMS_EPS)];
-        launch(ops, "hc_gemma_rms_norm", 1, args);
-        gemm(
-            ops,
-            B::Normed,
-            down,
-            B::DownProjection,
-            DOWN_INJECT_ROWS,
-            HC_STREAMS * HIDDEN_SIZE,
-        );
-        for token in 0..m as usize {
-            ops.push(Op::Copy {
-                source: B::DownProjection,
-                source_offset: token * DOWN_INJECT_ROWS,
-                destination: B::Lowrank,
-                destination_offset: token * LOWRANK,
-                len: LOWRANK,
-            });
-            ops.push(Op::Copy {
-                source: B::DownProjection,
-                source_offset: token * DOWN_INJECT_ROWS + LOWRANK,
-                destination: injection,
-                destination_offset: token * HC_STREAMS,
-                len: HC_STREAMS,
-            });
-        }
-        launch(
-            ops,
-            "hc_lowrank_silu",
-            1,
-            vec![Buf(B::Lowrank), Buf(B::Lowrank)],
-        );
-        gemm(
-            ops,
-            B::Lowrank,
-            up,
-            B::Gates,
-            HC_STREAMS * HIDDEN_SIZE,
-            LOWRANK,
-        );
-        let args = vec![Buf(B::Normed), Buf(B::Gates), Buf(output)];
-        launch(ops, "hc_gated_mix", 1, args);
-    };
-
-    let entry = vec![
-        Buf(B::Inputs),
-        Buf(B::EntryBlock),
-        Buf(B::EntryInjection),
-        Buf(B::HasEntry),
-        Buf(B::StreamsA),
-    ];
-    launch(&mut ops, "hc_combine", 1, entry);
-    mix(
-        &mut ops,
-        "attn",
-        B::StreamsA,
-        B::AttnInput,
-        B::AttnInjection,
-    );
-
-    ops.extend(attention);
-    let args = vec![
-        Buf(B::StreamsA),
-        Buf(B::AttnOutput),
-        Buf(B::AttnInjection),
-        Buf(B::Ones),
-        Buf(B::StreamsB),
-    ];
-    launch(&mut ops, "hc_combine", 1, args);
-    mix(&mut ops, "mlp", B::StreamsB, B::MlpInput, B::MlpInjection);
-    gemm(
-        &mut ops,
-        B::MlpInput,
-        "mlp.gate.weight",
-        B::RouterLogits,
-        EXPERTS,
-        HIDDEN_SIZE,
-    );
-    let args = vec![
-        Buf(B::RouterLogits),
-        Buf(B::RouterIds),
-        Buf(B::RouterWeights),
-    ];
-    launch(&mut ops, "router_top10", 1, args);
-    let args = vec![
-        Buf(B::MlpInput),
-        Weight("mlp.experts.w13_weight"),
-        Weight("mlp.experts.w13_weight_scale"),
-        Weight("mlp.experts.w13_weight_scale_2"),
-        Buf(B::RouterIds),
-        Buf(B::ExpertAct),
-    ];
-    launch(&mut ops, "nvfp4_gate_up", 1, args);
-    let args = vec![
-        Buf(B::ExpertAct),
-        Weight("mlp.experts.w2_weight"),
-        Weight("mlp.experts.w2_weight_scale"),
-        Weight("mlp.experts.w2_weight_scale_2"),
-        Buf(B::RouterWeights),
-        Buf(B::RouterIds),
-        Buf(B::ExpertPartial),
-    ];
-    launch(&mut ops, "nvfp4_down", 1, args);
-    gemm(
-        &mut ops,
-        B::MlpInput,
-        "mlp.shared_expert.gate_up_proj.weight",
-        B::SharedGateUp,
-        2 * INTERMEDIATE,
-        HIDDEN_SIZE,
-    );
-    launch(
-        &mut ops,
-        "silu_and_mul",
-        1,
-        vec![Buf(B::SharedGateUp), Buf(B::SharedHidden)],
-    );
-    gemm(
-        &mut ops,
-        B::SharedHidden,
-        "mlp.shared_expert.down_proj.weight",
-        B::SharedOutput,
-        HIDDEN_SIZE,
-        INTERMEDIATE,
-    );
-    gemm(
-        &mut ops,
-        B::MlpInput,
-        "mlp.shared_expert_gate.weight",
-        B::SharedGate,
-        1,
-        HIDDEN_SIZE,
-    );
-    let args = vec![
-        Buf(B::ExpertPartial),
-        Buf(B::SharedOutput),
-        Buf(B::SharedGate),
-        Buf(B::PendingBlock),
-    ];
-    launch(&mut ops, "moe_reduce_shared_gate", 1, args);
     Ok(ops)
 }
 

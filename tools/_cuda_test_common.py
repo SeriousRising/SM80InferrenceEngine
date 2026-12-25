@@ -31,6 +31,23 @@ class Driver:
         self.lib.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(integer), integer, integer]
         self.lib.cuFuncSetAttribute.argtypes = [ptr, integer, integer]
         self.lib.cuLaunchKernel.argtypes = [ptr, *([uint] * 7), ptr, out, out]
+        self.lib.cuDeviceGet.argtypes = [ctypes.POINTER(integer), integer]
+        self.lib.cuDeviceGetName.argtypes = [ctypes.c_char_p, integer, integer]
+        self.lib.cuCtxCreate_v2.argtypes = [out, uint, integer]
+        self.lib.cuCtxDestroy_v2.argtypes = [ptr]
+        self.lib.cuCtxSynchronize.argtypes = []
+        address = ctypes.c_uint64
+        size = ctypes.c_size_t
+        self.lib.cuMemAlloc_v2.argtypes = [ctypes.POINTER(address), size]
+        self.lib.cuMemFree_v2.argtypes = [address]
+        self.lib.cuMemsetD8_v2.argtypes = [address, ctypes.c_uint8, size]
+        self.lib.cuMemcpyHtoD_v2.argtypes = [address, ptr, size]
+        self.lib.cuMemcpyDtoH_v2.argtypes = [ptr, address, size]
+        self.lib.cuEventCreate.argtypes = [out, uint]
+        self.lib.cuEventDestroy_v2.argtypes = [ptr]
+        self.lib.cuEventRecord.argtypes = [ptr, ptr]
+        self.lib.cuEventSynchronize.argtypes = [ptr]
+        self.lib.cuEventElapsedTime.argtypes = [ctypes.POINTER(ctypes.c_float), ptr, ptr]
 
     @staticmethod
     def check(result):
@@ -41,11 +58,8 @@ class Driver:
         _, functions = self.load_modules(directory, expected_format=expected_format)
         return functions
 
-    def load_modules(self, directory, *, expected_format="sm80-cuda-kernels/v1", manifest_sha256=None):
-        raw_manifest = (directory / "manifest.json").read_bytes()
-        if manifest_sha256 is not None and hashlib.sha256(raw_manifest).hexdigest() != manifest_sha256:
-            raise RuntimeError(f"CUDA pack manifest SHA-256 mismatch for {directory}")
-        manifest = json.loads(raw_manifest)
+    def load_modules(self, directory, *, expected_format="sm80-cuda-kernels/v1"):
+        manifest = json.loads((directory / "manifest.json").read_bytes())
         if expected_format is not None and manifest.get("format") != expected_format:
             raise RuntimeError(f"unexpected manifest format: {manifest.get('format')}")
         images = {}
@@ -156,6 +170,92 @@ def argument_pointers(*values):
     return (ctypes.c_void_p * len(values))(*(ctypes.addressof(value) for value in values))
 
 
+def kernel_arguments(args):
+    """Turn launch arguments into C values. The Python type picks the C type: int is i32, float is fp32.
+
+    Returns the values, which must outlive the launch, and the pointer array to them.
+    """
+    values = []
+    for a in args:
+        if hasattr(a, "data_ptr"):
+            values.append(ctypes.c_uint64(a.data_ptr()))
+        elif isinstance(a, ctypes._SimpleCData):
+            values.append(a)
+        elif isinstance(a, int):
+            values.append(ctypes.c_int32(a))
+        elif isinstance(a, float):
+            values.append(ctypes.c_float(a))
+        else:
+            raise TypeError(f"unsupported kernel arg type {type(a)}")
+    return values, argument_pointers(*values)
+
+
+def launch(drv, fn, grid, block, args, smem=0):
+    """Launch a function that has no manifest entry on the default stream and wait for it."""
+    _values, pointers = kernel_arguments(args)
+    drv.check(drv.lib.cuLaunchKernel(
+        fn, *map(int, grid), *map(int, block), int(smem), ctypes.c_void_p(0), pointers, ctypes.c_void_p(0)
+    ))
+    drv.check(drv.lib.cuCtxSynchronize())
+
+
+class GpuBuf:
+    """Device memory for the scripts that run without PyTorch."""
+
+    def __init__(self, drv, nbytes):
+        self.drv = drv
+        self.nbytes = max(int(nbytes), 16)
+        self.ptr = ctypes.c_uint64(0)
+        self.drv.check(self.drv.lib.cuMemAlloc_v2(ctypes.byref(self.ptr), ctypes.c_size_t(self.nbytes)))
+
+    def data_ptr(self):
+        return self.ptr.value
+
+    def upload(self, arr):
+        import numpy as np
+
+        c = np.ascontiguousarray(arr)
+        self.drv.check(
+            self.drv.lib.cuMemcpyHtoD_v2(self.ptr, c.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(c.nbytes))
+        )
+
+    def upload_tiled(self, tile, total_bytes):
+        """Fill GPU buffer with repeated copies of a contiguous host tile (low host RAM footprint)."""
+        import numpy as np
+
+        c = np.ascontiguousarray(tile)
+        tbytes = int(c.nbytes)
+        src_ptr = c.ctypes.data_as(ctypes.c_void_p)
+        off = 0
+        while off < total_bytes:
+            chunk = min(tbytes, total_bytes - off)
+            self.drv.check(
+                self.drv.lib.cuMemcpyHtoD_v2(
+                    ctypes.c_uint64(self.ptr.value + off),
+                    src_ptr,
+                    ctypes.c_size_t(chunk),
+                )
+            )
+            off += chunk
+
+    def zero(self):
+        self.drv.check(self.drv.lib.cuMemsetD8_v2(self.ptr, ctypes.c_uint8(0), ctypes.c_size_t(self.nbytes)))
+
+    def download(self, shape, dtype):
+        import numpy as np
+
+        out = np.empty(shape, dtype=dtype)
+        self.drv.check(
+            self.drv.lib.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), self.ptr, ctypes.c_size_t(out.nbytes))
+        )
+        return out
+
+    def free(self):
+        if self.ptr.value:
+            self.drv.lib.cuMemFree_v2(self.ptr)
+            self.ptr.value = 0
+
+
 def time_batched_ms(fn, warmup, iters):
     import torch
 
@@ -206,11 +306,7 @@ def bf16_ulp_distance(a, b):
     return (ordered(a) - ordered(b)).abs()
 
 
-def bf16_max_ulp(a, b, *, reject_nan=False):
-    import torch
-
-    if reject_nan and (torch.isnan(a).any() or torch.isnan(b).any()):
-        raise AssertionError("NaN detected in BF16 parity comparison")
+def bf16_max_ulp(a, b):
     if a.numel() == 0:
         return 0
     return int(bf16_ulp_distance(a, b).max().item())

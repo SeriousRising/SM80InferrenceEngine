@@ -1,11 +1,10 @@
-//! Shared native-engine setup and the generation loop used by
-//! `sm80-generate` (setup only; it keeps its reporting loop) and
-//! `sm80-serve` (setup + [`NativeEngine`]). Executors borrow their worker's CUDA contexts.
+//! The engine side of `sm80-serve`: flags, loading, the serial engine and the
+//! batched scheduler. Executors borrow their worker's CUDA contexts.
 
 use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -16,14 +15,14 @@ use crate::executor::generate::{
     forced_rows_of,
 };
 use crate::executor::{
-    DEFAULT_MAX_CONTEXT, DraftHead, DraftVocab, ExecutorError, ExecutorOptions, GdnKernels,
-    GemmBackend, GemmFamily, HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, HcKernels, Int8ProjectionFamily,
+    DEFAULT_MAX_CONTEXT, DraftHead, ExecutorError, ExecutorOptions, GdnKernels, GemmBackend,
+    GemmFamily, HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, HcKernels, Int8ProjectionFamily,
     Layer0Executor, MAX_LARGE_STEP_TOKENS, MAX_REQUESTS, MAX_STEP_TOKENS, MarlinDenseTiles,
     MoeAlign, MoeBackend, QsaDecodeCudaSplits, QwenHcCudaMode, QwenModelSpec, QwenMoeBlockSize,
-    Request, SkinnyBf16Mode, SmallGemm, W8a16Backend, open_host_tensors_deferred_ple_shared_cache,
-    open_host_tensors_from_manifest_cached, validate_marlin_dense_decode_config,
+    Request, SmallGemm, W8a16Backend, open_host_tensors_deferred_ple,
+    open_host_tensors_from_manifest, validate_marlin_dense_decode_config,
 };
-use crate::host_tensors::{MappedFile, VerifiedHostCache};
+use crate::host_tensors::MappedFile;
 use crate::ple::PrefetchRequest;
 use crate::qwen_dflash2::{
     DFLASH2_QSA_DEFAULT_MIN_CTX, DFLASH2_SELECTOR_TOP_K, DFLASH2_STEPS, DFlash2KernelPack,
@@ -32,7 +31,7 @@ use crate::qwen_dflash2::{
 
 use super::lookup_shadow::{LookupShadow, LookupTotals};
 use super::openai::ApiError;
-use super::tokenizer::{DEFAULT_READ_TIMEOUT, TokenizerCommand};
+use super::tokenizer::{DEFAULT_READ_TIMEOUT, MOCK_EOS, TokenizerCommand};
 use super::tool_calls::{HeaderIds, forced_next};
 use crate::executor::sample::{Proposal, Sampling, draft, verify};
 
@@ -55,9 +54,6 @@ pub struct EngineConfig {
     pub dflash2_host_embed: bool,
     /// Minimum slot context length at which the optional DFly2 QSA-Sparse + MTPFusion sidecar activates.
     pub dflash2_qsa_min_ctx: Option<usize>,
-    pub draft_vocab_file: Option<PathBuf>,
-    pub draft_vocab_size: Option<usize>,
-    pub phase_timing: bool,
     pub prefill_chunk: usize,
     pub kernels: Option<PathBuf>,
     pub fast_startup_parallel: bool,
@@ -79,7 +75,6 @@ pub struct EngineConfig {
     pub tool_call_header_newline: bool,
     pub thinking_budget: Option<usize>,
     pub thinking_answer_reserve: Option<usize>,
-    pub fast_ple_stage: bool,
     qwen_hc_cuda_max_m_cli: bool,
     gemm: String,
     cublaslt: Option<PathBuf>,
@@ -96,9 +91,6 @@ impl Default for EngineConfig {
             dflash2_w8a16: false,
             dflash2_host_embed: false,
             dflash2_qsa_min_ctx: None,
-            draft_vocab_file: None,
-            draft_vocab_size: None,
-            phase_timing: false,
             prefill_chunk: 5,
             kernels: None,
             fast_startup_parallel: false,
@@ -120,7 +112,6 @@ impl Default for EngineConfig {
             tool_call_header_newline: false,
             thinking_budget: None,
             thinking_answer_reserve: None,
-            fast_ple_stage: false,
             qwen_hc_cuda_max_m_cli: false,
             gemm: "triton".to_owned(),
             cublaslt: None,
@@ -129,7 +120,7 @@ impl Default for EngineConfig {
 }
 
 pub const ENGINE_USAGE: &str = "\
- --package FILE.qep | --rank0-package FILE.qep --rank1-package FILE.qep  single-GPU full-model package OR two-rank PP packages\n\
+ --package FILE.qep           single-GPU full-model package\n\
  --kernels DIR --qsa-kernels DIR --checkpoint-dir DIR\n\
  --device0 N --device1 N       CUDA ordinals (defaults 0 and 1)\n\
  --eos-id N                   the only end token (default: the checkpoint's eos ids and <|im_start|>)\n\
@@ -153,16 +144,10 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-moe-fast-kernels DIR  build_kernels.py --set marlin_moe_fast output (defaults to sibling marlin_moe_fast)\n\
  --marlin-moe-fast-config NAME  optional variant override for --marlin-moe-fast (auto or fast kernel symbol name)\n\
  --w8a16-backend triton|marlin --marlin-dense-kernels DIR  int8 qkvz/draft head on dense Marlin in <=16-row calls (default triton)\n\
- --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, graphed uneven batched drafter absorb, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
- --fast-argmax-cuda           Wave D10b (Q50) opt-in multi-CTA Split-V CUDA argmax (lm_argmax_{split,merge}_cuda) and fused mtp_chain_step_link_v4_cuda hidden norm (requires --fast-draft-sampling; 0 B extra VRAM; default off)\n\
- --fast-presence-topk20       Wave D12 opt-in GPU presence-penalty bitmask in lm_topk20_penalized_{split,merge}_cuda for solo Rank-1 top_k<=20 presence-only sampling (requires --fast-draft-sampling; ~31 KiB VRAM when active; default off)\n\
+ --fast-draft-sampling [--topk-cuda-kernels DIR]      coalesced single-sync D2H, Split-V CUDA lm_topk+argmax (opt-in; bit-exact)\n\
+ --fast-argmax-cuda           Wave D10b (Q50) opt-in multi-CTA Split-V CUDA argmax (lm_argmax_{split,merge}_cuda) (requires --fast-draft-sampling; 0 B extra VRAM; default off)\n\
+ --fast-presence-topk20       Wave D12 opt-in GPU presence-penalty bitmask in lm_topk20_penalized_{split,merge}_cuda for solo top_k<=20 presence-only sampling (requires --fast-draft-sampling; ~31 KiB VRAM when active; default off)\n\
  --fast-batch-topk            Wave P4b opt-in multi-slot M=17..64 Split-V CUDA lm_argmax and lm_topk20_penalized_batch_split_cuda (requires --fast-draft-sampling and topk_cuda_v8; <0.5 MiB GPU 1 when sampled, 0 B when off; default off)\n\
- --mtp-fc-w8a16               quantize MTP input fusion weights (fc_embedding/fc_hidden) to Marlin dense W8A16 and drop BF16 copies (-13 MiB VRAM; requires --mtp and --w8a16-backend marlin; default off)\n\
- --mtp-fc-overlap             Wave D8 opt-in concurrent Layer 48 mtp.fc_embedding/fc_hidden overlap on moe_aux stream with dedicated secondary Marlin locks/c_tmp (~385 KiB on drafter; requires --mtp, --mtp-fc-w8a16, --moe-zero-copy-overlap; default off)\n\
- --mtp-single-graph           execute single-request (c1) MTP absorb+chain in one GPU graph with on-device link/sampling (sm80-serve --max-batch >= 2; requires --mtp >= 2, --cuda-graph, --fast-draft-sampling, --draft-head w8a16 or w4a16, --draft-vocab; default off)\n\
- --mtp-batch-fast             Wave P4a opt-in multi-request (batch 2..8) MTP fast path: batch last-row absorb gather, uneven absorb graphs up to batch 8, and graphed multi-request MTP chains (requires --mtp-single-graph and topk_cuda_v8; ~33 KiB GPU 1 when on; default off)\n\
- --mtp-batch-drafts N         Wave P4a opt-in draft horizon N (1..=--mtp) for batches with >=4 requests, leaving c1 and batch 2..3 untouched (default unset)\n\
- --mtp-reuse-qsa-selection    Wave D3 opt-in Layer 48 QSA selection reuse across chained draft steps when every active slot has >512 visible blocks (requires --mtp-single-graph; 100% target-lossless, 0 B extra VRAM; default off)\n\
  --marlin-dense-tiles narrow|wide  dense Marlin calls above 16 rows on 32/48/64-row tiles (default narrow)\n\
  --marlin-dense-fast-decode   Wave Q18 opt-in multi-CTA high-occupancy SM80 M<=8 dense Marlin decode tiles with exact shared memory (requires --w8a16-backend marlin; default off)\n\
  --marlin-dense-n32-decode    Wave D5 opt-in zero-lock 3-stage SM80 N=32 narrow-N dense Marlin decode/absorb tiles for M<=32 (requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
@@ -171,38 +156,20 @@ pub const ENGINE_USAGE: &str = "\
  --marlin-dense-dequant-cublas  Wave P1a opt-in prefill (M>=512) lossless .marlin->BF16 dequant + cuBLASLt Tensor-Core GEMM (+80 MiB/GPU reusable scratch; large replaced W4A16 target heads use N panels; requires --w8a16-backend marlin --gemm cublas; default off)\n\
  --marlin-dense-batch-decode  Wave P1b opt-in M=9..64 multi-CTA occupancy + coalesced Split-K=4 3-stage SM80 batch-decode tiles with exact shared memory (leaves M<=8 and M>64 untouched; requires --w8a16-backend marlin; 0 B extra VRAM; default off)\n\
  --marlin-dense-decode-config auto|NAME  optional m8 tile override for --marlin-dense-fast-decode (default auto)\n\
- --mtp N --mtp-package FILE.qep  MTP speculative decoding with N drafts (1..=7, default off; >4 requires --gdn-kernels cuda-* --gdn-decode-fast and k8 kernels; docs/mtp.md)\n\
- --dflash2-package FILE.json  native SM80 Qwen4-35B-A3B-Dflash2 drafter manifest (single-GPU --package mode only; mutually exclusive with --mtp / --mtp-package; default off)\n\
+ --dflash2-package FILE.json  native SM80 Qwen4-35B-A3B-Dflash2 drafter manifest (single-GPU --package mode only; default off)\n\
  --dflash2-checkpoint-dir DIR  directory containing DFlash2 model.safetensors (defaults to parent of --dflash2-package)\n\
  --dflash2-kernels DIR        directory containing qwen4_dflash2.cubin + manifest.json (defaults to sibling qwen4_dflash2 next to --kernels)\n\
  --dflash2-draft-steps N      DFlash2 speculative draft steps per verify round, 1..=7 (default 7)\n\
  --dflash2-w8a16              quantize DFlash2 5-layer dense backbone weights to Marlin W8A16 on GPU at load (requires --dflash2-package; saves ~722 MiB VRAM and speeds up drafting; default off)\n\
  --dflash2-host-embed         keep DFlash2 embed_tokens on host RAM and stage anchor rows per round (requires --dflash2-package; saves ~0.95 GiB VRAM for 12 GiB GPUs; default off)\n\
  --dflash2-qsa-min-ctx N      minimum slot context length to activate the DFly2 QSA-Sparse + MTPFusion sidecar when present in --dflash2-package (default 8192; 0 = always on)\n\
- --mtp-c1-drafts N            batch-aware Qwen 3.8 c1 MTP draft width (1..=7; requires --mtp; drafts N at c1 and --mtp at c2+, default off)\n\
- --mtp-c1-adaptive-ema        Wave D10d/D11c opt-in host-EMA adaptive c1 draft length (alpha=0.25, init=4.0, 2-bucket 2.45/2.65 -> 4/c1_drafts; requires --mtp-c1-drafts >= 6; 0 B VRAM; default off)\n\
- --mtp-c1-deep-drafts N       Wave D13b opt-in deterministic deep-context solo c1 draft width once slot position >= --mtp-c1-deep-context (1..=--mtp-c1-drafts; requires --mtp and --mtp-c1-drafts; incompatible with --mtp-c1-adaptive-ema; 0 B VRAM; default off)\n\
- --mtp-c1-deep-context POS    context position threshold for --mtp-c1-deep-drafts (default 32768; >= 1; requires --mtp-c1-deep-drafts)\n\
- --adaptive-mtp               confidence-adaptive uniform-batch MTP early-exit (SpecDec++/SVIP; requires --mtp >= 2; default off)\n\
- --adaptive-mtp-threshold P   cumulative draft confidence threshold in (0, 1) (default 0.35; requires --adaptive-mtp)\n\
- --adaptive-mtp-min-drafts K  minimum draft tokens before adaptive early-exit (1..=--mtp, default 1; requires --adaptive-mtp)\n\
- --adaptive-mtp-min-batch N   minimum batch size to activate --adaptive-mtp (1..=16, default 1; requires --adaptive-mtp)\n\
  --draft-head bf16|w8a16|w4a16  MTP proposal head format (default bf16). W4A16 uses grouped Marlin INT4 on the drafter only.\n\
- --draft-vocab FILE.json      pruned draft vocabulary: JSON list of token ids, most frequent first (requires --draft-head w8a16 or w4a16; verification uses the full target vocabulary)\n\
- --draft-vocab-size N         keep only the first N ids of --draft-vocab (default: the whole file)\n\
  --kernel-timing              per-kernel GPU times (eager only; refuses --cuda-graph)\n\
- --pp-peer auto|on|off        PP payload path (default auto: cuMemcpyPeerAsync when the probe passes, else pinned host)\n\
- --pp-split S                 rank 0 runs layers 0..S-1, rank 1 runs S..47 + head (2..=47, default 24)\n\
- --phase-timing               per-round wall-clock phase breakdown (no extra syncs)\n\
  --prefill-chunk N            prompt tokens per step (default 5, max 4096)\n\
- --pp-overlap-prefill          overlap rank 0 prefill step N+1 with rank 1 + drafter step N (opt-in; serial and batched serving)\n\
- --pp-peer-double-buffer       double-buffer rank 0 overlapped prefill peer payload into dedicated peer_staging VRAM to hide PCIe P2P wait (requires --pp-overlap-prefill and --pp-peer auto|on; default off)\n\
- --pp-prefill-async-dma        Wave P2 opt-in dedicated GPU-1 async P2P DMA stream + 2-slot receive ring and async MTP embed H2D overlap during overlapped prefill (requires --pp-overlap-prefill, --pp-peer-double-buffer, and --pp-peer auto|on; ~75 MiB GPU 1 / 0 B GPU 0 when on, 0 B when off; default off)\n\
- --pp-prefill-lossless-pack    Wave V3 (Astra A13) opt-in lossless bit-exact BF16 exponent-delta block compression on PP=2 prefill P2P transfers with incompressible raw fallback (requires --moe-zero-copy-overlap and --pp-peer auto|on; 0 B VRAM when off; default off)\n\
  --ple-decode-cuda           use CUDA PLE gate and short convolution on linear decode (requires --moe-zero-copy-overlap, default off)\n\
  --qsa-decode-fast            Unit P4a opt-in QSA decode fast path (direct pages, packed-5 scorer, bucketed score grid)\n\
  --qsa-prep-overlap           Wave Q23b opt-in secondary-stream overlap of decode qsa_qk_norm_rope_cache and qsa_index_prep (0 B extra VRAM; default off)\n\
- --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore, zero-copy c1_shared_recurrent, async rank-0 commit overlap behind GPU-1 draft, and qsa_extended_ring prep overlap (default off)\n\
+ --fast-commit                Wave D4 opt-in single-launch batched multi-layer commit restore and qsa_extended_ring prep overlap (default off)\n\
  --gdn-decode-fast            Wave Q21 opt-in SM80 CUDA GDN decode fusion (gdn_conv_prepare_ba_cuda + gdn_gated_rms_norm_cuda; requires --gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-prefill-conv-fused     Wave P5a opt-in fused SM80 CUDA prefill conv1d+SiLU+final_state+q/k/v+ba (gdn_conv_prepare_ba_prefill_cuda; requires --gdn-kernels cuda-chunk; 0 B extra VRAM; default off)\n\
  --gdn-prefill-chunk-v5       Wave V3 opt-in direct-g + hoisted-P + 100%-warp-inv + coalesced w_out/u_out GDN chunk prefill v5 (requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused; flat*6144 B when on, 0 B when off; default off)\n\
@@ -261,10 +228,6 @@ pub const ENGINE_USAGE: &str = "\
  --int4-projections-replace   drop the selected BF16 weights and use W4A16 at all M (requires --int4-projections and --marlin-dense-tiles wide; default off)\n\
  --int8-projections LIST      opt-in load-time W8A16 dense Marlin quantization for Qwen families (gdn_out,shared,qsa,hc,ple,lm_head,all; requires --w8a16-backend marlin)\n\
  --int8-projections-replace   drop quantized BF16 originals and serve all M via wide Marlin dense tiles (requires --int8-projections and --marlin-dense-tiles wide)\n\
- --mtp-tree                   opt-in 100% lossless M<=8 MTP tree speculation for solo c1 decode (requires --mtp, --gdn-decode-fast, --qsa-cuda-select, and --max-batch >= 2; default off)\n\
- --mtp-tree-topology MODE     tree preset for --mtp-tree: adaptive (default), deep-asym, fork2, bal2, wide3, bush, fork5, chain\n\
- --mtp-tree-proposal-presence  apply committed reply presence penalties to Fork5 root proposals (default off)\n\
- --mtp-tree-branch-threshold F  adaptive EMA sensitivity scalar in (0, 1] controlling entry into Fork5 tree mode (default 0.80 -> enter EMA 2.00; requires --mtp-tree)\n\
  --fast-native-tokenizer      encode supported Qwen3.8 ASCII prompts in-process (default off; 0 B extra VRAM)\n\
  --fast-native-detokenizer    Wave V5C opt-in in-process Rust ByteLevel detokenizer parsed once from checkpoint tokenizer.json (0 B extra VRAM; falls back cleanly to helper if unsupported; default off)\n\
  --fast-startup-parallel      Wave V5C opt-in multi-threaded single-pass startup: overlaps parallel PLE shard hashing with concurrent Rank 0 & Rank 1 single-pass upload+SHA-256 (100% verified; default off)\n\
@@ -280,10 +243,13 @@ impl EngineConfig {
         argument: &str,
         args: &mut impl Iterator<Item = String>,
     ) -> Result<bool, String> {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for {argument}"))
+        };
         match argument {
             "--cuda-graph" => self.options.cuda_graph = true,
             "--kernel-timing" => self.options.kernel_timing = true,
-            "--phase-timing" => self.phase_timing = true,
             "--qsa-decode-fast" => self.options.qsa_decode_fast = true,
             "--qsa-prep-overlap" => self.options.qsa_prep_overlap = true,
             "--qsa-prep-overlap-prefill" => self.options.qsa_prep_overlap_prefill = true,
@@ -332,10 +298,7 @@ impl EngineConfig {
             "--qsa-scores-prefill-m32" => self.options.qsa_scores_prefill_m32 = true,
             "--shared-int8" => self.options.shared_int8 = true,
             "--fast-pipeline-stage" => self.options.fast_pipeline_stage = true,
-            "--fast-ple-stage" => {
-                self.fast_ple_stage = true;
-                self.options.fast_ple_stage = true;
-            }
+            "--fast-ple-stage" => self.options.fast_ple_stage = true,
             "--moe-zero-copy-overlap" => self.options.moe_zero_copy_overlap = true,
             "--qwen-shared-mlp-overlap" => self.options.qwen_shared_mlp_overlap = true,
             "--marlin-moe-fast" => self.options.marlin_moe_fast = true,
@@ -404,88 +367,15 @@ impl EngineConfig {
             "--int8-projections-replace" => self.options.int8_projections_replace = true,
             "--dflash2-w8a16" => self.dflash2_w8a16 = true,
             "--dflash2-host-embed" => self.dflash2_host_embed = true,
-            "--package"
-            | "--dflash2-package"
-            | "--dflash2-checkpoint-dir"
-            | "--dflash2-kernels"
-            | "--dflash2-draft-steps"
-            | "--dflash2-qsa-min-ctx"
-            | "--prefill-dequant-cache-mib"
-            | "--prefill-chunk"
-            | "--batch-topk-splits"
-            | "--draft-head"
-            | "--draft-vocab"
-            | "--draft-vocab-size"
-            | "--kernels"
-            | "--device0"
-            | "--device1"
-            | "--eos-id"
-            | "--python"
-            | "--tokenizer-helper"
-            | "--tokenizer-command"
-            | "--tokenizer-timeout-secs"
-            | "--gemm"
-            | "--hc-kernels"
-            | "--gdn-kernels"
-            | "--gdn-cuda-kernels"
-            | "--gdn-chunk-cuda-kernels"
-            | "--gemm-triton-ops"
-            | "--small-gemm"
-            | "--cublaslt"
-            | "--cublaslt-tuning"
-            | "--save-cublaslt-tuning"
-            | "--w8a16-tuning"
-            | "--moe-tuning"
-            | "--moe-backend"
-            | "--moe-gpu-layers"
-            | "--moe-expert-cache-slots"
-            | "--moe-align"
-            | "--marlin-kernels"
-            | "--marlin-moe-fast-kernels"
-            | "--marlin-moe-fast-config"
-            | "--router-cuda-kernels"
-            | "--w8a16-backend"
-            | "--marlin-dense-kernels"
-            | "--topk-cuda-kernels"
-            | "--marlin-dense-tiles"
-            | "--marlin-dense-decode-config"
-            | "--qwen-moe-block-size"
-            | "--qwen-hc-cuda"
-            | "--qwen-hc-cuda-kernels"
-            | "--qwen-hc-cuda-max-m"
-            | "--qwen-skinny-bf16"
-            | "--qwen-skinny-bf16-kernels"
-            | "--small-gemm-cuda-kernels"
-            | "--int4-projections"
-            | "--int8-projections"
-            | "--checkpoint-dir"
-            | "--ple-dir"
-            | "--qsa-kernels"
-            | "--qsa-cuda-kernels"
-            | "--qsa-prefill-cuda-kernels"
-            | "--qsa-decode-cuda-splits"
-            | "--qsa-scores-cuda-kernels"
-            | "--max-context"
-            | "--slots" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| format!("missing value for {argument}"))?;
-                self.apply_value(argument, value)?;
+            "--package" => self.package = Some(PathBuf::from(value()?)),
+            "--dflash2-package" => self.dflash2_package = Some(PathBuf::from(value()?)),
+            "--dflash2-checkpoint-dir" => {
+                self.dflash2_checkpoint_dir = Some(PathBuf::from(value()?))
             }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    fn apply_value(&mut self, argument: &str, value: String) -> Result<(), String> {
-        match argument {
-            "--package" => self.package = Some(PathBuf::from(value)),
-            "--dflash2-package" => self.dflash2_package = Some(PathBuf::from(value)),
-            "--dflash2-checkpoint-dir" => self.dflash2_checkpoint_dir = Some(PathBuf::from(value)),
-            "--dflash2-kernels" => self.dflash2_kernels = Some(PathBuf::from(value)),
+            "--dflash2-kernels" => self.dflash2_kernels = Some(PathBuf::from(value()?)),
             "--dflash2-draft-steps" => {
                 self.dflash2_draft_steps = Some(
-                    value
+                    value()?
                         .parse::<usize>()
                         .ok()
                         .filter(|steps| (1..=DFLASH2_STEPS).contains(steps))
@@ -495,20 +385,18 @@ impl EngineConfig {
                 )
             }
             "--dflash2-qsa-min-ctx" => {
-                self.dflash2_qsa_min_ctx = Some(
-                    value
-                        .parse::<usize>()
-                        .map_err(|_| "--dflash2-qsa-min-ctx must be a non-negative integer".to_owned())?,
-                )
+                self.dflash2_qsa_min_ctx = Some(value()?.parse::<usize>().map_err(|_| {
+                    "--dflash2-qsa-min-ctx must be a non-negative integer".to_owned()
+                })?)
             }
             "--prefill-dequant-cache-mib" => {
-                self.options.prefill_dequant_cache_mib = value
+                self.options.prefill_dequant_cache_mib = value()?
                     .parse()
                     .map_err(|_| "--prefill-dequant-cache-mib requires a nonnegative integer")?
             }
             "--prefill-chunk" => {
                 let max_prefill = MAX_LARGE_STEP_TOKENS;
-                self.prefill_chunk = value
+                self.prefill_chunk = value()?
                     .parse::<usize>()
                     .ok()
                     .filter(|count| (1..=max_prefill).contains(count))
@@ -516,7 +404,7 @@ impl EngineConfig {
             }
             "--batch-topk-splits" => {
                 self.options.batch_topk_splits_override = Some(
-                    value
+                    value()?
                         .parse::<u32>()
                         .ok()
                         .filter(|n| (1..=64).contains(n))
@@ -524,49 +412,37 @@ impl EngineConfig {
                 )
             }
             "--draft-head" => {
-                self.options.draft_head = match value.as_str() {
+                self.options.draft_head = match value()?.as_str() {
                     "bf16" => DraftHead::Bf16,
                     "w8a16" => DraftHead::W8a16,
                     "w4a16" => DraftHead::W4a16,
                     _ => return Err("--draft-head must be bf16, w8a16 or w4a16".to_owned()),
                 }
             }
-            "--draft-vocab" => self.draft_vocab_file = Some(PathBuf::from(value)),
-            "--draft-vocab-size" => {
-                self.draft_vocab_size = Some(
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|count| *count > 0)
-                        .ok_or_else(|| {
-                            "--draft-vocab-size must be a positive integer".to_owned()
-                        })?,
-                )
-            }
-            "--kernels" => self.kernels = Some(PathBuf::from(value)),
+            "--kernels" => self.kernels = Some(PathBuf::from(value()?)),
             "--device0" => {
-                self.device0 = value
+                self.device0 = value()?
                     .parse()
                     .map_err(|_| "--device0 must be an integer".to_owned())?
             }
             "--device1" => {
-                self.device1 = value
+                self.device1 = value()?
                     .parse()
                     .map_err(|_| "--device1 must be an integer".to_owned())?
             }
             "--eos-id" => {
                 self.eos_id = Some(
-                    value
+                    value()?
                         .parse()
                         .map_err(|_| "--eos-id must be an integer".to_owned())?,
                 )
             }
-            "--python" => self.python = PathBuf::from(value),
-            "--tokenizer-helper" => self.tokenizer_helper = PathBuf::from(value),
-            "--tokenizer-command" => self.tokenizer_command = Some(PathBuf::from(value)),
+            "--python" => self.python = PathBuf::from(value()?),
+            "--tokenizer-helper" => self.tokenizer_helper = PathBuf::from(value()?),
+            "--tokenizer-command" => self.tokenizer_command = Some(PathBuf::from(value()?)),
             "--tokenizer-timeout-secs" => {
                 self.tokenizer_timeout = std::time::Duration::from_secs(
-                    value
+                    value()?
                         .parse::<u64>()
                         .ok()
                         .filter(|secs| *secs > 0)
@@ -575,26 +451,26 @@ impl EngineConfig {
                         })?,
                 )
             }
-            "--gemm" => self.gemm = value,
-            "--hc-kernels" => self.options.hc_kernels = HcKernels::parse(&value)?,
-            "--gdn-kernels" => self.options.gdn_kernels = GdnKernels::parse(&value)?,
-            "--gdn-cuda-kernels" => self.options.gdn_cuda_kernels = Some(PathBuf::from(value)),
+            "--gemm" => self.gemm = value()?,
+            "--hc-kernels" => self.options.hc_kernels = HcKernels::parse(&value()?)?,
+            "--gdn-kernels" => self.options.gdn_kernels = GdnKernels::parse(&value()?)?,
+            "--gdn-cuda-kernels" => self.options.gdn_cuda_kernels = Some(PathBuf::from(value()?)),
             "--gdn-chunk-cuda-kernels" => {
-                self.options.gdn_chunk_cuda_kernels = Some(PathBuf::from(value))
+                self.options.gdn_chunk_cuda_kernels = Some(PathBuf::from(value()?))
             }
             "--gemm-triton-ops" => {
-                self.options.gemm_triton_families = GemmFamily::parse_list(&value)?
+                self.options.gemm_triton_families = GemmFamily::parse_list(&value()?)?
             }
-            "--small-gemm" => self.options.small_gemm = SmallGemm::parse(&value)?,
-            "--cublaslt" => self.cublaslt = Some(PathBuf::from(value)),
-            "--cublaslt-tuning" => self.options.cublaslt_tuning = Some(PathBuf::from(value)),
+            "--small-gemm" => self.options.small_gemm = SmallGemm::parse(&value()?)?,
+            "--cublaslt" => self.cublaslt = Some(PathBuf::from(value()?)),
+            "--cublaslt-tuning" => self.options.cublaslt_tuning = Some(PathBuf::from(value()?)),
             "--save-cublaslt-tuning" => {
-                self.options.save_cublaslt_tuning = Some(PathBuf::from(value))
+                self.options.save_cublaslt_tuning = Some(PathBuf::from(value()?))
             }
-            "--w8a16-tuning" => self.options.w8a16_tuning = Some(PathBuf::from(value)),
-            "--moe-tuning" => self.options.moe_tuning = Some(PathBuf::from(value)),
+            "--w8a16-tuning" => self.options.w8a16_tuning = Some(PathBuf::from(value()?)),
+            "--moe-tuning" => self.options.moe_tuning = Some(PathBuf::from(value()?)),
             "--moe-backend" => {
-                self.options.moe_backend = match value.as_str() {
+                self.options.moe_backend = match value()?.as_str() {
                     "triton" => MoeBackend::Triton,
                     "marlin" => MoeBackend::Marlin,
                     "marlin-hybrid" => MoeBackend::MarlinHybrid,
@@ -606,12 +482,13 @@ impl EngineConfig {
                 }
             }
             "--moe-gpu-layers" => {
-                self.options.moe_gpu_layers = Some(value.parse::<usize>().map_err(|_| {
-                    "--moe-gpu-layers must be a nonnegative integer".to_owned()
-                })?);
+                self.options.moe_gpu_layers =
+                    Some(value()?.parse::<usize>().map_err(|_| {
+                        "--moe-gpu-layers must be a nonnegative integer".to_owned()
+                    })?);
             }
             "--moe-expert-cache-slots" => {
-                let slots = value
+                let slots = value()?
                     .parse::<usize>()
                     .ok()
                     .filter(|&c| c > 0)
@@ -620,36 +497,37 @@ impl EngineConfig {
                     })?;
                 self.options.moe_expert_cache_slots = Some(slots);
             }
-            "--moe-align" => self.options.moe_align = MoeAlign::parse(&value)?,
-            "--marlin-kernels" => self.options.marlin_kernels = Some(PathBuf::from(value)),
+            "--moe-align" => self.options.moe_align = MoeAlign::parse(&value()?)?,
+            "--marlin-kernels" => self.options.marlin_kernels = Some(PathBuf::from(value()?)),
             "--marlin-moe-fast-kernels" => {
-                self.options.marlin_moe_fast_kernels = Some(PathBuf::from(value))
+                self.options.marlin_moe_fast_kernels = Some(PathBuf::from(value()?))
             }
-            "--marlin-moe-fast-config" => self.options.marlin_moe_fast_config = Some(value),
+            "--marlin-moe-fast-config" => self.options.marlin_moe_fast_config = Some(value()?),
             "--router-cuda-kernels" => {
-                self.options.router_cuda_kernels = Some(PathBuf::from(value))
+                self.options.router_cuda_kernels = Some(PathBuf::from(value()?))
             }
-            "--w8a16-backend" => self.options.w8a16_backend = W8a16Backend::parse(&value)?,
+            "--w8a16-backend" => self.options.w8a16_backend = W8a16Backend::parse(&value()?)?,
             "--marlin-dense-kernels" => {
-                self.options.marlin_dense_kernels = Some(PathBuf::from(value))
+                self.options.marlin_dense_kernels = Some(PathBuf::from(value()?))
             }
-            "--topk-cuda-kernels" => self.options.topk_cuda_kernels = Some(PathBuf::from(value)),
+            "--topk-cuda-kernels" => self.options.topk_cuda_kernels = Some(PathBuf::from(value()?)),
             "--marlin-dense-tiles" => {
-                self.options.marlin_dense_tiles = MarlinDenseTiles::parse(&value)?
+                self.options.marlin_dense_tiles = MarlinDenseTiles::parse(&value()?)?
             }
             "--marlin-dense-decode-config" => {
-                validate_marlin_dense_decode_config(&value)?;
-                self.options.marlin_dense_decode_config = Some(value);
+                let name = value()?;
+                validate_marlin_dense_decode_config(&name)?;
+                self.options.marlin_dense_decode_config = Some(name);
             }
             "--qwen-moe-block-size" => {
-                self.options.qwen_moe_block_size = QwenMoeBlockSize::parse(&value)?
+                self.options.qwen_moe_block_size = QwenMoeBlockSize::parse(&value()?)?
             }
-            "--qwen-hc-cuda" => self.options.qwen_hc_cuda = QwenHcCudaMode::parse(&value)?,
+            "--qwen-hc-cuda" => self.options.qwen_hc_cuda = QwenHcCudaMode::parse(&value()?)?,
             "--qwen-hc-cuda-kernels" => {
-                self.options.qwen_hc_cuda_kernels = Some(PathBuf::from(value))
+                self.options.qwen_hc_cuda_kernels = Some(PathBuf::from(value()?))
             }
             "--qwen-hc-cuda-max-m" => {
-                self.options.qwen_hc_cuda_max_m = value
+                self.options.qwen_hc_cuda_max_m = value()?
                     .parse::<usize>()
                     .ok()
                     .filter(|m| (1..=HC_CUDA_MAX_M as usize).contains(m))
@@ -658,59 +536,64 @@ impl EngineConfig {
                     })?;
                 self.qwen_hc_cuda_max_m_cli = true;
             }
-            "--qwen-skinny-bf16" => {
-                let mode = SkinnyBf16Mode::parse(&value)?;
-                if mode.is_enabled() {
+            "--qwen-skinny-bf16" => match value()?.as_str() {
+                "off" => {}
+                "scalar" | "tc-reg" | "auto" => {
                     return Err("--qwen-skinny-bf16 was retired in v18; omit it or pass --qwen-skinny-bf16 off (use --small-gemm fused --qwen-fused-mlp-tc)".to_owned());
                 }
-                self.options.qwen_skinny_bf16 = mode;
-            }
+                _ => {
+                    return Err("--qwen-skinny-bf16 must be off, scalar, tc-reg or auto".to_owned());
+                }
+            },
             "--qwen-skinny-bf16-kernels" => {
+                value()?;
                 return Err(
                     "--qwen-skinny-bf16-kernels was retired in v18 with --qwen-skinny-bf16"
                         .to_owned(),
                 );
             }
             "--small-gemm-cuda-kernels" => {
-                self.options.small_gemm_cuda_kernels = Some(PathBuf::from(value))
+                self.options.small_gemm_cuda_kernels = Some(PathBuf::from(value()?))
             }
             "--int4-projections" => {
-                self.options.int4_projections = Int8ProjectionFamily::parse_int4_list(&value)?
+                self.options.int4_projections = Int8ProjectionFamily::parse_int4_list(&value()?)?
             }
             "--int8-projections" => {
-                self.options.int8_projections = Int8ProjectionFamily::parse_list(&value)?
+                self.options.int8_projections = Int8ProjectionFamily::parse_list(&value()?)?
             }
-            "--checkpoint-dir" | "--ple-dir" => self.options.host_dir = Some(PathBuf::from(value)),
-            "--qsa-kernels" => self.options.qsa_kernels = Some(PathBuf::from(value)),
-            "--qsa-cuda-kernels" => self.options.qsa_cuda_kernels = Some(PathBuf::from(value)),
+            "--checkpoint-dir" | "--ple-dir" => {
+                self.options.host_dir = Some(PathBuf::from(value()?))
+            }
+            "--qsa-kernels" => self.options.qsa_kernels = Some(PathBuf::from(value()?)),
+            "--qsa-cuda-kernels" => self.options.qsa_cuda_kernels = Some(PathBuf::from(value()?)),
             "--qsa-prefill-cuda-kernels" => {
-                self.options.qsa_prefill_cuda_kernels = Some(PathBuf::from(value))
+                self.options.qsa_prefill_cuda_kernels = Some(PathBuf::from(value()?))
             }
             "--qsa-decode-cuda-splits" => {
-                self.options.qsa_decode_cuda_splits = Some(QsaDecodeCudaSplits::parse(&value)?)
+                self.options.qsa_decode_cuda_splits = Some(QsaDecodeCudaSplits::parse(&value()?)?)
             }
             "--qsa-scores-cuda-kernels" => {
-                self.options.qsa_scores_cuda_kernels = Some(PathBuf::from(value))
+                self.options.qsa_scores_cuda_kernels = Some(PathBuf::from(value()?))
             }
             "--max-context" => {
                 self.options.max_context = Some(
-                    value
+                    value()?
                         .parse()
                         .map_err(|_| "--max-context must be a positive integer".to_owned())?,
                 )
             }
             "--slots" => {
                 self.options.slots = Some(
-                    value
+                    value()?
                         .parse()
                         .ok()
                         .filter(|slots| (1..=MAX_REQUESTS).contains(slots))
                         .ok_or_else(|| format!("--slots must be in 1..={MAX_REQUESTS}"))?,
                 )
             }
-            _ => unreachable!("apply() gates the flag list"),
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn is_single_gpu(&self) -> bool {
@@ -739,22 +622,6 @@ impl EngineConfig {
     /// Cross-flag checks; resolves `--gemm`.
     pub fn finish(&mut self) -> Result<(), String> {
         self.options.validate_int4_projections()?;
-        let prefill_limit = MAX_LARGE_STEP_TOKENS;
-        if !(1..=prefill_limit).contains(&self.prefill_chunk) {
-            return Err(format!("--prefill-chunk must be in 1..={prefill_limit}"));
-        }
-        if let Some(slots) = self.options.slots
-            && slots > MAX_REQUESTS
-        {
-            return Err(format!("--slots must be in 1..={MAX_REQUESTS}"));
-        }
-        if let Some(steps) = self.dflash2_draft_steps
-            && !(1..=DFLASH2_STEPS).contains(&steps)
-        {
-            return Err(format!(
-                "--dflash2-draft-steps must be in 1..={DFLASH2_STEPS}"
-            ));
-        }
         if self.dflash2_package.is_none() {
             if self.dflash2_checkpoint_dir.is_some() {
                 return Err("--dflash2-checkpoint-dir requires --dflash2-package".to_owned());
@@ -842,13 +709,12 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if self.options.qwen_moe_block_size != QwenMoeBlockSize::M8
-            && self
-                .options
-                .marlin_moe_fast_config
-                .as_deref()
-                .is_some_and(|cfg| cfg != "auto")
-        {
+        let pins_one_moe_kernel = self
+            .options
+            .marlin_moe_fast_config
+            .as_deref()
+            .is_some_and(|cfg| cfg != "auto");
+        if self.options.qwen_moe_block_size != QwenMoeBlockSize::M8 && pins_one_moe_kernel {
             return Err(
                 "--marlin-moe-fast-config cannot pin a single kernel when --qwen-moe-block-size switches block sizes (use auto or omit)"
                     .to_owned(),
@@ -868,12 +734,7 @@ impl EngineConfig {
             if !self.options.marlin_moe_fast {
                 return Err("--qwen-moe-fused-swiglu requires --marlin-moe-fast".to_owned());
             }
-            if self
-                .options
-                .marlin_moe_fast_config
-                .as_deref()
-                .is_some_and(|cfg| cfg != "auto")
-            {
+            if pins_one_moe_kernel {
                 return Err(
                     "--qwen-moe-fused-swiglu requires --marlin-moe-fast-config auto".to_owned(),
                 );
@@ -893,12 +754,7 @@ impl EngineConfig {
             if !self.options.marlin_moe_fast {
                 return Err("--qwen-moe-m8-dp requires --marlin-moe-fast".to_owned());
             }
-            if self
-                .options
-                .marlin_moe_fast_config
-                .as_deref()
-                .is_some_and(|cfg| cfg != "auto")
-            {
+            if pins_one_moe_kernel {
                 return Err("--qwen-moe-m8-dp requires --marlin-moe-fast-config auto".to_owned());
             }
         }
@@ -906,12 +762,7 @@ impl EngineConfig {
             if !self.options.marlin_moe_fast {
                 return Err("--qwen-moe-w2-dp requires --marlin-moe-fast".to_owned());
             }
-            if self
-                .options
-                .marlin_moe_fast_config
-                .as_deref()
-                .is_some_and(|cfg| cfg != "auto")
-            {
+            if pins_one_moe_kernel {
                 return Err("--qwen-moe-w2-dp requires --marlin-moe-fast-config auto".to_owned());
             }
         }
@@ -961,12 +812,8 @@ impl EngineConfig {
         if self.options.qwen_moe_silu_reduce_v2 && !self.options.moe_zero_copy_overlap {
             return Err("--qwen-moe-silu-reduce-v2 requires --moe-zero-copy-overlap".to_owned());
         }
-        if self.options.qwen_moe_reduce_v3 && !self.options.moe_zero_copy_overlap {
-            return Err("--qwen-moe-reduce-v3 requires --moe-zero-copy-overlap".to_owned());
-        }
         if self.options.fast_gpu_embed_ple_upload
-            && (!self.options.moe_zero_copy_overlap
-                || !(self.fast_ple_stage || self.options.fast_ple_stage))
+            && (!self.options.moe_zero_copy_overlap || !self.options.fast_ple_stage)
         {
             return Err(
                 "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
@@ -978,14 +825,6 @@ impl EngineConfig {
         }
         if self.options.ple_prefill_cuda && !self.options.moe_zero_copy_overlap {
             return Err("--ple-prefill-cuda requires --moe-zero-copy-overlap".to_owned());
-        }
-        if self.options.qsa_merge_one_head_cta
-            && !(self.options.qsa_decode_cuda || self.options.qsa_prefill_fast)
-        {
-            return Err(
-                "--qsa-merge-one-head-cta requires --qsa-decode-cuda or --qsa-prefill-fast"
-                    .to_owned(),
-            );
         }
         if self.options.gdn_prefill_chunk_v4
             && (self.options.gdn_kernels != GdnKernels::CudaChunk
@@ -1003,11 +842,6 @@ impl EngineConfig {
             return Err(
                 "--gdn-prefill-chunk-v5 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
                     .to_owned(),
-            );
-        }
-        if self.options.qwen_hc_up_bf16_fused_large_m && !self.options.qwen_hc_cuda.is_enabled() {
-            return Err(
-                "--qwen-hc-up-bf16-fused-large-m requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
             );
         }
         if self.options.qwen_moe_dp_v2
@@ -1084,21 +918,6 @@ impl EngineConfig {
             {
                 return Err("--qwen-hc-cuda conflicts with --int8-projections hc".to_owned());
             }
-        }
-        if self.options.qwen_skinny_bf16.is_enabled()
-            && !matches!(self.options.gemm, GemmBackend::Cublas { .. })
-        {
-            return Err("--qwen-skinny-bf16 requires --gemm cublas".to_owned());
-        }
-        if self.options.qwen_skinny_bf16.is_enabled()
-            && self.options.qwen_skinny_bf16_kernels.is_none()
-        {
-            return Err("--qwen-skinny-bf16 requires --qwen-skinny-bf16-kernels".to_owned());
-        }
-        if !self.options.qwen_skinny_bf16.is_enabled()
-            && self.options.qwen_skinny_bf16_kernels.is_some()
-        {
-            return Err("--qwen-skinny-bf16-kernels requires --qwen-skinny-bf16".to_owned());
         }
         if !self.options.qwen_fused_mlp_tc
             && !self.options.qwen_fused_shared_down
@@ -1223,14 +1042,6 @@ impl EngineConfig {
                 return Err("--marlin-dense-dequant-cublas requires --gemm cublas".to_owned());
             }
         }
-        if self.options.prefill_w8a8_int8_tc {
-            if !matches!(self.options.w8a16_backend, W8a16Backend::Marlin) {
-                return Err("--prefill-w8a8-int8-tc requires --w8a16-backend marlin".to_owned());
-            }
-            if matches!(self.options.gemm, GemmBackend::Triton) {
-                return Err("--prefill-w8a8-int8-tc requires --gemm cublas".to_owned());
-            }
-        }
         if !self.options.int8_projections.is_empty()
             && !matches!(self.options.w8a16_backend, W8a16Backend::Marlin)
         {
@@ -1267,13 +1078,7 @@ impl EngineConfig {
                 );
             }
         }
-        let allow_router_cuda = self.options.moe_zero_copy_overlap
-            || ((self.prefill_chunk > MAX_STEP_TOKENS
-                || self.options.qwen_moe_block_size.max_block_size() > 8
-                || self.options.qwen_fast_moe_align
-                || self.options.qwen_fast_moe_align_decode)
-                && self.options.moe_backend.uses_marlin());
-        if !allow_router_cuda
+        if !self.uses_router_cuda()
             && !self.options.fast_packed_lookahead
             && self.options.router_cuda_kernels.is_some()
         {
@@ -1282,9 +1087,7 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if !(self.options.qsa_prefill_fast
-            || self.options.qsa_decode_cuda
-            || self.options.qsa_prefill_attn_tc)
+        if !(self.options.qsa_prefill_fast || self.options.qsa_decode_cuda)
             && self.options.qsa_prefill_cuda_kernels.is_some()
         {
             return Err(
@@ -1323,14 +1126,8 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        if self.options.gdn_fused_norm && !self.options.gdn_decode_fast {
-            return Err("--gdn-fused-norm requires --gdn-decode-fast".to_owned());
-        }
         if self.options.gdn_linear_conv_window_commit && !self.options.gdn_decode_fast {
             return Err("--gdn-linear-conv-window-commit requires --gdn-decode-fast".to_owned());
-        }
-        if self.options.gdn_delta_replay_v2 && !self.options.gdn_delta_replay {
-            return Err("--gdn-delta-replay-v2 requires --gdn-delta-replay".to_owned());
         }
         if self.options.gdn_delta_replay
             && !matches!(
@@ -1379,12 +1176,6 @@ impl EngineConfig {
                 self.options.draft_head.as_str()
             ));
         }
-        if self.draft_vocab_size.is_some() && self.draft_vocab_file.is_none() {
-            return Err("--draft-vocab-size requires --draft-vocab".to_owned());
-        }
-        if self.draft_vocab_file.is_some() && self.options.draft_head == DraftHead::Bf16 {
-            return Err("--draft-vocab requires --draft-head w8a16 or w4a16".to_owned());
-        }
         if !self.options.fast_draft_sampling && self.options.topk_cuda_kernels.is_some() {
             return Err("--topk-cuda-kernels requires --fast-draft-sampling".to_owned());
         }
@@ -1403,9 +1194,6 @@ impl EngineConfig {
                     .to_owned(),
             );
         }
-        let fast_ple_stage = self.fast_ple_stage || self.options.fast_ple_stage;
-        self.fast_ple_stage = fast_ple_stage;
-        self.options.fast_ple_stage = fast_ple_stage;
         let dflash2_steps = if self.dflash2_enabled() {
             self.dflash2_draft_steps()
         } else {
@@ -1415,6 +1203,31 @@ impl EngineConfig {
             self.options.max_decode_tokens = Some(dflash2_steps.saturating_add(1));
         }
         Ok(())
+    }
+
+    /// Whether anything needs the router_cuda kernel set.
+    fn uses_router_cuda(&self) -> bool {
+        self.options.moe_zero_copy_overlap
+            || ((self.prefill_chunk > MAX_STEP_TOKENS
+                || self.options.qwen_moe_block_size.max_block_size() > 8
+                || self.options.qwen_fast_moe_align
+                || self.options.qwen_fast_moe_align_decode)
+                && self.options.moe_backend.uses_marlin())
+    }
+
+    /// Executor options for a full model with its head on one GPU.
+    fn single_gpu_options(&self, model: QwenModelSpec) -> ExecutorOptions {
+        ExecutorOptions {
+            final_head: true,
+            head_topk_check: self.check_topk,
+            layers: Some((0, model.last_layer)),
+            router_cuda_kernels: self
+                .options
+                .router_cuda_kernels
+                .clone()
+                .filter(|_| self.uses_router_cuda()),
+            ..self.options.clone()
+        }
     }
 
     pub fn tokenizer_command(&self) -> Result<TokenizerCommand, String> {
@@ -1445,47 +1258,6 @@ impl EngineConfig {
     }
 }
 
-/// Reads a `--draft-vocab` file: a JSON list of token ids, most
-/// frequent first (`tools/draft_vocab.py`). `size` keeps the first
-/// `size` ids (the most frequent ones); asking for more ids than the
-/// file holds is an error, never a silent clamp.
-pub fn load_draft_vocab(path: &Path, size: Option<usize>) -> Result<DraftVocab, Box<dyn Error>> {
-    let value: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    let entries = value
-        .as_array()
-        .ok_or("--draft-vocab file must be a JSON list of token ids")?;
-    if let Some(size) = size
-        && size > entries.len()
-    {
-        return Err(format!(
-            "--draft-vocab-size {size} exceeds the {} ids in {}",
-            entries.len(),
-            path.display()
-        )
-        .into());
-    }
-    let all = entries
-        .iter()
-        .map(|entry| {
-            entry
-                .as_i64()
-                .and_then(|id| i32::try_from(id).ok())
-                .ok_or_else(|| "--draft-vocab entries must be integer token ids".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let keep = size.unwrap_or(all.len());
-    // tools/draft_vocab.py writes ids sorted ascending, not by frequency: truncating such a
-    // file keeps the lowest ids (dropping EOS near 248044), so only whole files are allowed.
-    if keep < all.len() && all.windows(2).all(|pair| pair[0] < pair[1]) {
-        return Err(
-            "--draft-vocab-size needs a frequency-ordered id file; this one is sorted by id \
-                    (use the whole file or re-rank it most frequent first)"
-                .into(),
-        );
-    }
-    Ok(DraftVocab::new(all[..keep].to_vec())?)
-}
-
 fn append_eos_ids(ids: &mut Vec<i64>, value: &Value) {
     if let Some(id) = value.as_i64() {
         if !ids.contains(&id) {
@@ -1498,7 +1270,7 @@ fn append_eos_ids(ids: &mut Vec<i64>, value: &Value) {
     }
 }
 
-pub fn eos_ids_from_configs(config: &Value, generation: Option<&Value>) -> Vec<i64> {
+fn eos_ids_from_configs(config: &Value, generation: Option<&Value>) -> Vec<i64> {
     let mut ids = Vec::new();
     append_eos_ids(&mut ids, &config["text_config"]["eos_token_id"]);
     append_eos_ids(&mut ids, &config["eos_token_id"]);
@@ -1508,18 +1280,13 @@ pub fn eos_ids_from_configs(config: &Value, generation: Option<&Value>) -> Vec<i
     ids
 }
 
-/// The id `tokenizer_config.json` gives an added token string.
-fn added_token_id(tokenizer_config: &Value, content: &str) -> Option<i64> {
+/// The id `tokenizer_config.json` gives `<|im_start|>`.
+fn im_start_id(tokenizer_config: &Value) -> Option<i64> {
     tokenizer_config["added_tokens_decoder"]
         .as_object()?
         .iter()
-        .find(|(_, token)| token["content"] == content)
+        .find(|(_, token)| token["content"] == "<|im_start|>")
         .and_then(|(id, _)| id.parse().ok())
-}
-
-/// The id `tokenizer_config.json` gives `<|im_start|>`.
-pub fn im_start_id(tokenizer_config: &Value) -> Option<i64> {
-    added_token_id(tokenizer_config, "<|im_start|>")
 }
 
 /// End ids from the checkpoint plus <|im_start|>, or the --eos-id override.
@@ -1540,25 +1307,20 @@ pub fn eos_ids(config: &EngineConfig) -> Result<Vec<i64>, Box<dyn Error>> {
         Err(error) => return Err(error.into()),
     };
     let mut ids = eos_ids_from_configs(&config_json, generation.as_ref());
-    let tok_cfg = std::fs::read(checkpoint.join("tokenizer_config.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let compat_tok_cfg = std::fs::read(
-        checkpoint
-            .join("tokenizer-compat")
-            .join("tokenizer_config.json"),
-    )
-    .ok()
-    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     if ids.is_empty() {
         return Err("checkpoint configs have no eos_token_id; use --eos-id".into());
     }
     // A generated `<|im_start|>` opens a made-up next turn, so it ends the
     // reply too. Without the file or the token the set stays as it was.
-    let im_start = tok_cfg
-        .as_ref()
-        .and_then(im_start_id)
-        .or_else(|| compat_tok_cfg.as_ref().and_then(im_start_id));
+    let im_start = [
+        "tokenizer_config.json",
+        "tokenizer-compat/tokenizer_config.json",
+    ]
+    .iter()
+    .find_map(|file| {
+        let bytes = std::fs::read(checkpoint.join(file)).ok()?;
+        im_start_id(&serde_json::from_slice(&bytes).ok()?)
+    });
     match im_start {
         Some(id) if !ids.contains(&id) => ids.push(id),
         Some(_) => {}
@@ -1583,18 +1345,6 @@ fn require_supported_ampere_sm(context: &Context) -> Result<(), String> {
     Ok(())
 }
 
-/// A fully loaded single-GPU full-model engine.
-pub struct LoadedSingleRankEngine<'ctx> {
-    pub generator: SingleRankGenerator<'ctx>,
-}
-
-/// A fully loaded single-GPU `Qwen4-35B-A3B` target plus its co-resident GPU-0
-/// native SM80 `Qwen4DFlash2Drafter`.
-pub struct LoadedSingleRankDFlash2Engine<'ctx> {
-    pub generator: SingleRankGenerator<'ctx>,
-    pub drafter: Qwen4DFlash2Drafter<'ctx>,
-}
-
 /// Loads one full-model `Qwen4-35B-A3B` package on `device_ordinal` with GPU-0
 /// DFlash2 target hidden taps enabled, and loads the pure native Rust + SM80 CUDA
 /// [`Qwen4DFlash2Drafter`] on the same device sharing `lm_head` and `embed_tokens`.
@@ -1602,8 +1352,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     contexts: &'ctx mut EngineContexts,
     config: &EngineConfig,
     device_ordinal: i32,
-    record_margins: bool,
-) -> Result<LoadedSingleRankDFlash2Engine<'ctx>, Box<dyn Error>> {
+) -> Result<SingleRankDFlash2Backend<'ctx>, Box<dyn Error>> {
     let (package_path, kernels) = config
         .require_single_gpu_package()
         .map_err(Box::<dyn Error>::from)?;
@@ -1616,39 +1365,19 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         .clone()
         .or_else(|| dflash2_pkg_path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let dflash2_kernels_dir = config.dflash2_kernels.clone().unwrap_or_else(|| {
-        kernels
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("qwen4_dflash2")
-    });
-    let topk_kernels_dir = config.options.topk_cuda_kernels.clone().unwrap_or_else(|| {
-        kernels
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("topk_cuda")
-    });
-    let small_gemm_kernels_dir = config
-        .options
-        .small_gemm_cuda_kernels
-        .clone()
-        .unwrap_or_else(|| {
+    let kernel_set = |configured: &Option<PathBuf>, name: &str| {
+        configured.clone().unwrap_or_else(|| {
             kernels
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
-                .join("small_gemm_cuda")
-        });
-
-    let marlin_dense_kernels_dir = config
-        .options
-        .marlin_dense_kernels
-        .clone()
-        .unwrap_or_else(|| {
-            kernels
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("marlin_dense")
-        });
+                .join(name)
+        })
+    };
+    let dflash2_kernels_dir = kernel_set(&config.dflash2_kernels, "qwen4_dflash2");
+    let topk_kernels_dir = kernel_set(&config.options.topk_cuda_kernels, "topk_cuda");
+    let small_gemm_kernels_dir =
+        kernel_set(&config.options.small_gemm_cuda_kernels, "small_gemm_cuda");
+    let marlin_dense_kernels_dir = kernel_set(&config.options.marlin_dense_kernels, "marlin_dense");
 
     let t_start = std::time::Instant::now();
     let dflash2_manifest = DFlash2Manifest::load_file(dflash2_pkg_path)?;
@@ -1665,7 +1394,6 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     }
 
     let fast_startup_parallel = config.fast_startup_parallel;
-    let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
     let can_reuse_target_w8_head = config.options.draft_head == DraftHead::W8a16
         && config
             .options
@@ -1679,29 +1407,8 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     let defer_lm_head_drop =
         config.options.replaces_target_head() && !can_reuse_target_w8_head && !can_reuse_target_w4_head;
     let base_options = ExecutorOptions {
-        pipeline_payload: false,
-        final_head: true,
-        head_multi: false,
-        head_margins: record_margins,
-        head_topk_check: config.check_topk,
-        layers: Some((0, model.last_layer)),
-        save_cublaslt_tuning: None,
-        fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
         defer_replaced_lm_head_drop: defer_lm_head_drop,
-        fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
-        fast_packed_lookahead: false,
-        router_cuda_kernels: if config.options.moe_zero_copy_overlap
-            || ((config.prefill_chunk > MAX_STEP_TOKENS
-                || config.options.qwen_moe_block_size.max_block_size() > 8
-                || config.options.qwen_fast_moe_align
-                || config.options.qwen_fast_moe_align_decode)
-                && config.options.moe_backend.uses_marlin())
-        {
-            config.options.router_cuda_kernels.clone()
-        } else {
-            None
-        },
-        ..config.options.clone()
+        ..config.single_gpu_options(model)
     };
 
     *contexts = EngineContexts::default();
@@ -1722,11 +1429,8 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
             Box<dyn Error>,
         > {
             let (mut executor, target_timing, dflash2_mapped) = if fast_startup_parallel {
-                let (options, deferred_ple, _) = open_host_tensors_deferred_ple_shared_cache(
-                    pkg.manifest(),
-                    &base_options,
-                    Some(Arc::clone(&host_cache)),
-                )?;
+                let (options, deferred_ple, _) =
+                    open_host_tensors_deferred_ple(pkg.manifest(), &base_options)?;
                 let (load_res, ple_res, df_res) = std::thread::scope(|scope| {
                     let ple_handle = deferred_ple.map(|d| scope.spawn(move || d.verify(12)));
                     let df_handle = scope.spawn(|| {
@@ -1759,16 +1463,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 let dflash2_mapped = df_res?;
                 (executor, timing, dflash2_mapped)
             } else {
-                let (options, _) = {
-                    let mut guard = host_cache
-                        .lock()
-                        .expect("verified host cache mutex poisoned");
-                    open_host_tensors_from_manifest_cached(
-                        pkg.manifest(),
-                        &base_options,
-                        &mut guard,
-                    )?
-                };
+                let (options, _) = open_host_tensors_from_manifest(pkg.manifest(), &base_options)?;
                 let (executor, timing) =
                     Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
                 let dflash2_mapped =
@@ -1778,14 +1473,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
             if !executor.has_embedding() {
                 return Err("single-GPU package has no embed_tokens.weight".into());
             }
-            let (combine_mean_fn, num_warps, smem) =
-                DFlash2KernelPack::load_combine_mean_function(context, &dflash2_kernels_dir)?;
-            executor.enable_dflash2_taps(
-                combine_mean_fn,
-                num_warps,
-                smem,
-                dflash2_manifest.config.target_layers_array()?,
-            )?;
+            executor.enable_dflash2_taps(dflash2_manifest.config.target_layers_array()?)?;
             if dflash2_manifest.has_qsa_sidecar {
                 executor.enable_dflash2_qsa_sidecar_taps_with_min_ctx(qsa_min_ctx)?;
             }
@@ -1827,22 +1515,17 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                         config.options.marlin_dense_decode_config.as_deref(),
                         config.options.marlin_dense_n32_decode,
                         config.options.marlin_dense_sk4_decode,
-                        false,
                         config.options.marlin_dense_batch_decode,
                         false,
                         0,
-                        None,
                         config.options.draft_head == DraftHead::W4a16,
                     )?,
                 )
             } else {
                 None
             };
-            let topk = crate::executor::topk_cuda::TopkCudaBackend::load_with_spec(
-                context,
-                &topk_kernels_dir,
-                model,
-            )?;
+            let topk =
+                crate::executor::topk_cuda::TopkCudaBackend::load(context, &topk_kernels_dir)?;
             let small_gemm = if small_gemm_kernels_dir.join("manifest.json").exists() {
                 Some(crate::executor::small_gemm_cuda::SmallGemmCudaBackend::load(
                     context,
@@ -1930,7 +1613,6 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
                 let (weight, scales) = dense.quantize_u4(
                     &drafter_stream,
                     shared_lm_head.buffer(),
-                    None,
                     vocab_size,
                     model.hidden_size,
                 )?;
@@ -1972,7 +1654,7 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
     } else {
         None
     };
-    let drafter = Qwen4DFlash2Drafter::new_with_qsa_sidecar(
+    let drafter = Qwen4DFlash2Drafter::new(
         context,
         drafter_stream,
         blas,
@@ -2020,36 +1702,20 @@ pub fn load_single_gpu_dflash2_engine<'ctx>(
         t_after_drafter_init.duration_since(t_start).as_secs_f64(),
     );
     let generator = SingleRankGenerator::new(executor)?;
-    Ok(LoadedSingleRankDFlash2Engine { generator, drafter })
+    Ok(SingleRankDFlash2Backend::new(
+        generator,
+        drafter,
+        config.dflash2_draft_steps(),
+    )?)
 }
 
 /// Loads one full-model package (`layers 0..=last_layer` + embedding + PLE + final_head)
-/// on `device_ordinal` for non-batched single-GPU serving.
+/// on `device_ordinal`.
 pub fn load_single_gpu_engine<'ctx>(
     contexts: &'ctx mut EngineContexts,
     config: &EngineConfig,
     device_ordinal: i32,
-    record_margins: bool,
-) -> Result<LoadedSingleRankEngine<'ctx>, Box<dyn Error>> {
-    load_single_gpu_engine_with(contexts, config, device_ordinal, record_margins)
-}
-
-/// Loads one full-model package on `device_ordinal` for batched single-GPU serving.
-pub fn load_single_gpu_engine_batched<'ctx>(
-    contexts: &'ctx mut EngineContexts,
-    config: &EngineConfig,
-    device_ordinal: i32,
-    record_margins: bool,
-) -> Result<LoadedSingleRankEngine<'ctx>, Box<dyn Error>> {
-    load_single_gpu_engine_with(contexts, config, device_ordinal, record_margins)
-}
-
-fn load_single_gpu_engine_with<'ctx>(
-    contexts: &'ctx mut EngineContexts,
-    config: &EngineConfig,
-    device_ordinal: i32,
-    record_margins: bool,
-) -> Result<LoadedSingleRankEngine<'ctx>, Box<dyn Error>> {
+) -> Result<SingleRankGenerator<'ctx>, Box<dyn Error>> {
     let (package_path, kernels) = config
         .require_single_gpu_package()
         .map_err(Box::<dyn Error>::from)?;
@@ -2057,31 +1723,7 @@ fn load_single_gpu_engine_with<'ctx>(
     let pkg = ExecutionPackage::parse(mapped.bytes())?;
     let model = QwenModelSpec::from_manifest(pkg.manifest())?;
     let fast_startup_parallel = config.fast_startup_parallel;
-    let host_cache = Arc::new(Mutex::new(VerifiedHostCache::new()));
-    let base_options = ExecutorOptions {
-        pipeline_payload: false,
-        final_head: true,
-        head_multi: false,
-        head_margins: record_margins,
-        head_topk_check: config.check_topk,
-        layers: Some((0, model.last_layer)),
-        save_cublaslt_tuning: None,
-        fast_ple_stage: config.fast_ple_stage || config.options.fast_ple_stage,
-        fast_startup_single_pass: fast_startup_parallel || config.options.fast_startup_single_pass,
-        fast_packed_lookahead: false,
-        router_cuda_kernels: if config.options.moe_zero_copy_overlap
-            || ((config.prefill_chunk > MAX_STEP_TOKENS
-                || config.options.qwen_moe_block_size.max_block_size() > 8
-                || config.options.qwen_fast_moe_align
-                || config.options.qwen_fast_moe_align_decode)
-                && config.options.moe_backend.uses_marlin())
-        {
-            config.options.router_cuda_kernels.clone()
-        } else {
-            None
-        },
-        ..config.options.clone()
-    };
+    let base_options = config.single_gpu_options(model);
 
     *contexts = EngineContexts::default();
     let context = contexts.rank0.insert(Context::new(device_ordinal)?);
@@ -2089,11 +1731,8 @@ fn load_single_gpu_engine_with<'ctx>(
     let cubins = crate::executor::StartupCubins::default();
     let executor = cubins.during(|| -> Result<Layer0Executor<'ctx>, Box<dyn Error>> {
         let executor = if fast_startup_parallel {
-            let (options, deferred_ple, _) = open_host_tensors_deferred_ple_shared_cache(
-                pkg.manifest(),
-                &base_options,
-                Some(Arc::clone(&host_cache)),
-            )?;
+            let (options, deferred_ple, _) =
+                open_host_tensors_deferred_ple(pkg.manifest(), &base_options)?;
             if let Some(deferred) = deferred_ple {
                 let (load_res, ple_res) = std::thread::scope(|scope| {
                     let ple_handle = scope.spawn(move || deferred.verify(4));
@@ -2120,12 +1759,7 @@ fn load_single_gpu_engine_with<'ctx>(
                 executor
             }
         } else {
-            let (options, _) = {
-                let mut guard = host_cache
-                    .lock()
-                    .expect("verified host cache mutex poisoned");
-                open_host_tensors_from_manifest_cached(pkg.manifest(), &base_options, &mut guard)?
-            };
+            let (options, _) = open_host_tensors_from_manifest(pkg.manifest(), &base_options)?;
             let (executor, _) =
                 Layer0Executor::load_with_options(context, pkg, kernels, &options)?;
             executor
@@ -2148,8 +1782,7 @@ fn load_single_gpu_engine_with<'ctx>(
             merged.entries.len()
         );
     }
-    let generator = SingleRankGenerator::new(executor)?;
-    Ok(LoadedSingleRankEngine { generator })
+    Ok(SingleRankGenerator::new(executor)?)
 }
 
 /// The worker drops the borrowed engine before destroying these contexts, including on unwind.
@@ -2180,34 +1813,19 @@ pub trait Engine {
     /// Cheap pre-flight (context length) run before the worker reports
     /// the request started, so a rejection is an HTTP error rather than
     /// a mid-stream failure. `generate` re-checks.
-    fn validate(&self, _prompt_tokens: usize, _max_tokens: usize) -> Result<(), ApiError> {
-        Ok(())
-    }
+    fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError>;
 
+    /// Consults `should_abort` at safe inter-chunk prefill boundaries so a
+    /// disconnected client stops occupying the serial worker through a long
+    /// prompt prefill.
     fn generate(
         &mut self,
         prompt_ids: &[i64],
         max_tokens: usize,
         eos_ids: &[i64],
         emit: &mut dyn FnMut(&[i32]) -> bool,
-    ) -> Result<GenerateOutcome, ApiError>;
-
-    /// Like [`Self::generate`], also consulting `should_abort` at safe
-    /// inter-chunk prefill boundaries so a disconnected client stops occupying
-    /// the serial worker through a long prompt prefill.
-    fn generate_with_cancel(
-        &mut self,
-        prompt_ids: &[i64],
-        max_tokens: usize,
-        eos_ids: &[i64],
-        emit: &mut dyn FnMut(&[i32]) -> bool,
         should_abort: &mut dyn FnMut() -> bool,
-    ) -> Result<GenerateOutcome, ApiError> {
-        if should_abort() {
-            return Ok(GenerateOutcome::Aborted);
-        }
-        self.generate(prompt_ids, max_tokens, eos_ids, emit)
-    }
+    ) -> Result<GenerateOutcome, ApiError>;
 }
 
 /// Single-GPU serial native engine (`sm80-serve --package FILE.qep --max-batch 1`).
@@ -2218,43 +1836,11 @@ pub struct SingleRankNativeEngine<'ctx> {
 }
 
 impl<'ctx> SingleRankNativeEngine<'ctx> {
-    pub fn new(loaded: LoadedSingleRankEngine<'ctx>, config: &EngineConfig) -> Self {
+    pub fn new(generator: SingleRankGenerator<'ctx>, config: &EngineConfig) -> Self {
         Self {
-            generator: loaded.generator,
+            generator,
             prefill_chunk: config.prefill_chunk,
             max_context: config.max_context(),
-        }
-    }
-
-    fn run(
-        &mut self,
-        prompt_ids: &[i64],
-        max_tokens: usize,
-        eos_ids: &[i64],
-        emit: &mut dyn FnMut(&[i32]) -> bool,
-        should_abort: &mut dyn FnMut() -> bool,
-    ) -> Result<GenerateOutcome, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        self.validate(prompt_ids.len(), max_tokens)?;
-        if should_abort() {
-            return Ok(GenerateOutcome::Aborted);
-        }
-        let target_slot = self.generator.admit().map_err(internal)?;
-        let outcome = self.run_admitted(
-            target_slot,
-            prompt_ids,
-            max_tokens,
-            eos_ids,
-            emit,
-            should_abort,
-        );
-        let release_target = self.generator.release(target_slot);
-        match outcome {
-            Ok(res) => {
-                release_target.map_err(internal)?;
-                Ok(res)
-            }
-            Err(error) => Err(error),
         }
     }
 
@@ -2346,19 +1932,30 @@ impl Engine for SingleRankNativeEngine<'_> {
         max_tokens: usize,
         eos_ids: &[i64],
         emit: &mut dyn FnMut(&[i32]) -> bool,
-    ) -> Result<GenerateOutcome, ApiError> {
-        self.run(prompt_ids, max_tokens, eos_ids, emit, &mut || false)
-    }
-
-    fn generate_with_cancel(
-        &mut self,
-        prompt_ids: &[i64],
-        max_tokens: usize,
-        eos_ids: &[i64],
-        emit: &mut dyn FnMut(&[i32]) -> bool,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<GenerateOutcome, ApiError> {
-        self.run(prompt_ids, max_tokens, eos_ids, emit, should_abort)
+        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
+        self.validate(prompt_ids.len(), max_tokens)?;
+        if should_abort() {
+            return Ok(GenerateOutcome::Aborted);
+        }
+        let target_slot = self.generator.admit().map_err(internal)?;
+        let outcome = self.run_admitted(
+            target_slot,
+            prompt_ids,
+            max_tokens,
+            eos_ids,
+            emit,
+            should_abort,
+        );
+        let release_target = self.generator.release(target_slot);
+        match outcome {
+            Ok(res) => {
+                release_target.map_err(internal)?;
+                Ok(res)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -2404,7 +2001,11 @@ impl Engine for MockEngine {
         max_tokens: usize,
         eos_ids: &[i64],
         emit: &mut dyn FnMut(&[i32]) -> bool,
+        should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<GenerateOutcome, ApiError> {
+        if should_abort() {
+            return Ok(GenerateOutcome::Aborted);
+        }
         self.calls += 1;
         self.validate(prompt_ids.len(), max_tokens)?;
         if self.fail {
@@ -2492,70 +2093,23 @@ pub trait BatchedEngine {
     fn validate(&self, prompt_tokens: usize, max_tokens: usize) -> Result<(), ApiError>;
     /// Requests that can still be submitted (active + prefilling counted).
     fn capacity(&self) -> usize;
-    /// Explicit live-slot limit for resident engines that can fill a prompt burst.
-    fn resident_slot_limit(&self) -> Option<usize> {
-        None
-    }
-    /// Prompt chunk size while the resident slots hold only fresh, single-chunk requests.
-    fn initial_resident_chunk(&self) -> Option<usize> {
-        None
-    }
     /// Returns the prompt tokens the request does not prefill because a
     /// retained prefix already holds them (`--prefix-cache`), else 0.
-    fn submit(
-        &mut self,
-        id: u64,
-        prompt_ids: Vec<i64>,
-        max_tokens: usize,
-    ) -> Result<usize, ApiError> {
-        self.submit_sampled(id, prompt_ids, max_tokens, Sampling::GREEDY)
-    }
-    /// `submit` for a request whose tokens are drawn with `sampling`
-    /// (docs/sampling.md); a greedy `sampling` is plain `submit`.
-    fn submit_sampled(
-        &mut self,
-        id: u64,
-        prompt_ids: Vec<i64>,
-        max_tokens: usize,
-        sampling: Sampling,
-    ) -> Result<usize, ApiError> {
-        self.submit_request(GroupMember {
-            id,
-            prompt_ids,
-            max_tokens,
-            sampling,
-            thinking: false,
-            thinking_budget: None,
-            thinking_answer_reserve: None,
-        })
-    }
-    /// `submit_sampled` for a request that also says whether its reply
-    /// thinks.
     fn submit_request(&mut self, request: GroupMember) -> Result<usize, ApiError>;
     /// Submits a whole start group, or nothing (docs/tensorfold-port.md):
     /// the members' common prompt prefix is prefilled once, cut by
     /// `shared_prefixes`, and no member decodes before every member has
     /// its first token. Needs `capacity() >= members.len()`. Until that
     /// first decode round, cancelling one member fails the others with
-    /// [`BatchEvent::Failed`].
+    /// [`BatchEvent::Failed`]. Returns the number of previously cached
+    /// prompt tokens supplied to each member.
     fn submit_group(
         &mut self,
         members: Vec<GroupMember>,
         shared_prefixes: &[usize],
-    ) -> Result<(), ApiError>;
-    /// Like `submit_group`, returning the number of previously cached prompt
-    /// tokens supplied to each member.
-    fn submit_group_cached(
-        &mut self,
-        members: Vec<GroupMember>,
-        shared_prefixes: &[usize],
-    ) -> Result<usize, ApiError> {
-        self.submit_group(members, shared_prefixes)?;
-        Ok(0)
-    }
+    ) -> Result<usize, ApiError>;
     /// Releases the request's slots; unknown ids are a no-op.
     fn cancel(&mut self, id: u64) -> Result<(), ApiError>;
-    fn is_idle(&self) -> bool;
     fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError>;
 }
 
@@ -2584,22 +2138,7 @@ pub struct BatchPrefillOutcome {
     pub drafts: Vec<i32>,
 }
 
-/// One request's input for continuous cross-step pipelined plain decode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchDecodeInput<S: Copy> {
-    pub slot: S,
-    pub token: i64,
-    pub forced: Option<i32>,
-}
-
-/// One request's outcome from continuous cross-step pipelined plain decode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BatchDecodeOutcome {
-    pub next_token: i32,
-    pub replaced: Option<i32>,
-}
-
-/// The two-rank operations the scheduler needs, abstracted so the
+/// The backend operations the scheduler needs, abstracted so the
 /// scheduler is testable against a deterministic fake. Implementations
 /// must leave no pending executor step behind when they return an
 /// error, so `release` always works afterwards.
@@ -2609,40 +2148,14 @@ pub trait BatchBackend {
     /// together (`--slots`).
     fn slots(&self) -> usize;
     fn admit(&mut self) -> Result<Self::Slot, ApiError>;
-    /// A model with its own cache banks can restore a committed prompt cut on admission.
-    /// An exact hit receives an empty final prefill chunk to project its saved hidden row.
-    fn admit_prompt(&mut self, _prompt: &[i64]) -> Result<(Self::Slot, usize), ApiError> {
-        self.admit().map(|slot| (slot, 0))
-    }
-    fn attach_request(
-        &mut self,
-        _slot: Self::Slot,
-        _id: u64,
-        _prompt: &[i64],
-        _sampling: Sampling,
-    ) {
-    }
-    fn finish_request(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
-        self.release(slot)
-    }
-    fn validate_prompt(&self, _prompt: &[i64]) -> Result<(), ApiError> {
-        Ok(())
-    }
     /// Copies `source`'s committed state into a fresh slot. `source` must
     /// have no pending step; a failed fork leaks nothing.
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError>;
-    /// A `fork` into a slot that only holds state for later forks
-    /// (`--prefix-cache`): it is never stepped and is not a request, so
-    /// it must not enter request accounting such as pipeline groups.
-    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
-        self.fork(source)
-    }
     /// Samples every token `slot` yields from now until its release
     /// (docs/sampling.md); a slot is greedy until this is called. The
-    /// options live with the slot, not in each step's inputs: a staged
-    /// step finishes in a later call that carries none (`prefill_drain`,
-    /// `mtp_pipeline_drain`), and the penalty counts are per slot. A fork
-    /// does not inherit them. Only called with a non-greedy `sampling`.
+    /// options live with the slot, not in each step's inputs, because the
+    /// penalty counts are per slot. A fork does not inherit them. Only
+    /// called with a non-greedy `sampling`.
     /// `reply_start` is the request's prompt length: penalties count the
     /// tokens from that index on.
     fn set_sampling(
@@ -2652,17 +2165,24 @@ pub trait BatchBackend {
         reply_start: usize,
     ) -> Result<(), ApiError>;
     /// Steps one prefill chunk and returns the token after its last row.
-    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError>;
-    /// Steps one target-only chunk when the next prompt token is known.
-    fn prefill_chunk_with_next(
+    ///
+    /// A drafting backend also absorbs the chunk's rows into the slot's
+    /// drafter state, for which it needs `next_first`, the next chunk's
+    /// first prompt token. On the prompt's last chunk (`next_first ==
+    /// None`) with `want_drafts` it returns the first round's drafts too.
+    /// `remaining_before_read` tells sliding-window drafters how many
+    /// more prompt tokens will be prefilled into `slot` before any cache
+    /// retention, fork, or decode reads the drafter ring buffer.
+    fn prefill_chunk(
         &mut self,
         slot: Self::Slot,
         token_ids: &[i64],
-        _next_first: Option<i64>,
-    ) -> Result<i32, ApiError> {
-        self.prefill_chunk(slot, token_ids)
-    }
+        next_first: Option<i64>,
+        want_drafts: bool,
+        remaining_before_read: usize,
+    ) -> Result<(i32, Vec<i32>), ApiError>;
     /// Steps every `(slot, token)` pair as one batch; next tokens in order.
+    /// Only called when `draft_count() == 0`.
     ///
     /// `forced`, here and in the MTP rounds, is empty or holds one entry
     /// per input: the rows of that request's step whose token the caller
@@ -2675,7 +2195,10 @@ pub trait BatchBackend {
         &mut self,
         inputs: &[(Self::Slot, i64)],
         forced: &[ForcedRows],
-    ) -> Result<Vec<(i32, Option<i32>)>, ApiError>;
+    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
+        let _ = (inputs, forced);
+        Err(ApiError::internal("batched backend decodes in MTP rounds"))
+    }
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError>;
 
     /// MTP drafts per round; 0 (the default) runs plain greedy decode.
@@ -2683,183 +2206,16 @@ pub trait BatchBackend {
         0
     }
 
-    /// Maximum MTP drafts any single request may propose (equals `draft_count()`
-    /// unless `--mtp-c1-drafts` raises the `c1` horizon above `--mtp`).
-    fn max_draft_count(&self) -> usize {
-        self.draft_count()
-    }
-
-    /// Confidence-adaptive uniform-batch MTP early-exit (`--adaptive-mtp`,
-    /// Unit P13): when true, each round may propose `1..=max_draft_count()` drafts
-    /// uniformly across the verify group. Default off.
-    fn adaptive_mtp_enabled(&self) -> bool {
-        false
-    }
-
-    /// True when consecutive rounds or mixed joiner batches may carry varying
-    /// draft counts in `1..=max_draft_count()` (`--adaptive-mtp` or `--mtp-c1-drafts`).
-    fn variable_draft_lengths(&self) -> bool {
-        self.adaptive_mtp_enabled()
-    }
-
-    /// MTP prefill chunk: steps the chunk, absorbs its rows into the
-    /// slot's drafter state, and on the prompt's last chunk
-    /// (`next_first == None`) with `want_drafts` drafts the first round.
-    /// Returns the chunk's next token and those drafts (empty unless
-    /// drafting). `next_first` is the next chunk's first prompt token,
-    /// which the absorb needs as the token after this chunk's last row.
-    /// Only called when `draft_count() > 0`.
-    fn prefill_chunk_mtp(
-        &mut self,
-        slot: Self::Slot,
-        token_ids: &[i64],
-        next_first: Option<i64>,
-        want_drafts: bool,
-    ) -> Result<(i32, Vec<i32>), ApiError> {
-        let _ = (next_first, want_drafts);
-        Ok((self.prefill_chunk(slot, token_ids)?, Vec::new()))
-    }
-
-    /// Same as [`Self::prefill_chunk_mtp`], informing sliding-window drafters how many
-    /// additional prompt tokens will be prefilled into `slot` before any cache retention,
-    /// fork, or decode reads the drafter ring buffer.
-    fn prefill_chunk_mtp_with_tail(
-        &mut self,
-        slot: Self::Slot,
-        token_ids: &[i64],
-        next_first: Option<i64>,
-        want_drafts: bool,
-        remaining_before_read: usize,
-    ) -> Result<(i32, Vec<i32>), ApiError> {
-        let _ = remaining_before_read;
-        self.prefill_chunk_mtp(slot, token_ids, next_first, want_drafts)
-    }
-
-    /// Multi-request prefill. The default is the old serial sequence;
-    /// native backends override it with one flattened step per executor.
+    /// Multi-request prefill as one flattened step.
     fn prefill_chunks(
         &mut self,
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
-    ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        let mtp = self.draft_count() > 0;
-        let mut outcomes = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let (next_token, drafts) = if mtp {
-                self.prefill_chunk_mtp(
-                    input.slot,
-                    input.token_ids,
-                    input.next_first,
-                    input.want_drafts,
-                )?
-            } else {
-                (self.prefill_chunk(input.slot, input.token_ids)?, Vec::new())
-            };
-            outcomes.push(BatchPrefillOutcome { next_token, drafts });
-        }
-        Ok(outcomes)
-    }
-
-    /// Overlapped prefill (Unit IIII, `--pp-overlap-prefill` with
-    /// `--max-batch > 1`): when true, the scheduler drives
-    /// `prefill_overlapped` and `prefill_drain` instead of the prefill
-    /// calls above. Default off; every other path is unchanged.
-    fn prefill_overlap_enabled(&self) -> bool {
-        false
-    }
-
-    /// Runs `inputs` on rank 0 only and stages them, while the step the
-    /// previous call staged finishes on device 1 (rank 1, its commit,
-    /// the drafter absorb). `flattened` is the multi-request step of
-    /// `prefill_chunks`; otherwise `inputs` is one request's chunk,
-    /// stepped as `prefill_chunk` steps it. The finished step's outcome
-    /// is dropped: the scheduler leaves only mid-prompt chunks staged
-    /// across calls, and drains a step whose token or drafts it needs.
-    fn prefill_overlapped(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-    ) -> Result<(), ApiError> {
-        let _ = (inputs, flattened);
-        Err(ApiError::internal(
-            "batched backend has no overlapped prefill",
-        ))
-    }
-
-    /// [`Self::prefill_overlapped`] with an optional lookahead hint
-    /// `(slot, next_chunk_tokens)` for the next single-request chunk so Rank 0
-    /// can overlap pure-host PLE + embed staging with Rank 0 GPU execution
-    /// (Wave Q16).
-    fn prefill_overlapped_with_hint(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-        next_chunk_hint: Option<(Self::Slot, &[i64])>,
-    ) -> Result<(), ApiError> {
-        let _ = next_chunk_hint;
-        self.prefill_overlapped(inputs, flattened)
-    }
-
-    /// Whether a prefill step is currently staged on rank 0 waiting for
-    /// its device-1 half.
-    fn prefill_staged(&self) -> bool {
-        false
-    }
-
-    /// Finishes the staged prefill step and returns its outcomes in
-    /// input order (empty when nothing is staged). While a step is
-    /// staged its requests' rank-1 and drafter state is one chunk
-    /// behind, so the scheduler drains before a decode or MTP round, a
-    /// fork, and a cancel.
-    fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        Ok(Vec::new())
-    }
-
-    /// Mixed-turn overlap (Unit P8, `--overlap-mixed-turns`): finishes the
-    /// staged MTP verify batch on device 1 (rank 1 + accept + drafter + rank 0
-    /// commit) while staging `inputs`'s prefill rank-0 half on device 0.
-    /// Returns the completed MTP round outcomes; `inputs` stay staged as the
-    /// pending prefill step.
-    fn prefill_overlapped_with_mtp_finish(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        let _ = (inputs, flattened);
-        Err(ApiError::internal(
-            "batched backend has no mixed-turn prefill+MTP overlap",
-        ))
-    }
-
-    /// Mixed-turn overlap (Unit P8, `--overlap-mixed-turns`): finishes any
-    /// staged prefill step on device 1 (rank 1 + drafter absorb) while staging
-    /// `inputs`'s decode verify rank-0 half on device 0. The finished mid-prompt
-    /// prefill step's outcomes are dropped, and `inputs` stay staged as the
-    /// pending MTP batch.
-    fn mtp_stage_overlapped_with_prefill_finish(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-    ) -> Result<(), ApiError> {
-        let _ = (inputs, forced);
-        Err(ApiError::internal(
-            "batched backend has no mixed-turn MTP+prefill overlap",
-        ))
-    }
-
-    fn mtp_stage_overlapped_with_prefill_finish_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-        draft_stop: &MtpDraftStop,
-    ) -> Result<(), ApiError> {
-        let _ = draft_stop;
-        self.mtp_stage_overlapped_with_prefill_finish(inputs, forced)
-    }
+    ) -> Result<Vec<BatchPrefillOutcome>, ApiError>;
 
     /// One batched MTP round over every `(slot, current, drafts)`
     /// input: a flattened verify step, per-request greedy acceptance
     /// and commits, then a batched drafter step for the next round's
-    /// drafts (only for continuing requests when `draft_stop` is supplied).
+    /// drafts (only for requests that `draft_stop` lets continue).
     /// Only called when `draft_count() > 0`, with every `drafts` of that
     /// length. `forced` as in [`Self::decode_step`]: a forced row emits its
     /// token, and its draft is accepted only when it is that token.
@@ -2867,120 +2223,10 @@ pub trait BatchBackend {
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
+        draft_stop: &MtpDraftStop,
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        let _ = (inputs, forced);
+        let _ = (inputs, forced, draft_stop);
         Err(ApiError::internal("batched backend has no MTP drafter"))
-    }
-
-    fn mtp_round_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-        draft_stop: &MtpDraftStop,
-    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        let _ = draft_stop;
-        self.mtp_round(inputs, forced)
-    }
-
-    /// Pipelined batched MTP (Unit OOO, `--pp-pipeline-mtp`): when
-    /// true, the scheduler drives `mtp_round_pipelined` instead of
-    /// `mtp_round`. Staged slots are never released; cancel drains
-    /// first. Default off; every other path is unchanged.
-    fn mtp_pipeline_enabled(&self) -> bool {
-        false
-    }
-
-    /// One pipelined step over every decoding `(slot, current,
-    /// drafts)` input: completes the group whose rank-0 verify was
-    /// staged by the previous call (rank 1 + draft on device 1)
-    /// while staging the other group's rank-0 verify (device 0).
-    /// Returns outcomes only for the completed group's slots; the
-    /// staged group's inputs are snapshotted by the backend and must
-    /// be presented unchanged on the next call. The default is one
-    /// whole `mtp_round` (correct, unpipelined). A staged group keeps
-    /// the `forced` rows it was staged with.
-    fn mtp_round_pipelined(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
-        Ok(slots
-            .into_iter()
-            .zip(self.mtp_round(inputs, forced)?)
-            .collect())
-    }
-
-    fn mtp_round_pipelined_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-        draft_stop: &MtpDraftStop,
-    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
-        Ok(slots
-            .into_iter()
-            .zip(self.mtp_round_with_stop(inputs, forced, draft_stop)?)
-            .collect())
-    }
-
-    /// Whether a staged group is waiting for its device-1 half.
-    fn mtp_pipeline_pending(&self) -> bool {
-        false
-    }
-
-    /// Whether `slot` is in the staged group. Staged slots are
-    /// never released; cancel drains first — but only a cancel of a
-    /// staged slot needs that drain, so the scheduler asks here
-    /// before paying it.
-    fn mtp_pipeline_pending_contains(&self, slot: Self::Slot) -> bool {
-        let _ = slot;
-        false
-    }
-
-    /// Completes the staged group serially and returns its outcomes
-    /// (empty when nothing is pending). Staged slots are never
-    /// released; cancel drains first. The scheduler also drains
-    /// before any prefill step, so no executor step is ever pending
-    /// across a prefill.
-    fn mtp_pipeline_drain(&mut self) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        Ok(Vec::new())
-    }
-
-    /// Continuous cross-step A/B pipelining for plain (`draft_count() == 0`) decode:
-    /// when true, `BatchedScheduler` partitions active decoding requests into two
-    /// balanced groups and alternates submitting them to [`Self::decode_step_pipelined`]
-    /// so GPU 0 (current group) overlaps continuously with GPU 1 (previous group) across
-    /// decode steps without a per-step pipeline bubble. Default off.
-    fn decode_pipeline_enabled(&self) -> bool {
-        false
-    }
-
-    /// Whether a plain-decode group is currently staged on rank 0 waiting for its
-    /// rank-1 completion.
-    fn decode_pipeline_pending(&self) -> bool {
-        false
-    }
-
-    /// Stages `inputs` on rank 0 while finishing the previously staged group on rank 1
-    /// and returning the previously staged group's outcomes in its submission order.
-    /// On an opening call when nothing is staged, launches `inputs` on rank 0 and
-    /// returns an empty `Vec`. Every slot in `inputs` must be disjoint from any
-    /// currently staged group.
-    fn decode_step_pipelined(
-        &mut self,
-        inputs: &[BatchDecodeInput<Self::Slot>],
-    ) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
-        let _ = inputs;
-        Err(ApiError::internal(
-            "batched backend has no continuous decode pipeline",
-        ))
-    }
-
-    /// Finishes the last staged plain-decode group on rank 1 and returns its outcomes
-    /// in submission order (empty when nothing is staged).
-    fn decode_pipeline_drain(&mut self) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
-        Ok(Vec::new())
     }
 }
 
@@ -3009,8 +2255,16 @@ impl BatchBackend for SingleRankGenerator<'_> {
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
-    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
+    fn prefill_chunk(
+        &mut self,
+        slot: Self::Slot,
+        token_ids: &[i64],
+        _next_first: Option<i64>,
+        _want_drafts: bool,
+        _remaining_before_read: usize,
+    ) -> Result<(i32, Vec<i32>), ApiError> {
         SingleRankGenerator::prefill_chunk(self, slot, token_ids)
+            .map(|next_token| (next_token, Vec::new()))
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
@@ -3161,26 +2415,6 @@ impl<'ctx> SingleRankDFlash2Backend<'ctx> {
         })
     }
 
-    pub fn stats(&self) -> MtpAcceptanceStats {
-        self.stats
-    }
-
-    pub fn generator(&self) -> &SingleRankGenerator<'ctx> {
-        &self.generator
-    }
-
-    pub fn generator_mut(&mut self) -> &mut SingleRankGenerator<'ctx> {
-        &mut self.generator
-    }
-
-    pub fn drafter(&self) -> &Qwen4DFlash2Drafter<'ctx> {
-        &self.drafter
-    }
-
-    pub fn drafter_mut(&mut self) -> &mut Qwen4DFlash2Drafter<'ctx> {
-        &mut self.drafter
-    }
-
     fn sync_qsa_slot_state(
         &mut self,
         slots: &[u32],
@@ -3240,7 +2474,7 @@ impl<'ctx> SingleRankDFlash2Backend<'ctx> {
 
         let out = self
             .drafter
-            .draft_block_for_serving(
+            .draft_block(
                 &slot_indices,
                 anchors,
                 anchor_positions,
@@ -3347,10 +2581,6 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
     }
 
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
-        self.retain(source)
-    }
-
-    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
         let src_idx = source.slot_index();
         let prefix_len = self.drafter.slot_ctx_len(src_idx).map_err(internal)?;
@@ -3376,42 +2606,6 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
             .map_err(|e| ApiError::internal(e.to_string()))
     }
 
-    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
-        let (next_token, _) = self.prefill_chunk_mtp(slot, token_ids, None, false)?;
-        Ok(next_token)
-    }
-
-    fn decode_step(
-        &mut self,
-        inputs: &[(Self::Slot, i64)],
-        forced: &[ForcedRows],
-    ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
-        let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
-        let mut start_positions = Vec::with_capacity(inputs.len());
-        for &(slot, _) in inputs {
-            let pos = self.generator.committed_position(slot).map_err(internal)?;
-            start_positions.push((pos + 1).max(0) as u32);
-        }
-        let next = self.generator.decode_step(inputs).map_err(internal)?;
-        let taps_buf = self
-            .generator
-            .dflash2_taps_buffer()
-            .ok_or_else(|| ApiError::internal("missing DFlash2 target taps buffer"))?;
-        let proj_slots: Vec<u32> = inputs
-            .iter()
-            .map(|(slot, _)| slot.slot_index() as u32)
-            .collect();
-        self.drafter
-            .project_contiguous_rows(taps_buf, 0, &proj_slots, &start_positions)
-            .map_err(internal)?;
-        if self.drafter.has_qsa_sidecar() {
-            let src_rows: Vec<usize> = (0..inputs.len()).collect();
-            self.sync_qsa_slot_state(&proj_slots, &src_rows)?;
-            self.drafter.sync_stream().map_err(internal)?;
-        }
-        settle_decoded(next, forced)
-    }
-
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
         let idx = slot.slot_index();
         self.pending_proposals[idx].clear();
@@ -3426,17 +2620,7 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
         self.draft_steps
     }
 
-    fn prefill_chunk_mtp(
-        &mut self,
-        slot: Self::Slot,
-        token_ids: &[i64],
-        next_first: Option<i64>,
-        want_drafts: bool,
-    ) -> Result<(i32, Vec<i32>), ApiError> {
-        self.prefill_chunk_mtp_with_tail(slot, token_ids, next_first, want_drafts, 0)
-    }
-
-    fn prefill_chunk_mtp_with_tail(
+    fn prefill_chunk(
         &mut self,
         slot: Self::Slot,
         token_ids: &[i64],
@@ -3623,14 +2807,6 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
-    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        self.mtp_round_with_stop(inputs, forced, &MtpDraftStop::default())
-    }
-
-    fn mtp_round_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
         draft_stop: &MtpDraftStop,
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
         let internal = |e: crate::executor::ExecutorError| ApiError::internal(e.to_string());
@@ -3692,28 +2868,23 @@ impl BatchBackend for SingleRankDFlash2Backend<'_> {
             self.drafter
                 .project_committed_rows(taps_buf, &row_ranges, &proj_slots, &proj_positions)
                 .map_err(internal)?;
-            if self.drafter.has_qsa_sidecar() {
-                let qsa_slots: Vec<u32> =
-                    inputs.iter().map(|(slot, _, _)| slot.slot_index() as u32).collect();
-                let qsa_rows: Vec<usize> = verified
-                    .iter()
-                    .map(|o| o.first_tap_row + o.accepted.count)
-                    .collect();
-                self.sync_qsa_slot_state(&qsa_slots, &qsa_rows)?;
-                self.drafter.sync_stream().map_err(internal)?;
-            }
         } else {
             self.drafter
                 .project_committed_rows_async(taps_buf, &row_ranges, &proj_slots, &proj_positions)
                 .map_err(internal)?;
-            if self.drafter.has_qsa_sidecar() {
-                let qsa_slots: Vec<u32> =
-                    inputs.iter().map(|(slot, _, _)| slot.slot_index() as u32).collect();
-                let qsa_rows: Vec<usize> = verified
-                    .iter()
-                    .map(|o| o.first_tap_row + o.accepted.count)
-                    .collect();
-                self.sync_qsa_slot_state(&qsa_slots, &qsa_rows)?;
+        }
+        if self.drafter.has_qsa_sidecar() {
+            let qsa_slots: Vec<u32> = inputs
+                .iter()
+                .map(|(slot, _, _)| slot.slot_index() as u32)
+                .collect();
+            let qsa_rows: Vec<usize> = verified
+                .iter()
+                .map(|o| o.first_tap_row + o.accepted.count)
+                .collect();
+            self.sync_qsa_slot_state(&qsa_slots, &qsa_rows)?;
+            if active_slots.is_empty() {
+                self.drafter.sync_stream().map_err(internal)?;
             }
         }
         let project_s = proj_started.elapsed().as_secs_f64();
@@ -3906,65 +3077,6 @@ impl MtpAcceptanceStats {
 /// exits by signal, so a shutdown-only log would never appear.
 const MTP_STATS_LOG_INTERVAL: u64 = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThinkBudgetState {
-    Off,
-    /// Waiting for an explicit reasoning opener before counting budget tokens.
-    WaitingForOpen {
-        budget: ThinkingBudget,
-    },
-    /// Reasoning is open; `counted` reasoning tokens have been emitted since open.
-    Open {
-        budget: ThinkingBudget,
-        counted: usize,
-    },
-}
-
-impl ThinkBudgetState {
-    fn from_first_token(budget: Option<ThinkingBudget>, first_token: i32) -> Self {
-        let Some(budget) = budget else {
-            return Self::Off;
-        };
-        match budget.open {
-            None => {
-                if budget.is_exit(first_token) {
-                    Self::Off
-                } else {
-                    Self::Open { budget, counted: 1 }
-                }
-            }
-            Some(open) => {
-                if first_token == open {
-                    Self::Open { budget, counted: 0 }
-                } else {
-                    Self::WaitingForOpen { budget }
-                }
-            }
-        }
-    }
-
-    fn observe(&mut self, token: i32) {
-        match *self {
-            Self::Off => {}
-            Self::WaitingForOpen { budget } => {
-                if budget.open == Some(token) {
-                    *self = Self::Open { budget, counted: 0 };
-                }
-            }
-            Self::Open { budget, counted } => {
-                if budget.is_exit(token) {
-                    *self = Self::Off;
-                } else {
-                    *self = Self::Open {
-                        budget,
-                        counted: counted + 1,
-                    };
-                }
-            }
-        }
-    }
-}
-
 struct DecodingState {
     generated: usize,
     last_token: i32,
@@ -3974,15 +3086,22 @@ struct DecodingState {
     /// The reply's last tokens, `last_token` last, as many as the header
     /// rule reads (`HeaderIds::LONGEST`). Prompt tokens are never in it.
     reply: Vec<i32>,
-    /// State of `--thinking-budget` for this reply.
-    think_budget: ThinkBudgetState,
+    /// While `--thinking-budget` applies and the reasoning is open: the
+    /// rule and the reasoning tokens emitted so far.
+    open_budget: Option<(ThinkingBudget, usize)>,
 }
 
 impl DecodingState {
     fn emit(&mut self, token: i32) {
         self.generated += 1;
         self.last_token = token;
-        self.think_budget.observe(token);
+        if let Some((budget, counted)) = &mut self.open_budget {
+            if token == budget.close {
+                self.open_budget = None;
+            } else {
+                *counted += 1;
+            }
+        }
         if self.reply.len() == HeaderIds::LONGEST {
             self.reply.remove(0);
         }
@@ -4011,117 +3130,29 @@ fn header_forced_rows(ids: &HeaderIds, reply: &[i32], drafts: &[i32]) -> ForcedR
     forced
 }
 
-/// Maximum reasoning-exit token IDs tracked inline by [`ThinkingBudget`].
-pub const MAX_THINK_EXIT_IDS: usize = 8;
-
-/// A reply-token cap with a forced close token and optional explicit opener.
+/// A reply-token cap with a forced close token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThinkingBudget {
-    pub tokens: usize,
-    pub close: i32,
-    pub open: Option<i32>,
-    exit_ids: [i32; MAX_THINK_EXIT_IDS],
-    exit_len: u8,
-}
-
-impl ThinkingBudget {
-    pub fn qwen(tokens: usize, close: i32) -> Self {
-        let mut budget = Self {
-            tokens,
-            close,
-            open: None,
-            exit_ids: [0; MAX_THINK_EXIT_IDS],
-            exit_len: 0,
-        };
-        budget.add_exits(&[close]);
-        budget
-    }
-
-    pub fn with_open(tokens: usize, open: i32, close: i32) -> Self {
-        Self::with_open_and_exits(tokens, open, close, &[close])
-    }
-
-    pub fn with_open_and_exits(tokens: usize, open: i32, close: i32, exits: &[i32]) -> Self {
-        let mut budget = Self {
-            tokens,
-            close,
-            open: Some(open),
-            exit_ids: [0; MAX_THINK_EXIT_IDS],
-            exit_len: 0,
-        };
-        budget.add_exits(&[close]);
-        budget.add_exits(exits);
-        budget
-    }
-
-    pub fn add_exits(&mut self, exits: &[i32]) {
-        for &id in exits {
-            let len = usize::from(self.exit_len);
-            if !self.exit_ids[..len].contains(&id) && len < MAX_THINK_EXIT_IDS {
-                self.exit_ids[len] = id;
-                self.exit_len += 1;
-            }
-        }
-    }
-
-    pub fn exit_ids(&self) -> &[i32] {
-        &self.exit_ids[..usize::from(self.exit_len)]
-    }
-
-    pub fn is_exit(&self, token: i32) -> bool {
-        token == self.close || self.exit_ids().contains(&token)
-    }
+struct ThinkingBudget {
+    tokens: usize,
+    close: i32,
 }
 
 /// The row of a request's next step that `--thinking-budget` fixes: when
-/// reasoning is open (or opens inside `drafts`), forces `close` once
-/// `budget.tokens` reasoning tokens have been emitted without any reasoning
-/// exit token.
-fn budget_forced_row(
-    budget: ThinkingBudget,
-    decoding: &DecodingState,
-    drafts: &[i32],
-) -> Option<(usize, i32)> {
-    match decoding.think_budget {
-        ThinkBudgetState::Off => None,
-        ThinkBudgetState::Open {
-            budget: state_budget,
-            counted,
-        } => {
-            let row = budget.tokens.checked_sub(counted)?;
-            (row <= drafts.len()
-                && !drafts[..row]
-                    .iter()
-                    .any(|&d| budget.is_exit(d) || state_budget.is_exit(d)))
-            .then_some((row, budget.close))
-        }
-        ThinkBudgetState::WaitingForOpen {
-            budget: state_budget,
-        } => {
-            let open = budget.open.or(state_budget.open)?;
-            let open_pos = drafts.iter().position(|&d| d == open)?;
-            let row = open_pos.checked_add(1)?.checked_add(budget.tokens)?;
-            (row <= drafts.len()
-                && !drafts[open_pos + 1..row]
-                    .iter()
-                    .any(|&d| budget.is_exit(d) || state_budget.is_exit(d)))
-            .then_some((row, budget.close))
-        }
-    }
+/// reasoning is open, forces `close` once `budget.tokens` reasoning tokens
+/// have been emitted without it.
+fn budget_forced_row(decoding: &DecodingState, drafts: &[i32]) -> Option<(usize, i32)> {
+    let (budget, counted) = decoding.open_budget?;
+    let row = budget.tokens.checked_sub(counted)?;
+    (row <= drafts.len() && !drafts[..row].contains(&budget.close)).then_some((row, budget.close))
 }
 
 /// Every row the two rules fix in a request's next step. On a row both
 /// would fix, the budget's `</think>` stands.
-fn forced_rows(
-    header: Option<&HeaderIds>,
-    budget: Option<ThinkingBudget>,
-    decoding: &DecodingState,
-    drafts: &[i32],
-) -> ForcedRows {
+fn forced_rows(header: Option<&HeaderIds>, decoding: &DecodingState, drafts: &[i32]) -> ForcedRows {
     let mut forced = header.map_or_else(Vec::new, |ids| {
         header_forced_rows(ids, &decoding.reply, drafts)
     });
-    if let Some(close) = budget.and_then(|budget| budget_forced_row(budget, decoding, drafts)) {
+    if let Some(close) = budget_forced_row(decoding, drafts) {
         forced.retain(|(row, _)| *row != close.0);
         forced.push(close);
     }
@@ -4171,10 +3202,10 @@ enum RetainedKind {
 
 /// Hit, miss and eviction counts of the prefix cache since startup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PrefixCacheStats {
-    pub hits: u64,
-    pub misses: u64,
-    pub evictions: u64,
+struct PrefixCacheStats {
+    hits: u64,
+    misses: u64,
+    evictions: u64,
 }
 
 const PREFIX_CACHE_LOG_INTERVAL: u64 = 16;
@@ -4370,7 +3401,10 @@ impl<S: Copy> SchedRequest<S> {
                     last_token: next_token,
                     drafts,
                     reply: vec![next_token],
-                    think_budget: ThinkBudgetState::from_first_token(self.think_budget, next_token),
+                    open_budget: self
+                        .think_budget
+                        .filter(|budget| next_token != budget.close)
+                        .map(|budget| (budget, 1)),
                 };
                 self.phase = if held {
                     SchedPhase::Held(state)
@@ -4417,28 +3451,16 @@ impl<S: Copy> SchedRequest<S> {
 pub struct BatchedScheduler<B: BatchBackend> {
     backend: B,
     max_batch: usize,
-    resident_slots: Option<usize>,
-    last_prefill: Option<u64>,
-    last_decode: Option<u64>,
     prefill_chunk: usize,
     max_context: usize,
     eos_ids: Vec<i64>,
     requests: Vec<SchedRequest<B::Slot>>,
     prefill_turn: bool,
-    resident_fill_steps: usize,
     batched_prefill: bool,
-    /// `--overlap-mixed-turns` (Unit P8), default off.
-    overlap_mixed_turns: bool,
-    /// Events produced by a pipeline drain inside `cancel` (which
-    /// has no event channel); flushed at the next `step`, ahead of
-    /// that step's own events, so per-request order is preserved.
+    /// Failures of a start group's other members when `cancel` (which
+    /// has no event channel) ends the group; flushed at the next `step`,
+    /// ahead of that step's own events.
     queued_events: Vec<BatchEvent>,
-    /// Request IDs of the plain-decode group currently staged in-flight on
-    /// GPU 0 (`backend.decode_pipeline_pending()`). Empty when nothing is staged.
-    staged_decode_ids: Vec<u64>,
-    /// Alternates which half of the active decoding window opens the plain
-    /// decode pipeline after a drain so repeated fill/drain cycles stay fair.
-    next_decode_fill_parity: bool,
     groups: Vec<StartGroup>,
     prefix_cache: PrefixCache<B::Slot>,
     /// `--lookup-shadow`: None is off, else the totals of every request
@@ -4449,7 +3471,7 @@ pub struct BatchedScheduler<B: BatchBackend> {
     /// Tokens that rule has replaced since startup.
     header_newlines: u64,
     /// `--thinking-budget`: None is off.
-    budget: Option<ThinkingBudget>,
+    budget: Option<usize>,
     /// `</think>` token id resolved from the tokenizer, used by per-request
     /// `thinking_budget` and `thinking_answer_reserve` even when `--thinking-budget`
     /// is off.
@@ -4471,20 +3493,13 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         Self {
             backend,
             max_batch,
-            resident_slots: None,
-            last_prefill: None,
-            last_decode: None,
             prefill_chunk,
             max_context,
             eos_ids,
             requests: Vec::new(),
             prefill_turn: true,
-            resident_fill_steps: 0,
             batched_prefill: false,
-            overlap_mixed_turns: false,
             queued_events: Vec::new(),
-            staged_decode_ids: Vec::new(),
-            next_decode_fill_parity: false,
             groups: Vec::new(),
             prefix_cache: PrefixCache {
                 limit: 0,
@@ -4503,17 +3518,44 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         }
     }
 
+    /// The scheduler with every rule the command-line flags turn on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_config(
+        backend: B,
+        config: &EngineConfig,
+        max_batch: usize,
+        batched_prefill: bool,
+        prefix_cache: usize,
+        eos_ids: Vec<i64>,
+        header: Option<HeaderIds>,
+        think_close_id: Option<i32>,
+    ) -> Self {
+        Self::new(
+            backend,
+            max_batch,
+            config.prefill_chunk,
+            config.max_context(),
+            eos_ids,
+        )
+        .with_batched_prefill(batched_prefill)
+        .with_prefix_cache_options(
+            prefix_cache,
+            config.group_prefix_cache,
+            config.prefix_cache_fine_cut,
+        )
+        .with_lookup_shadow(config.lookup_shadow)
+        .with_tool_call_header_newline(header)
+        .with_think_close_id(think_close_id)
+        .with_thinking_budget(config.thinking_budget)
+        .with_thinking_answer_reserve(config.thinking_answer_reserve)
+    }
+
     /// The token after a tool call's `<function=NAME>` is a newline
     /// whatever the model chose (`--tool-call-header-newline`,
     /// docs/native-serve.md). None, the default, is off.
     pub fn with_tool_call_header_newline(mut self, ids: Option<HeaderIds>) -> Self {
         self.header = ids;
         self
-    }
-
-    /// Tokens `--tool-call-header-newline` has replaced since startup.
-    pub fn tool_call_header_newlines(&self) -> u64 {
-        self.header_newlines
     }
 
     /// One log line per replaced token, so traffic shows how often the
@@ -4531,17 +3573,13 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// among them gets that token next, whatever the model chose
     /// (`--thinking-budget`, docs/native-serve.md). None, the default, is
     /// off.
-    pub fn with_thinking_budget(mut self, budget: Option<ThinkingBudget>) -> Self {
-        self.budget = budget;
-        if let Some(budget) = budget {
-            self.think_close_id = Some(budget.close);
-        }
+    pub fn with_thinking_budget(mut self, tokens: Option<usize>) -> Self {
+        self.budget = tokens;
         self
     }
 
-    /// Configures the `</think>` token id for per-request `thinking_budget` and
-    /// `thinking_answer_reserve` (or server-wide `--thinking-answer-reserve`)
-    /// when `--thinking-budget` is off.
+    /// Configures the `</think>` token id that thinking budgets and answer
+    /// reserves force, whether a flag or a request sets them.
     pub fn with_think_close_id(mut self, close_id: Option<i32>) -> Self {
         self.think_close_id = close_id;
         self
@@ -4557,20 +3595,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         self
     }
 
-    /// Tokens `--thinking-budget`, `--thinking-answer-reserve`, or per-request
-    /// thinking-budget overrides have replaced since startup.
-    pub fn thinking_budget_closes(&self) -> u64 {
-        self.thinking_closes
-    }
-
     /// The log line of a forced row where the model chose another token:
     /// only the budget rule forces the `</think>` id.
     fn note_replaced(&mut self, id: u64, at: usize, replaced: i32, by: i32) {
-        let close_id = self
-            .budget
-            .map(|budget| budget.close)
-            .or(self.think_close_id);
-        if close_id != Some(by) {
+        if self.think_close_id != Some(by) {
             return self.note_header_newline(id, at, replaced);
         }
         self.thinking_closes += 1;
@@ -4594,7 +3622,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         if !thinking {
             return Ok(None);
         }
-        let explicit = req_budget.or_else(|| self.budget.map(|budget| budget.tokens));
+        let explicit = req_budget.or(self.budget);
         let reserve = req_reserve.or(self.answer_reserve);
         // A forced `</think>` at reply index `cap` consumes `cap` thinking tokens
         // plus 1 close token, leaving `max_tokens - (cap + 1)` answer tokens.
@@ -4606,11 +3634,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let Some(tokens) = effective else {
             return Ok(None);
         };
-        if let Some(mut base) = self.budget {
-            base.tokens = tokens;
-            Ok(Some(base))
-        } else if let Some(close) = self.think_close_id {
-            Ok(Some(ThinkingBudget::qwen(tokens, close)))
+        if let Some(close) = self.think_close_id {
+            Ok(Some(ThinkingBudget { tokens, close }))
         } else {
             Err(ApiError::bad_request(
                 "thinking_budget and thinking_answer_reserve cannot be applied: the server tokenizer has no </think> token",
@@ -4622,17 +3647,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// (`--prefix-cache`, docs/prefix-cache.md). 0, the default, is off.
     /// Each entry holds a backend slot, so `sm80-serve` only passes a
     /// count that leaves `max_batch` of the executor's slots free.
-    pub fn with_prefix_cache(mut self, entries: usize) -> Self {
-        self.prefix_cache.limit = entries;
-        self
-    }
-
-    /// Lets start groups use and populate the same retained prefixes.
-    pub fn with_group_prefix_cache(mut self, enabled: bool) -> Self {
-        self.prefix_cache.groups = enabled;
-        self
-    }
-
+    /// `groups` lets start groups use and populate the same prefixes.
     pub fn with_prefix_cache_options(
         mut self,
         entries: usize,
@@ -4645,10 +3660,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         self
     }
 
-    pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
-        self.prefix_cache.stats
-    }
-
     /// Measures lookup drafts on every MTP round without using them
     /// (`--lookup-shadow`, docs/lookup-shadow.md).
     pub fn with_lookup_shadow(mut self, enabled: bool) -> Self {
@@ -4659,7 +3670,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// Prints an ended request's lookup-shadow line. A request that
     /// never ran an MTP round has no shadow and prints nothing.
     fn end_lookup_shadow(&mut self, shadow: Option<LookupShadow>, end: &str) {
-        let drafts = self.backend.max_draft_count();
+        let drafts = self.backend.draft_count();
         if let (Some(sum), Some(mut shadow)) = (&mut self.lookup_shadow, shadow) {
             shadow.finish();
             // Also called from Drop: a closed stderr must not panic there.
@@ -4678,65 +3689,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         self
     }
 
-    /// Enables cross-GPU mixed prefill+decode turn overlap and batched-prefill
-    /// prefix retention (`--overlap-mixed-turns`, Unit P8). Default off.
-    pub fn with_overlap_mixed_turns(mut self, enabled: bool) -> Self {
-        self.overlap_mixed_turns = enabled;
-        self
-    }
-
-    fn mixed_overlap_active(&self) -> bool {
-        self.overlap_mixed_turns
-            && self.backend.draft_count() > 0
-            && self.backend.prefill_overlap_enabled()
-    }
-
-    pub fn backend(&self) -> &B {
-        &self.backend
-    }
-
-    pub fn backend_mut(&mut self) -> &mut B {
-        &mut self.backend
-    }
-
-    fn rotate_after(&mut self, id: Option<u64>) {
-        if self.requests.len() > self.max_batch
-            && let Some(index) = self.requests.iter().position(|r| Some(r.id) == id)
-        {
-            self.requests.rotate_left(index + 1);
-        }
-    }
-
-    fn decoding_window(&self) -> impl Iterator<Item = &SchedRequest<B::Slot>> {
-        self.requests
-            .iter()
-            .filter(|r| r.is_decoding())
-            .take(self.max_batch)
-    }
-
-    fn rotate_decode_window(&mut self) {
-        if self.resident_slots.is_none() || self.requests.len() <= self.max_batch {
-            return;
-        }
-        self.rotate_after(self.last_decode);
-        let last = self.decoding_window().last().map(|r| r.id);
-        self.last_decode = last;
-    }
-
-    fn complete_short_resident_burst(&self) -> bool {
-        self.resident_slots.is_some_and(|slots| {
-            self.requests.len() == slots
-                && self.groups.is_empty()
-                && self.resident_fill_steps < slots.div_ceil(self.max_batch)
-                && self.requests.iter().all(|request| match &request.phase {
-                    SchedPhase::Prefilling { prefilled, .. } => {
-                        self.prefill_limit(request) == request.prompt.len()
-                            && request.prompt.len() - prefilled <= self.prefill_chunk
-                    }
-                    SchedPhase::Decoding(state) => state.generated == 1,
-                    SchedPhase::Held(_) => false,
-                })
-        })
+    fn decoding_requests(&self) -> impl Iterator<Item = &SchedRequest<B::Slot>> {
+        self.requests.iter().filter(|r| r.is_decoding())
     }
 
     fn finish(
@@ -4750,7 +3704,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         };
         let request = self.requests.remove(position);
         self.end_lookup_shadow(request.shadow, "finished");
-        self.backend.finish_request(request.slot)?;
+        self.backend.release(request.slot)?;
         events.push(BatchEvent::Finished { id, stop });
         Ok(())
     }
@@ -4782,14 +3736,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         &mut self,
         index: usize,
     ) -> Result<Option<(B::Slot, usize, RetainedKind)>, ApiError> {
-        // A fork cannot run behind a staged prefill or decode step.
-        self.backend.prefill_drain()?;
-        if self.backend.decode_pipeline_pending() || !self.staged_decode_ids.is_empty() {
-            let mut events = std::mem::take(&mut self.queued_events);
-            let drained = self.drain_decode_pipeline(None, &mut events);
-            self.queued_events = events;
-            drained?;
-        }
         let entry = self.prefix_cache.entries.remove(index);
         let forked = self.backend.fork(entry.slot);
         let position = entry.tokens.len() - 1;
@@ -4826,8 +3772,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         prompt: &[i64],
     ) -> Result<(B::Slot, usize, Option<usize>), ApiError> {
         if self.prefix_cache.limit == 0 {
-            let (slot, cached) = self.backend.admit_prompt(prompt)?;
-            return Ok((slot, cached, None));
+            return Ok((self.backend.admit()?, 0, None));
         }
         let grid = self.prefix_cache.cut_grid(self.prefill_chunk);
         let at = self.fine_leaf_end(prompt, grid);
@@ -4855,8 +3800,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
 
     /// Runs after every prefill step: copies the slot of each request
     /// that reached the position it owes the prefix cache. That step
-    /// ended at the request's prefill limit, so it is committed on every
-    /// executor (an overlapped step was drained) and nothing is pending.
+    /// ended at the request's prefill limit, so it is committed and
+    /// nothing is pending.
     fn retain_prefixes(&mut self) -> Result<(), ApiError> {
         let grid = self.prefix_cache.cut_grid(self.prefill_chunk);
         for index in 0..self.requests.len() {
@@ -4935,38 +3880,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             // most recently used; plain LRU would cost another
             // conversation its entry on every turn.
             let entries = &mut self.prefix_cache.entries;
-            let victim = if self.overlap_mixed_turns {
-                // Never let a single longer prompt evict a shared entry ahead
-                // of an unshared older entry: supersede an unshared prefix
-                // first, else evict the LRU unshared entry, else fall back to
-                // shared prefix / LRU.
-                entries
-                    .iter()
-                    .position(|entry| {
-                        entry.kind == RetainedKind::Leaf && tokens.starts_with(&entry.tokens)
-                    })
-                    .or_else(|| {
-                        entries
-                            .iter()
-                            .position(|entry| entry.kind == RetainedKind::Leaf)
-                    })
-                    .or_else(|| {
-                        entries
-                            .iter()
-                            .position(|entry| tokens.starts_with(&entry.tokens))
-                    })
-                    .unwrap_or(0)
-            } else {
-                entries
-                    .iter()
-                    .position(|entry| tokens.starts_with(&entry.tokens))
-                    .unwrap_or(0)
-            };
+            let victim = entries
+                .iter()
+                .position(|entry| tokens.starts_with(&entry.tokens))
+                .unwrap_or(0);
             let evicted = entries.remove(victim);
             self.prefix_cache.stats.evictions += 1;
             self.backend.release(evicted.slot)?;
         }
-        match self.backend.retain(source) {
+        match self.backend.fork(source) {
             Ok(slot) => self
                 .prefix_cache
                 .entries
@@ -5076,12 +3998,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                     let group = &mut self.groups[index];
                     let member = group.unforked.remove(0);
                     group.members.push(member.id);
-                    self.backend.attach_request(
-                        slot,
-                        member.id,
-                        &member.prompt_ids,
-                        member.sampling,
-                    );
                     let mut request = SchedRequest::new(
                         member.id,
                         slot,
@@ -5135,51 +4051,26 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         Ok(())
     }
 
-    /// One prefill step over the waiting requests: all that fit with
-    /// `--batched-prefill`, else the first one's chunk (overlapped
-    /// prefill only; the plain serial step stays in `step`).
-    ///
-    /// With overlapped prefill a request's `prefilled` counts what rank 0
-    /// has committed. Rank 1 and the drafter trail by the staged step,
-    /// which the backend owns. Only a step of mid-prompt chunks stays
-    /// staged across turns: one that completes a prompt or reaches a
-    /// fork cut is drained here, so first tokens, `Held`, forks and
-    /// releases happen in the same turn as without the flag.
+    /// One `--batched-prefill` step over all waiting requests that fit.
     fn step_prefill_batch(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
-        let overlap = self.backend.prefill_overlap_enabled();
-        let step_limit = if self.resident_slots.is_some() {
-            // Each resident slot has its own staging bank; work is submitted per slot.
-            self.rotate_after(self.last_prefill);
-            self.max_batch.saturating_mul(self.prefill_chunk)
-        } else {
-            self.prefill_chunk.max(MAX_STEP_TOKENS)
-        };
+        let step_limit = self.prefill_chunk.max(MAX_STEP_TOKENS);
         let mut rows = 0usize;
         let mut plans = Vec::new();
-        let mut boundary = false;
-        let mut single_next_hint: Option<(B::Slot, &[i64])> = None;
         for request in self
             .requests
             .iter()
             .filter(|request| request.is_prefilling())
-            .take(self.max_batch)
         {
-            if rows == step_limit || (!self.batched_prefill && !plans.is_empty()) {
+            if rows == step_limit {
                 break;
             }
             let start = request.prefilled().expect("prefill phase selected");
-            let limit = self.prefill_limit(request);
             let end = (start + self.prefill_chunk)
-                .min(limit)
+                .min(self.prefill_limit(request))
                 .min(start + step_limit - rows);
-            boundary |= end == limit;
             let is_last = end == request.prompt.len();
             let next_first = (!is_last).then(|| request.prompt[end]);
             let want_drafts = is_last && request.max_tokens > 1;
-            if overlap && plans.is_empty() && end < limit {
-                let next_end = (end + self.prefill_chunk).min(limit);
-                single_next_hint = Some((request.slot, &request.prompt[end..next_end]));
-            }
             rows += end - start;
             plans.push((
                 request.id,
@@ -5190,12 +4081,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 want_drafts,
             ));
         }
-        self.last_prefill = plans.last().map(|plan| plan.0);
-        let next_chunk_hint = if overlap && !boundary && plans.len() == 1 {
-            single_next_hint
-        } else {
-            None
-        };
         let inputs: Vec<_> = plans
             .iter()
             .map(
@@ -5207,47 +4092,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 },
             )
             .collect();
-        let (outcomes, mtp_outcomes) = if !overlap {
-            (Some(self.backend.prefill_chunks(&inputs)?), None)
-        } else if self.mixed_overlap_active() && self.backend.mtp_pipeline_pending() {
-            let mtp_outcomes = self
-                .backend
-                .prefill_overlapped_with_mtp_finish(&inputs, self.batched_prefill)?;
-            let outcomes = if boundary {
-                Some(self.backend.prefill_drain()?)
-            } else {
-                None
-            };
-            (outcomes, Some(mtp_outcomes))
-        } else {
-            self.backend.prefill_overlapped_with_hint(
-                &inputs,
-                self.batched_prefill,
-                next_chunk_hint,
-            )?;
-            let outcomes = if boundary {
-                Some(self.backend.prefill_drain()?)
-            } else {
-                None
-            };
-            (outcomes, None)
-        };
-        if let Some(mtp_outcomes) = mtp_outcomes {
-            self.apply_mtp_outcomes(mtp_outcomes, None, events)?;
-        }
-        if outcomes
-            .as_ref()
-            .is_some_and(|outcomes| outcomes.len() != plans.len())
-        {
+        let outcomes = self.backend.prefill_chunks(&inputs)?;
+        if outcomes.len() != plans.len() {
             return Err(ApiError::internal(
                 "batched prefill backend returned the wrong outcome count",
             ));
         }
-        let mut outcomes = outcomes.map(Vec::into_iter);
         let mut finished = Vec::new();
         let shared = plans.len() > 1;
-        for (id, _, _, end, _, _) in plans {
-            let outcome = outcomes.as_mut().and_then(Iterator::next);
+        for ((id, _, _, end, _, _), outcome) in plans.into_iter().zip(outcomes) {
             let held = self.in_group(id);
             let request = self
                 .requests
@@ -5257,19 +4110,11 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             request.advance_prefill(end)?;
             // The kernels round by the step's flattened row count, and row
             // packing can leave the chunk grid: state from a shared step is
-            // not what the request computes alone, so it is dropped by default.
-            // With `--overlap-mixed-turns`, preserve `retain_at` so clean
-            // retain boundaries still populate the prefix cache under batched
-            // prefill.
-            if let (true, SchedPhase::Prefilling { retain_at, .. }) =
-                (shared && !self.overlap_mixed_turns, &mut request.phase)
-            {
+            // not what the request computes alone, so it is dropped.
+            if let (true, SchedPhase::Prefilling { retain_at, .. }) = (shared, &mut request.phase) {
                 *retain_at = None;
             }
             if end == request.prompt.len() {
-                let outcome = outcome.ok_or_else(|| {
-                    ApiError::internal("a prompt's last prefill chunk was left staged")
-                })?;
                 request.complete_prefill(outcome.next_token, outcome.drafts, held)?;
                 if held {
                     continue;
@@ -5297,21 +4142,17 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     fn collect_mtp_inputs(
         &self,
     ) -> Result<(Vec<(B::Slot, i64, Vec<i32>)>, Vec<ForcedRows>, MtpDraftStop), ApiError> {
-        let draft_count = self.backend.max_draft_count();
-        let variable = self.backend.variable_draft_lengths();
+        let draft_count = self.backend.draft_count();
         let mut inputs = Vec::new();
         let mut forced = Vec::new();
         let mut remaining = Vec::new();
         let with_forced = self.header.is_some()
             || self
-                .decoding_window()
+                .decoding_requests()
                 .any(|request| request.think_budget.is_some());
-        for request in self.decoding_window() {
+        for request in self.decoding_requests() {
             let decoding = request.decoding().expect("decoding phase selected");
-            if decoding.drafts.is_empty()
-                || decoding.drafts.len() > draft_count
-                || (!variable && decoding.drafts.len() != draft_count)
-            {
+            if decoding.drafts.len() != draft_count {
                 return Err(ApiError::internal(
                     "decoding request has no drafts for its MTP round",
                 ));
@@ -5325,7 +4166,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             if with_forced {
                 forced.push(forced_rows(
                     self.header.as_ref(),
-                    request.think_budget,
                     decoding,
                     &decoding.drafts,
                 ));
@@ -5334,19 +4174,8 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         let draft_stop = MtpDraftStop {
             remaining,
             eos_ids: self.eos_ids.clone(),
-            forbid_tree_verify: false,
         };
         Ok((inputs, forced, draft_stop))
-    }
-
-    /// Mixed-turn decode half (`--overlap-mixed-turns`): finishes any staged
-    /// mid-prompt prefill step on device 1 while staging every active decoder's
-    /// verify step on device 0; the staged decoders' outcomes land on the next
-    /// prefill turn (or on drain if prefill ends early).
-    fn step_mtp_stage_overlapped(&mut self) -> Result<(), ApiError> {
-        let (inputs, forced, draft_stop) = self.collect_mtp_inputs()?;
-        self.backend
-            .mtp_stage_overlapped_with_prefill_finish_with_stop(&inputs, &forced, &draft_stop)
     }
 
     /// One batched MTP round over every decoding request (Unit III):
@@ -5357,74 +4186,26 @@ impl<B: BatchBackend> BatchedScheduler<B> {
     /// drafted for it. Finished requests skip the next draft chain and
     /// release both their target and drafter slots through `finish`.
     fn step_mtp_round(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
-        // A mixed-turn decode batch can remain staged after the last prefiller
-        // cancels; if `--pp-pipeline-mtp` is off, finish it serially here.
-        if self.backend.mtp_pipeline_pending() && !self.backend.mtp_pipeline_enabled() {
-            return self.drain_mtp_pipeline(None, events);
-        }
         let (inputs, forced, draft_stop) = self.collect_mtp_inputs()?;
-        // Pipelined rounds return outcomes for the completed group
-        // only; the staged group's requests keep their current token
-        // and drafts untouched for the next call. While a request is
-        // prefilling and nothing is staged, run the serial round
-        // over every decoder instead: the next turn is a prefill
-        // turn, which drains any staged group anyway, so staging
-        // one group now would only starve the other group until
-        // prefill ends.
-        let has_prefill = self.requests.iter().any(|request| request.is_prefilling());
-        let use_pipeline = self.backend.mtp_pipeline_enabled()
-            && !(has_prefill && !self.backend.mtp_pipeline_pending());
-        let outcomes = if use_pipeline {
-            self.backend
-                .mtp_round_pipelined_with_stop(&inputs, &forced, &draft_stop)?
-        } else {
-            let slots: Vec<_> = inputs.iter().map(|(slot, _, _)| *slot).collect();
-            let outcomes = self
-                .backend
-                .mtp_round_with_stop(&inputs, &forced, &draft_stop)?;
-            if outcomes.len() != slots.len() {
-                return Err(ApiError::internal(
-                    "batched MTP backend returned the wrong outcome count",
-                ));
-            }
-            slots.into_iter().zip(outcomes).collect()
-        };
-        self.apply_mtp_outcomes(outcomes, None, events)
-    }
-
-    /// Completes any staged pipelined group and applies its
-    /// outcomes. Called before prefill steps (both ranks and the
-    /// drafter must be free of pending steps, and rank 0's payload
-    /// rows must not be overwritten) and from `cancel` when the
-    /// cancelled slot is staged (staged slots are never released;
-    /// cancel drains first). The cost: while requests are being
-    /// admitted, every prefill turn first pays the staged group's
-    /// serial device-1 finish with no overlap partner.
-    fn drain_mtp_pipeline(
-        &mut self,
-        discard: Option<u64>,
-        events: &mut Vec<BatchEvent>,
-    ) -> Result<(), ApiError> {
-        if !self.backend.mtp_pipeline_pending() {
-            return Ok(());
+        let outcomes = self.backend.mtp_round(&inputs, &forced, &draft_stop)?;
+        if outcomes.len() != inputs.len() {
+            return Err(ApiError::internal(
+                "batched MTP backend returned the wrong outcome count",
+            ));
         }
-        let outcomes = self.backend.mtp_pipeline_drain()?;
-        self.apply_mtp_outcomes(outcomes, discard, events)
+        let slots = inputs.into_iter().map(|(slot, _, _)| slot);
+        self.apply_mtp_outcomes(slots.zip(outcomes).collect(), events)
     }
 
     /// Emits one round's outcomes per request: tokens truncated at
     /// the cap and first EOS, next drafts kept, finished requests
-    /// released — the serial engine's per-round rule. `discard`
-    /// suppresses one request's events and finish (the cancel drain:
-    /// its client is gone and `cancel` releases it).
+    /// released — the serial engine's per-round rule.
     fn apply_mtp_outcomes(
         &mut self,
         outcomes: Vec<(B::Slot, MtpRoundOutcome)>,
-        discard: Option<u64>,
         events: &mut Vec<BatchEvent>,
     ) -> Result<(), ApiError> {
-        let draft_count = self.backend.max_draft_count();
-        let variable = self.backend.variable_draft_lengths();
+        let draft_count = self.backend.draft_count();
         let mut finished = Vec::new();
         let mut replaced = Vec::new();
         for (slot, outcome) in outcomes {
@@ -5439,9 +4220,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 .find(|request| request.slot == slot)
                 .expect("round outcomes collected from requests");
             let id = request.id;
-            if discard == Some(id) {
-                continue;
-            }
             let max_tokens = request.max_tokens;
             let mut shadow = request.shadow.take();
             let mut bucket = 0;
@@ -5487,10 +4265,7 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             if stop || decoding.generated >= max_tokens {
                 finished.push((id, stop));
             } else {
-                if outcome.next_drafts.is_empty()
-                    || outcome.next_drafts.len() > draft_count
-                    || (!variable && outcome.next_drafts.len() != draft_count)
-                {
+                if outcome.next_drafts.len() != draft_count {
                     return Err(ApiError::internal(
                         "batched MTP backend returned the wrong draft count",
                     ));
@@ -5508,49 +4283,37 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         Ok(())
     }
 
-    fn collect_decode_inputs(&self, ids: &[u64]) -> Vec<BatchDecodeInput<B::Slot>> {
-        ids.iter()
-            .map(|&id| {
-                let request = self
-                    .requests
-                    .iter()
-                    .find(|request| request.id == id)
-                    .expect("decoding ids collected from requests");
-                let decoding = request.decoding().expect("decode ids are decoding");
-                let forced = if self.header.is_some() || request.think_budget.is_some() {
-                    forced_rows(self.header.as_ref(), request.think_budget, decoding, &[])
-                        .into_iter()
-                        .find_map(|(row, tok)| (row == 0).then_some(tok))
-                } else {
-                    None
-                };
-                BatchDecodeInput {
-                    slot: request.slot,
-                    token: i64::from(decoding.last_token),
-                    forced,
-                }
+    fn step_plain_decode(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
+        let inputs: Vec<_> = self
+            .decoding_requests()
+            .filter_map(|request| {
+                request
+                    .decoding()
+                    .map(|decoding| (request.slot, i64::from(decoding.last_token)))
             })
-            .collect()
-    }
-
-    fn apply_decode_outcomes(
-        &mut self,
-        ids: &[u64],
-        outcomes: Vec<BatchDecodeOutcome>,
-        discard: Option<u64>,
-        events: &mut Vec<BatchEvent>,
-    ) -> Result<(), ApiError> {
-        if outcomes.len() != ids.len() {
+            .collect();
+        let ids: Vec<u64> = self.decoding_requests().map(|request| request.id).collect();
+        let with_forced = self.header.is_some()
+            || self
+                .decoding_requests()
+                .any(|request| request.think_budget.is_some());
+        let forced: Vec<ForcedRows> = if with_forced {
+            self.decoding_requests()
+                .filter_map(SchedRequest::decoding)
+                .map(|decoding| forced_rows(self.header.as_ref(), decoding, &[]))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let next_tokens = self.backend.decode_step(&inputs, &forced)?;
+        if next_tokens.len() != ids.len() {
             return Err(ApiError::internal(
                 "batched backend returned the wrong token count",
             ));
         }
         let mut finished = Vec::new();
         let mut replaced = Vec::new();
-        for (&id, outcome) in ids.iter().zip(outcomes) {
-            if discard == Some(id) {
-                continue;
-            }
+        for (id, (next, model)) in ids.into_iter().zip(next_tokens) {
             let request = self
                 .requests
                 .iter_mut()
@@ -5558,17 +4321,10 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                 .expect("decoding ids collected from requests");
             let max_tokens = request.max_tokens;
             let decoding = request.decoding_mut().expect("decode ids are decoding");
-            replaced.extend(
-                outcome
-                    .replaced
-                    .map(|token| (id, decoding.generated, token, outcome.next_token)),
-            );
-            decoding.emit(outcome.next_token);
-            events.push(BatchEvent::Token {
-                id,
-                token: outcome.next_token,
-            });
-            let stop = self.eos_ids.contains(&i64::from(outcome.next_token));
+            replaced.extend(model.map(|token| (id, decoding.generated, token, next)));
+            decoding.emit(next);
+            events.push(BatchEvent::Token { id, token: next });
+            let stop = self.eos_ids.contains(&i64::from(next));
             if stop || decoding.generated >= max_tokens {
                 finished.push((id, stop));
             }
@@ -5582,142 +4338,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
         Ok(())
     }
 
-    fn drain_decode_pipeline(
-        &mut self,
-        discard: Option<u64>,
-        events: &mut Vec<BatchEvent>,
-    ) -> Result<(), ApiError> {
-        if !self.backend.decode_pipeline_pending() && self.staged_decode_ids.is_empty() {
-            return Ok(());
-        }
-        let ids = std::mem::take(&mut self.staged_decode_ids);
-        let outcomes = self.backend.decode_pipeline_drain()?;
-        self.apply_decode_outcomes(&ids, outcomes, discard, events)
-    }
-
-    fn step_plain_decode(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
-        let resident_overflow =
-            self.resident_slots.is_some() && self.requests.len() > self.max_batch;
-        if self.backend.decode_pipeline_pending()
-            && (!self.backend.decode_pipeline_enabled() || resident_overflow)
-        {
-            return self.drain_decode_pipeline(None, events);
-        }
-        let has_prefill = self.requests.iter().any(|request| request.is_prefilling());
-        let use_pipeline = self.backend.decode_pipeline_enabled()
-            && !resident_overflow
-            && !(has_prefill && !self.backend.decode_pipeline_pending());
-        if use_pipeline {
-            if self.staged_decode_ids.is_empty() {
-                let window_ids: Vec<u64> = self.decoding_window().map(|r| r.id).collect();
-                if window_ids.len() >= 2 {
-                    let mid = window_ids.len() / 2;
-                    let group_ids = if self.next_decode_fill_parity {
-                        window_ids[mid..].to_vec()
-                    } else {
-                        window_ids[..mid].to_vec()
-                    };
-                    self.next_decode_fill_parity = !self.next_decode_fill_parity;
-                    let inputs = self.collect_decode_inputs(&group_ids);
-                    let outcomes = self.backend.decode_step_pipelined(&inputs)?;
-                    if !outcomes.is_empty() {
-                        return Err(ApiError::internal(
-                            "decode pipeline opening fill returned unexpected outcomes",
-                        ));
-                    }
-                    self.staged_decode_ids = group_ids;
-                    return Ok(());
-                }
-            } else {
-                let mut next_ids: Vec<u64> = self
-                    .decoding_window()
-                    .map(|r| r.id)
-                    .filter(|id| !self.staged_decode_ids.contains(id))
-                    .collect();
-                if next_ids.is_empty() {
-                    return self.drain_decode_pipeline(None, events);
-                }
-                // Zero-bubble group rebalancing: when the ready half outnumbers the
-                // staged half by >= 2, defer half the excess for one half-step so
-                // both halves stay balanced without paying a pipeline drain.
-                if next_ids.len() >= self.staged_decode_ids.len() + 2 {
-                    let move_count = (next_ids.len() - self.staged_decode_ids.len()) / 2;
-                    next_ids.truncate(next_ids.len() - move_count);
-                }
-                let inputs = self.collect_decode_inputs(&next_ids);
-                let outcomes = match self.backend.decode_step_pipelined(&inputs) {
-                    Ok(outcomes) => outcomes,
-                    Err(err) => {
-                        self.staged_decode_ids.clear();
-                        return Err(err);
-                    }
-                };
-                let completed_ids = std::mem::replace(&mut self.staged_decode_ids, next_ids);
-                if let Err(err) = self.apply_decode_outcomes(&completed_ids, outcomes, None, events)
-                {
-                    if self.backend.decode_pipeline_pending() {
-                        let _ = self.backend.decode_pipeline_drain();
-                    }
-                    self.staged_decode_ids.clear();
-                    return Err(err);
-                }
-                return Ok(());
-            }
-        }
-        let inputs: Vec<_> = self
-            .decoding_window()
-            .filter_map(|request| {
-                request
-                    .decoding()
-                    .map(|decoding| (request.slot, i64::from(decoding.last_token)))
-            })
-            .collect();
-        let ids: Vec<u64> = self.decoding_window().map(|request| request.id).collect();
-        let with_forced = self.header.is_some()
-            || self
-                .decoding_window()
-                .any(|request| request.think_budget.is_some());
-        let forced: Vec<ForcedRows> = if with_forced {
-            self.decoding_window()
-                .filter_map(|request| {
-                    request.decoding().map(|decoding| {
-                        forced_rows(self.header.as_ref(), request.think_budget, decoding, &[])
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let next_tokens = self.backend.decode_step(&inputs, &forced)?;
-        let outcomes = next_tokens
-            .into_iter()
-            .map(|(next_token, replaced)| BatchDecodeOutcome {
-                next_token,
-                replaced,
-            })
-            .collect();
-        self.apply_decode_outcomes(&ids, outcomes, None, events)
-    }
-
     fn step_turn(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         events.append(&mut self.queued_events);
         let has_prefill = self.requests.iter().any(|request| request.is_prefilling());
         let has_decode = self.requests.iter().any(|request| request.is_decoding());
-        if !has_decode {
-            self.resident_fill_steps = 0;
-            if self.backend.decode_pipeline_pending() || !self.staged_decode_ids.is_empty() {
-                self.drain_decode_pipeline(None, events)?;
-            }
-        }
-        // A new short burst can span several bounded dispatch windows.
-        // Finish those prompts before a first decode round can free their peers.
-        let fill =
-            has_prefill && has_decode && !self.prefill_turn && self.complete_short_resident_burst();
-        if has_prefill && (!has_decode || self.prefill_turn || fill) {
-            self.resident_fill_steps += usize::from(fill);
+        if has_prefill && (!has_decode || self.prefill_turn) {
             self.prefill_turn = false;
-            // Prefill needs both GPUs; drain any staged plain-decode group first.
-            self.drain_decode_pipeline(None, events)?;
             // An exact hit is at its fork boundary before its first
             // prefill and must fork before any suffix rows are packed.
             let exact_group_fork = self.prefix_cache.groups
@@ -5728,19 +4354,12 @@ impl<B: BatchBackend> BatchedScheduler<B> {
                         })
                 });
             if exact_group_fork {
-                self.drain_mtp_pipeline(None, events)?;
-                self.backend.prefill_drain()?;
                 self.advance_groups(events)?;
                 if !self.requests.iter().any(SchedRequest::is_prefilling) {
                     return Ok(());
                 }
-            } else if !(self.mixed_overlap_active() && self.backend.mtp_pipeline_pending()) {
-                // Prefill steps both ranks and the drafter; a staged
-                // pipelined group must finish first unless mixed-turn
-                // overlap will finish it beside this prefill's rank-0 half.
-                self.drain_mtp_pipeline(None, events)?;
             }
-            if self.batched_prefill || self.backend.prefill_overlap_enabled() {
+            if self.batched_prefill {
                 self.step_prefill_batch(events)?;
                 self.retain_prefixes()?;
                 return self.advance_groups(events);
@@ -5762,23 +4381,15 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             let request = &self.requests[index];
             let is_last = end == request.prompt.len();
             let next_first = (!is_last).then(|| request.prompt[end]);
-            let (next, drafts) = if self.backend.draft_count() > 0 {
-                // The last chunk drafts the first round if there is room beyond the first token.
-                let want_drafts = is_last && request.max_tokens > 1;
-                self.backend.prefill_chunk_mtp_with_tail(
-                    slot,
-                    &chunk,
-                    next_first,
-                    want_drafts,
-                    remaining_before_read,
-                )?
-            } else {
-                (
-                    self.backend
-                        .prefill_chunk_with_next(slot, &chunk, next_first)?,
-                    Vec::new(),
-                )
-            };
+            // The last chunk drafts the first round if there is room beyond the first token.
+            let want_drafts = is_last && request.max_tokens > 1;
+            let (next, drafts) = self.backend.prefill_chunk(
+                slot,
+                &chunk,
+                next_first,
+                want_drafts,
+                remaining_before_read,
+            )?;
             let request = &mut self.requests[index];
             request.advance_prefill(end)?;
             if end == request.prompt.len() {
@@ -5798,23 +4409,6 @@ impl<B: BatchBackend> BatchedScheduler<B> {
             }
             self.retain_prefixes()?;
             return self.advance_groups(events);
-        }
-        if has_decode
-            && has_prefill
-            && self.mixed_overlap_active()
-            && !self.backend.mtp_pipeline_pending()
-        {
-            self.prefill_turn = true;
-            return self.step_mtp_stage_overlapped();
-        }
-        // A staged prefill step owes rank 1 and the drafter its chunk, and
-        // in peer mode still names rank 0's payload rows.
-        self.backend.prefill_drain()?;
-        if has_decode {
-            self.resident_fill_steps = 0;
-            if !self.backend.decode_pipeline_pending() && self.staged_decode_ids.is_empty() {
-                self.rotate_decode_window();
-            }
         }
         if has_decode && self.backend.draft_count() > 0 {
             self.prefill_turn = true;
@@ -5845,7 +4439,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         // Size the speculative reserve from actual work: a 1-token reply skips
         // drafting and runs zero verify rounds, and completing rounds skip the
         // next draft chain, so reserve `K - 1` only when `max_tokens >= 2`.
-        let reserve = mtp_context_reserve(max_tokens, self.backend.max_draft_count());
+        let reserve = mtp_context_reserve(max_tokens, self.backend.draft_count());
         check_context(prompt_tokens, max_tokens, reserve, self.max_context)
     }
 
@@ -5857,29 +4451,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             .backend
             .slots()
             .saturating_sub(self.prefix_cache.entries.len());
-        self.resident_slots
-            .unwrap_or(self.max_batch)
-            .min(slots)
-            .saturating_sub(self.occupied())
-    }
-
-    fn resident_slot_limit(&self) -> Option<usize> {
-        self.resident_slots
-    }
-
-    fn initial_resident_chunk(&self) -> Option<usize> {
-        self.resident_slots.filter(|&slots| slots > 1)?;
-        (self.groups.is_empty()
-            && !self.requests.is_empty()
-            && self.requests.iter().all(|r| {
-                r.prompt.len() <= self.prefill_chunk
-                    && match &r.phase {
-                        SchedPhase::Prefilling { .. } => true,
-                        SchedPhase::Decoding(state) => state.generated == 1,
-                        SchedPhase::Held(_) => false,
-                    }
-            }))
-        .then_some(self.prefill_chunk)
+        self.max_batch.min(slots).saturating_sub(self.occupied())
     }
 
     fn submit_request(&mut self, request: GroupMember) -> Result<usize, ApiError> {
@@ -5903,7 +4475,6 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             ));
         }
         self.validate(prompt_ids.len(), max_tokens)?;
-        self.backend.validate_prompt(&prompt_ids)?;
         let think_close = self.resolve_think_close(
             thinking,
             max_tokens,
@@ -5912,7 +4483,6 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         )?;
         let (slot, cached, retain_at) = self.admit_cached(&prompt_ids)?;
         self.arm_sampling(slot, sampling, prompt_ids.len())?;
-        self.backend.attach_request(slot, id, &prompt_ids, sampling);
         let mut request = SchedRequest::new(id, slot, prompt_ids, max_tokens, think_close);
         request.phase = SchedPhase::Prefilling {
             prefilled: cached,
@@ -5923,15 +4493,6 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 
     fn submit_group(
-        &mut self,
-        members: Vec<GroupMember>,
-        shared_prefixes: &[usize],
-    ) -> Result<(), ApiError> {
-        self.submit_group_cached(members, shared_prefixes)
-            .map(|_| ())
-    }
-
-    fn submit_group_cached(
         &mut self,
         members: Vec<GroupMember>,
         shared_prefixes: &[usize],
@@ -5952,7 +4513,6 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         }
         for member in &members {
             self.validate(member.prompt_ids.len(), member.max_tokens)?;
-            self.backend.validate_prompt(&member.prompt_ids)?;
             self.resolve_think_close(
                 member.thinking,
                 member.max_tokens,
@@ -6000,8 +4560,6 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
                 let _ = self.fail_group(index, None, &mut Vec::new());
                 return Err(error);
             }
-            self.backend
-                .attach_request(slot, member.id, &member.prompt_ids, member.sampling);
             self.groups[index].members.push(member.id);
             let think_close = self.resolve_think_close(
                 member.thinking,
@@ -6026,11 +4584,7 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
     }
 
     fn cancel(&mut self, id: u64) -> Result<(), ApiError> {
-        // A request with a staged prefill chunk cannot be released; the
-        // staged chunks are mid-prompt, so the drain emits nothing.
-        self.backend.prefill_drain()?;
-        // Before its first decode round a start group fails as a whole;
-        // no member has decoded, so none is staged in the MTP pipeline.
+        // Before its first decode round a start group fails as a whole.
         if let Some(index) = self.groups.iter().position(|group| {
             group.members.contains(&id) || group.unforked.iter().any(|member| member.id == id)
         }) {
@@ -6038,32 +4592,6 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
             let failed = self.fail_group(index, Some(id), &mut events);
             self.queued_events = events;
             return failed;
-        }
-        let Some(slot) = self
-            .requests
-            .iter()
-            .find(|request| request.id == id)
-            .map(|request| request.slot)
-        else {
-            return Ok(());
-        };
-        // Staged slots are never released; cancel drains first —
-        // but only when the cancelled slot is the staged one. Any
-        // other slot has no pending step, so cancelling it must not
-        // pay a pipeline drain. When a drain runs, its other
-        // requests' tokens queue for the next step and the
-        // cancelled request's are discarded.
-        if self.backend.mtp_pipeline_pending_contains(slot) {
-            let mut events = std::mem::take(&mut self.queued_events);
-            let drained = self.drain_mtp_pipeline(Some(id), &mut events);
-            self.queued_events = events;
-            drained?;
-        }
-        if self.staged_decode_ids.contains(&id) {
-            let mut events = std::mem::take(&mut self.queued_events);
-            let drained = self.drain_decode_pipeline(Some(id), &mut events);
-            self.queued_events = events;
-            drained?;
         }
         let Some(position) = self.requests.iter().position(|request| request.id == id) else {
             return Ok(());
@@ -6073,10 +4601,6 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         self.backend.release(request.slot)
     }
 
-    fn is_idle(&self) -> bool {
-        self.requests.is_empty() && !self.backend.decode_pipeline_pending()
-    }
-
     fn step(&mut self, events: &mut Vec<BatchEvent>) -> Result<(), ApiError> {
         let stepped = self.step_turn(events);
         if stepped.is_err() {
@@ -6084,80 +4608,6 @@ impl<B: BatchBackend> BatchedEngine for BatchedScheduler<B> {
         }
         stepped
     }
-}
-
-/// Builds a batched [`BatchedScheduler`] backed by a single-GPU full-model
-/// [`SingleRankGenerator`].
-#[allow(clippy::too_many_arguments)]
-pub fn native_single_gpu_batched_engine<'ctx>(
-    loaded: LoadedSingleRankEngine<'ctx>,
-    config: &EngineConfig,
-    max_batch: usize,
-    batched_prefill: bool,
-    prefix_cache: usize,
-    eos_ids: Vec<i64>,
-    header: Option<HeaderIds>,
-    budget: Option<ThinkingBudget>,
-    think_close_id: Option<i32>,
-) -> Result<Box<dyn BatchedEngine + 'ctx>, String> {
-    let LoadedSingleRankEngine { generator } = loaded;
-    Ok(Box::new(
-        BatchedScheduler::new(
-            generator,
-            max_batch,
-            config.prefill_chunk,
-            config.max_context(),
-            eos_ids,
-        )
-        .with_batched_prefill(batched_prefill)
-        .with_prefix_cache_options(
-            prefix_cache,
-            config.group_prefix_cache,
-            config.prefix_cache_fine_cut,
-        )
-        .with_tool_call_header_newline(header)
-        .with_think_close_id(think_close_id)
-        .with_thinking_budget(budget)
-        .with_thinking_answer_reserve(config.thinking_answer_reserve),
-    ))
-}
-
-/// Builds a batched [`BatchedScheduler`] backed by a single-GPU full-model
-/// `Qwen4-35B-A3B` target + co-resident GPU-0 [`SingleRankDFlash2Backend`].
-#[allow(clippy::too_many_arguments)]
-pub fn native_single_gpu_dflash2_engine<'ctx>(
-    loaded: LoadedSingleRankDFlash2Engine<'ctx>,
-    config: &EngineConfig,
-    max_batch: usize,
-    batched_prefill: bool,
-    prefix_cache: usize,
-    eos_ids: Vec<i64>,
-    header: Option<HeaderIds>,
-    budget: Option<ThinkingBudget>,
-    think_close_id: Option<i32>,
-) -> Result<Box<dyn BatchedEngine + 'ctx>, String> {
-    let LoadedSingleRankDFlash2Engine { generator, drafter } = loaded;
-    let backend = SingleRankDFlash2Backend::new(generator, drafter, config.dflash2_draft_steps())?;
-    Ok(Box::new(
-        BatchedScheduler::new(
-            backend,
-            max_batch,
-            config.prefill_chunk,
-            config.max_context(),
-            eos_ids,
-        )
-        .with_batched_prefill(batched_prefill)
-        .with_prefix_cache_options(
-            prefix_cache,
-            config.group_prefix_cache,
-            config.prefix_cache_fine_cut,
-        )
-        .with_lookup_shadow(config.lookup_shadow)
-        .with_tool_call_header_newline(header)
-        .with_think_close_id(think_close_id)
-        .with_thinking_budget(budget)
-        .with_thinking_answer_reserve(config.thinking_answer_reserve),
-    ))
 }
 
 #[derive(Clone)]
@@ -6179,8 +4629,6 @@ pub struct FakeSlot {
     pub position: i64,
     /// MTP: the accepted count of every round, in order.
     pub accepts: Vec<usize>,
-    /// MTP: prefill absorb calls witnessed for this slot.
-    pub absorb_calls: usize,
     /// MTP: rounds completed (drives the planned acceptance cycle).
     pub round: usize,
     /// MTP: the token the drafter absorbed this slot's last prefill row
@@ -6196,67 +4644,33 @@ pub struct FakeSlot {
 /// Deterministic [`BatchBackend`] for CPU tests and `sm80-serve
 /// --mock-engine --max-batch > 1`. A request's generated tokens are a
 /// pure function of its prompt and the generation index (printable
-/// ASCII, then `eos_token` last), so solo and batched runs must agree
+/// ASCII, then [`MOCK_EOS`] last), so solo and batched runs must agree
 /// token for token. A sampled slot draws each token with the real
 /// sampler among that token and its two successors, keyed like the
 /// executor by the seed and the token's absolute position. With
 /// `draft_sampling` a sampled slot's drafts are drawn too, from the same
 /// candidates in the opposite order of preference, and verified with the
-/// real rule. Call counters witness that decode steps really batch and
-/// that releases really happen.
+/// real rule. Counters witness that forks and releases really happen.
 ///
-/// A prompt that starts with [`FakeBatchBackend::SCRIPT`] scripts its own
-/// reply ([`FakeBatchBackend::scripted_prompt`]): the candidates of each
+/// A prompt that starts with `SCRIPT` scripts its own
+/// reply (tests build it with `scripted_prompt`): the candidates of each
 /// reply token in turn, most likely first, then the EOS. Its drafts are
 /// each token's least likely candidate, or drawn like any others.
 pub struct FakeBatchBackend {
-    pub eos_token: i32,
     /// MTP drafts per round; 0 (the default) keeps plain greedy decode.
     pub mtp: usize,
-    /// Optional `c1` MTP draft width (`--mtp-c1-drafts`, Wave Q27).
-    pub c1_draft_count: Option<usize>,
-    /// Witness: verified draft lengths of every request in each `mtp_round`.
-    pub verified_draft_lens: Vec<Vec<usize>>,
     /// `--draft-sampling` (docs/sampling.md).
     pub draft_sampling: bool,
-    /// 1-indexed prefill/decode call that fails once (error-path tests).
-    pub fail_prefill_on_call: Option<usize>,
+    /// 1-indexed decode call that fails once (error-path tests).
     pub fail_decode_on_call: Option<usize>,
-    /// 1-indexed MTP round call that fails (error-path tests).
-    pub fail_mtp_on_call: Option<usize>,
     /// 1-indexed fork call that fails (error-path tests).
     pub fail_fork_on_call: Option<usize>,
-    /// `set_sampling` fails (error-path tests).
-    pub refuse_sampling: bool,
     pub fork_calls: usize,
-    /// Forks that came through `retain` (prefix-cache copies).
-    pub retain_calls: usize,
-    /// Every fork: (source slot, new slot, rows the source had prefilled).
-    pub forks: Vec<(usize, usize, usize)>,
     /// Every prefill chunk in call order: (slot, rows).
     pub prefill_log: Vec<(usize, usize)>,
-    /// Prefix rows copied by forks, summed; shared like
-    /// `shared_multi_decode_steps`.
-    pub shared_fork_rows: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// Sleep per decode step (lets HTTP tests observe true concurrency).
     pub decode_delay: std::time::Duration,
-    pub prefill_calls: usize,
     pub decode_calls: usize,
-    pub mtp_calls: usize,
-    /// Number of MTP verify rounds that launched a next-round draft chain
-    /// (at least one request in the round did not finish).
-    pub draft_chains_run: usize,
-    /// Number of per-slot next-round draft chains generated across MTP rounds.
-    pub drafted_slots: usize,
-    /// Decode/MTP calls that carried more than one request, shared
-    /// with the test that owns the backend through a worker thread
-    /// (where the plain counters above are unreachable).
-    pub shared_multi_decode_steps: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    pub max_decode_batch: usize,
-    pub max_mtp_batch: usize,
-    pub max_prefill_batch: usize,
-    /// Chunk lengths in each multi-request prefill call, in FIFO order.
-    pub prefill_batch_rows: Vec<Vec<usize>>,
     pub admitted: usize,
     pub released: usize,
     /// `released`, shared with a test that drops the engine.
@@ -6270,102 +4684,19 @@ pub struct FakeBatchBackend {
     /// Accepted counts of every MTP round call, in call order.
     pub round_accepts: Vec<Vec<usize>>,
     pub next_slot: usize,
-    /// Pipelined MTP (Unit OOO): groups are slot parity, a staged
-    /// group's round runs on the next pipelined call or drain.
-    pub mtp_pipeline: bool,
-    pub pipeline_pending: Option<Vec<FakeRoundInput>>,
-    /// The staged group's forced rows, beside `pipeline_pending`.
-    pub pipeline_forced: Vec<ForcedRows>,
-    /// The staged group's completion stop criteria, beside `pipeline_pending`.
-    pub pipeline_stop: MtpDraftStop,
-    /// Pipelined calls that ran with a group staged (witness).
-    pub pipeline_steps: usize,
-    /// Parity the next pipeline fill prefers; toggles per fill.
-    pub pipeline_next_fill: usize,
-    /// Overlapped prefill (Unit IIII): a staged step's chunks reach the
-    /// slots only when it finishes, and every call the real generator
-    /// rejects while a step is staged fails here too.
-    pub prefill_overlap: bool,
-    pub prefill_staged: Option<FakeStagedPrefill>,
-    /// Staged steps finished by the next overlapped call (witness).
-    pub prefill_overlap_steps: usize,
-    /// Staged steps finished by a drain (witness).
-    pub prefill_drains: usize,
-    /// Mixed-turn overlap (Unit P8, `--overlap-mixed-turns`).
-    pub overlap_mixed_turns: bool,
-    /// Rebalance A/B pipeline groups (Unit P8, `--rebalance-groups`).
-    pub rebalance_groups: bool,
-    /// Explicit A/B group overrides per slot (defaults to `slot % 2`).
-    pub slot_groups: std::collections::HashMap<usize, usize>,
-    /// Pipeline group (0 or 1) of `pipeline_pending`, or `None` when staged
-    /// as a mixed-turn full-decode batch.
-    pub pipeline_pending_group: Option<usize>,
-    /// Witness: mixed steps finishing `PendingPrefill` on GPU 1 while staging
-    /// decode verify on GPU 0.
-    pub mixed_prefill_r1_decode_r0_steps: usize,
-    /// Witness: mixed steps finishing `PendingMtp` on GPU 1 while staging
-    /// prefill on GPU 0.
-    pub mixed_decode_r1_prefill_r0_steps: usize,
-    /// Witness: count of A/B rebalance moves performed.
-    pub group_rebalances: usize,
-    /// Witness: `(len_group_0, len_group_1)` observed at each `mtp_round_pipelined`
-    /// boundary after any rebalancing.
-    pub group_size_history: Vec<(usize, usize)>,
-    /// 1-indexed failure injection for mixed-overlap calls.
-    pub fail_mixed_prefill_overlap_on_call: Option<usize>,
-    pub fail_mixed_decode_overlap_on_call: Option<usize>,
-    pub mixed_prefill_overlap_calls: usize,
-    pub mixed_decode_overlap_calls: usize,
-    /// Witness (Wave Q16): recorded `next_chunk_hint` passed to
-    /// `prefill_overlapped_with_hint` on each overlapped prefill call.
-    pub recorded_prefill_hints: Vec<Option<(usize, Vec<i64>)>>,
-    /// Continuous cross-step A/B plain-decode pipelining (Wave N10-D).
-    pub decode_pipeline: bool,
-    pub decode_pipeline_pending: Option<Vec<BatchDecodeInput<usize>>>,
-    pub decode_pipeline_overlaps: usize,
-    pub decode_pipeline_drains: usize,
-    pub decode_pipeline_sizes: Vec<usize>,
-}
-
-/// One request's input to a round of the fake: slot, current token, drafts.
-pub type FakeRoundInput = (usize, i64, Vec<i32>);
-
-/// One staged prefill step of the fake: each chunk's slot, tokens,
-/// `next_first` and `want_drafts`.
-pub struct FakeStagedPrefill {
-    pub chunks: Vec<(usize, Vec<i64>, Option<i64>, bool)>,
-    pub flattened: bool,
 }
 
 impl Default for FakeBatchBackend {
     fn default() -> Self {
         Self {
-            eos_token: super::tokenizer::MOCK_EOS,
             mtp: 0,
-            c1_draft_count: None,
-            verified_draft_lens: Vec::new(),
             draft_sampling: false,
-            fail_prefill_on_call: None,
             fail_decode_on_call: None,
-            fail_mtp_on_call: None,
             fail_fork_on_call: None,
-            refuse_sampling: false,
             fork_calls: 0,
-            retain_calls: 0,
-            forks: Vec::new(),
             prefill_log: Vec::new(),
-            shared_fork_rows: None,
             decode_delay: std::time::Duration::ZERO,
-            prefill_calls: 0,
             decode_calls: 0,
-            mtp_calls: 0,
-            draft_chains_run: 0,
-            drafted_slots: 0,
-            shared_multi_decode_steps: None,
-            max_decode_batch: 0,
-            max_mtp_batch: 0,
-            max_prefill_batch: 0,
-            prefill_batch_rows: Vec::new(),
             admitted: 0,
             released: 0,
             shared_released: None,
@@ -6374,69 +4705,23 @@ impl Default for FakeBatchBackend {
             finished_slots: Vec::new(),
             round_accepts: Vec::new(),
             next_slot: 0,
-            mtp_pipeline: false,
-            pipeline_pending: None,
-            pipeline_forced: Vec::new(),
-            pipeline_stop: MtpDraftStop::default(),
-            pipeline_steps: 0,
-            pipeline_next_fill: 0,
-            prefill_overlap: false,
-            prefill_staged: None,
-            prefill_overlap_steps: 0,
-            prefill_drains: 0,
-            overlap_mixed_turns: false,
-            rebalance_groups: false,
-            slot_groups: std::collections::HashMap::new(),
-            pipeline_pending_group: None,
-            mixed_prefill_r1_decode_r0_steps: 0,
-            mixed_decode_r1_prefill_r0_steps: 0,
-            group_rebalances: 0,
-            group_size_history: Vec::new(),
-            fail_mixed_prefill_overlap_on_call: None,
-            fail_mixed_decode_overlap_on_call: None,
-            mixed_prefill_overlap_calls: 0,
-            mixed_decode_overlap_calls: 0,
-            recorded_prefill_hints: Vec::new(),
-            decode_pipeline: false,
-            decode_pipeline_pending: None,
-            decode_pipeline_overlaps: 0,
-            decode_pipeline_drains: 0,
-            decode_pipeline_sizes: Vec::new(),
         }
     }
 }
 
 impl FakeBatchBackend {
-    pub fn fake_group_of(&self, slot: usize) -> usize {
-        self.slot_groups.get(&slot).copied().unwrap_or(slot % 2)
-    }
-    pub fn live_slots(&self) -> usize {
-        self.slots.len()
-    }
-
     fn reply_len(prompt: &[i64]) -> usize {
         3 + (prompt.first().copied().unwrap_or(0).unsigned_abs() % 4) as usize
     }
 
     /// First id of a prompt that scripts its reply; no tokenizer yields it.
-    pub const SCRIPT: i64 = -1;
+    const SCRIPT: i64 = -1;
     /// Ends each reply token's candidates in a scripted prompt.
     const SCRIPT_NEXT: i64 = -2;
 
-    /// A prompt whose reply is `reply`, each token given as its
-    /// candidates, most likely first, and then the EOS.
-    pub fn scripted_prompt(reply: &[&[i32]]) -> Vec<i64> {
-        let mut prompt = vec![Self::SCRIPT];
-        for candidates in reply {
-            prompt.extend(candidates.iter().map(|id| i64::from(*id)));
-            prompt.push(Self::SCRIPT_NEXT);
-        }
-        prompt
-    }
-
     /// A scripted prompt's candidates for reply token `generation`, or
     /// the EOS alone past its end. None for any other prompt.
-    fn scripted(eos_token: i32, prompt: &[i64], generation: usize) -> Option<Vec<i32>> {
+    fn scripted(prompt: &[i64], generation: usize) -> Option<Vec<i32>> {
         let (first, script) = prompt.split_first()?;
         if *first != Self::SCRIPT {
             return None;
@@ -6444,21 +4729,17 @@ impl FakeBatchBackend {
         // The last piece is what follows the final separator: a token still being prefilled.
         let mut tokens: Vec<&[i64]> = script.split(|id| *id == Self::SCRIPT_NEXT).collect();
         tokens.pop();
-        Some(
-            tokens
-                .get(generation)
-                .map_or(vec![eos_token], |candidates| {
-                    candidates.iter().map(|id| *id as i32).collect()
-                }),
-        )
+        Some(tokens.get(generation).map_or(vec![MOCK_EOS], |candidates| {
+            candidates.iter().map(|id| *id as i32).collect()
+        }))
     }
 
-    fn token(eos_token: i32, prompt: &[i64], generation: usize) -> i32 {
-        if let Some(candidates) = Self::scripted(eos_token, prompt, generation) {
+    fn token(prompt: &[i64], generation: usize) -> i32 {
+        if let Some(candidates) = Self::scripted(prompt, generation) {
             return candidates[0];
         }
         if generation + 1 >= Self::reply_len(prompt) {
-            return eos_token;
+            return MOCK_EOS;
         }
         let mut hash: u64 = 0x100_0000_01b3;
         for id in prompt {
@@ -6470,13 +4751,13 @@ impl FakeBatchBackend {
 
     /// The target's candidates for one token: the greedy token and its two
     /// successors, most likely first, or the EOS alone.
-    fn candidates(eos_token: i32, prompt: &[i64], generation: usize) -> (Vec<f32>, Vec<i32>) {
-        if let Some(ids) = Self::scripted(eos_token, prompt, generation) {
+    fn candidates(prompt: &[i64], generation: usize) -> (Vec<f32>, Vec<i32>) {
+        if let Some(ids) = Self::scripted(prompt, generation) {
             let logits = (0..ids.len()).map(|rank| 1.0 - 0.5 * rank as f32).collect();
             return (logits, ids);
         }
-        let greedy = Self::token(eos_token, prompt, generation);
-        if greedy == eos_token {
+        let greedy = Self::token(prompt, generation);
+        if greedy == MOCK_EOS {
             (vec![0.0], vec![greedy])
         } else {
             (vec![1.0, 0.5, 0.0], vec![greedy, greedy + 1, greedy + 2])
@@ -6488,16 +4769,15 @@ impl FakeBatchBackend {
     /// successors; with the `proposal` its draft came from, by the
     /// speculative-sampling rule.
     fn slot_token(
-        eos_token: i32,
         prompt: &[i64],
         generation: usize,
         sampling: Option<&Sampling>,
         proposal: Option<&Proposal>,
     ) -> i32 {
         let Some(sampling) = sampling else {
-            return Self::token(eos_token, prompt, generation);
+            return Self::token(prompt, generation);
         };
-        let (logits, ids) = Self::candidates(eos_token, prompt, generation);
+        let (logits, ids) = Self::candidates(prompt, generation);
         verify(
             &logits,
             &ids,
@@ -6516,46 +4796,6 @@ impl FakeBatchBackend {
         Ok(())
     }
 
-    fn no_staged_prefill(&self, what: &str) -> Result<(), ApiError> {
-        if self.prefill_staged.is_some() {
-            return Err(ApiError::internal(format!(
-                "fake backend {what} while a prefill step is staged"
-            )));
-        }
-        Ok(())
-    }
-
-    fn finish_staged_prefill(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        let Some(staged) = self.prefill_staged.take() else {
-            return Ok(Vec::new());
-        };
-        let inputs: Vec<_> = staged
-            .chunks
-            .iter()
-            .map(|(slot, ids, next_first, want_drafts)| BatchPrefillInput {
-                slot: *slot,
-                token_ids: ids,
-                next_first: *next_first,
-                want_drafts: *want_drafts,
-            })
-            .collect();
-        if staged.flattened {
-            return self.prefill_chunks(&inputs);
-        }
-        let input = &inputs[0];
-        let (next_token, drafts) = if self.mtp > 0 {
-            self.prefill_chunk_mtp(
-                input.slot,
-                input.token_ids,
-                input.next_first,
-                input.want_drafts,
-            )?
-        } else {
-            (self.prefill_chunk(input.slot, input.token_ids)?, Vec::new())
-        };
-        Ok(vec![BatchPrefillOutcome { next_token, drafts }])
-    }
-
     /// Drafts the fake drafter produces for a slot about to emit
     /// generation `generation` in round `round`: the true next tokens
     /// for a planned prefix, then a token that is certainly wrong, so
@@ -6564,7 +4804,6 @@ impl FakeBatchBackend {
     /// prompt, so one round mixes different accepted counts and every
     /// slot's drafts are its own.
     fn make_drafts(
-        eos_token: i32,
         prompt: &[i64],
         generation: usize,
         round: usize,
@@ -6577,7 +4816,7 @@ impl FakeBatchBackend {
         if let (true, Some(sampling)) = (draft_sampling, sampling) {
             let proposals: Option<Vec<Proposal>> = (generation..generation + drafts)
                 .map(|generation| {
-                    let (mut logits, ids) = Self::candidates(eos_token, prompt, generation);
+                    let (mut logits, ids) = Self::candidates(prompt, generation);
                     logits.reverse();
                     draft(&logits, &ids, sampling, (prompt.len() + generation) as u64)
                 })
@@ -6586,10 +4825,10 @@ impl FakeBatchBackend {
                 return (proposals.iter().map(|p| p.token).collect(), proposals);
             }
         }
-        if Self::scripted(eos_token, prompt, generation).is_some() {
+        if Self::scripted(prompt, generation).is_some() {
             let drafts = (generation..generation + drafts)
                 .map(|generation| {
-                    let (_, ids) = Self::candidates(eos_token, prompt, generation);
+                    let (_, ids) = Self::candidates(prompt, generation);
                     *ids.last().expect("a scripted token has a candidate")
                 })
                 .collect();
@@ -6601,8 +4840,7 @@ impl FakeBatchBackend {
         let planned = (seed + round) % (drafts + 1);
         let drafts = (0..drafts)
             .map(|index| {
-                let target =
-                    Self::slot_token(eos_token, prompt, generation + index, sampling, None);
+                let target = Self::slot_token(prompt, generation + index, sampling, None);
                 if index < planned {
                     target
                 } else {
@@ -6636,7 +4874,6 @@ impl BatchBackend for FakeBatchBackend {
                 generation: 0,
                 position: -1,
                 accepts: Vec::new(),
-                absorb_calls: 0,
                 round: 0,
                 absorbed_next: None,
                 sampling: None,
@@ -6647,7 +4884,6 @@ impl BatchBackend for FakeBatchBackend {
     }
 
     fn fork(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
-        self.no_staged_prefill("fork")?;
         self.fork_calls += 1;
         if self.fail_fork_on_call == Some(self.fork_calls) {
             return Err(ApiError::internal("fake backend fork failure"));
@@ -6669,17 +4905,8 @@ impl BatchBackend for FakeBatchBackend {
         self.free_slot()?;
         let slot = self.next_slot;
         self.next_slot += 1;
-        self.forks.push((source, slot, copy.prompt.len()));
-        if let Some(rows) = &self.shared_fork_rows {
-            rows.fetch_add(copy.prompt.len(), std::sync::atomic::Ordering::Relaxed);
-        }
         self.slots.insert(slot, copy);
         Ok(slot)
-    }
-
-    fn retain(&mut self, source: Self::Slot) -> Result<Self::Slot, ApiError> {
-        self.retain_calls += 1;
-        self.fork(source)
     }
 
     fn set_sampling(
@@ -6688,9 +4915,6 @@ impl BatchBackend for FakeBatchBackend {
         sampling: Sampling,
         _reply_start: usize,
     ) -> Result<(), ApiError> {
-        if self.refuse_sampling {
-            return Err(ApiError::internal("fake backend sampling failure"));
-        }
         let fake = self
             .slots
             .get_mut(&slot)
@@ -6699,47 +4923,12 @@ impl BatchBackend for FakeBatchBackend {
         Ok(())
     }
 
-    fn prefill_chunk(&mut self, slot: Self::Slot, token_ids: &[i64]) -> Result<i32, ApiError> {
-        self.no_staged_prefill("prefill")?;
-        if self.decode_pipeline_pending.is_some() {
-            return Err(ApiError::internal(
-                "fake backend prefill while plain-decode pipeline is pending",
-            ));
-        }
-        self.prefill_calls += 1;
-        if self.fail_prefill_on_call == Some(self.prefill_calls) {
-            return Err(ApiError::internal("fake backend prefill failure"));
-        }
-        self.prefill_log.push((slot, token_ids.len()));
-        let fake = self
-            .slots
-            .get_mut(&slot)
-            .ok_or_else(|| ApiError::internal("fake backend prefill on a released slot"))?;
-        fake.prompt.extend_from_slice(token_ids);
-        let token = Self::slot_token(
-            self.eos_token,
-            &fake.prompt,
-            0,
-            fake.sampling.as_ref(),
-            None,
-        );
-        fake.last_output = Some(token);
-        Ok(token)
-    }
-
     fn decode_step(
         &mut self,
         inputs: &[(Self::Slot, i64)],
         forced: &[ForcedRows],
     ) -> Result<Vec<(i32, Option<i32>)>, ApiError> {
-        self.no_staged_prefill("decode")?;
         self.decode_calls += 1;
-        self.max_decode_batch = self.max_decode_batch.max(inputs.len());
-        if inputs.len() > 1
-            && let Some(counter) = &self.shared_multi_decode_steps
-        {
-            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         if self.fail_decode_on_call == Some(self.decode_calls) {
             return Err(ApiError::internal("fake backend decode failure"));
         }
@@ -6759,7 +4948,6 @@ impl BatchBackend for FakeBatchBackend {
             }
             fake.decode_count += 1;
             let token = Self::slot_token(
-                self.eos_token,
                 &fake.prompt,
                 fake.decode_count,
                 fake.sampling.as_ref(),
@@ -6774,34 +4962,6 @@ impl BatchBackend for FakeBatchBackend {
     }
 
     fn release(&mut self, slot: Self::Slot) -> Result<(), ApiError> {
-        if self
-            .pipeline_pending
-            .as_ref()
-            .is_some_and(|pending| pending.iter().any(|(staged, _, _)| *staged == slot))
-        {
-            return Err(ApiError::internal(
-                "fake backend release of a staged pipelined slot",
-            ));
-        }
-        if self
-            .prefill_staged
-            .as_ref()
-            .is_some_and(|staged| staged.chunks.iter().any(|chunk| chunk.0 == slot))
-        {
-            return Err(ApiError::internal(
-                "fake backend release of a slot whose prefill chunk is staged",
-            ));
-        }
-        if self
-            .decode_pipeline_pending
-            .as_ref()
-            .is_some_and(|pending| pending.iter().any(|input| input.slot == slot))
-        {
-            return Err(ApiError::internal(
-                "fake backend release of a slot staged in plain-decode pipeline",
-            ));
-        }
-        self.slot_groups.remove(&slot);
         let Some(finished) = self.slots.remove(&slot) else {
             return Err(ApiError::internal("fake backend double release"));
         };
@@ -6817,34 +4977,15 @@ impl BatchBackend for FakeBatchBackend {
         self.mtp
     }
 
-    fn max_draft_count(&self) -> usize {
-        if self.mtp == 0 {
-            0
-        } else {
-            self.mtp.max(self.c1_draft_count.unwrap_or(0))
-        }
-    }
-
-    fn variable_draft_lengths(&self) -> bool {
-        self.c1_draft_count.is_some_and(|c1| c1 != self.mtp)
-    }
-
-    fn prefill_chunk_mtp(
+    fn prefill_chunk(
         &mut self,
         slot: Self::Slot,
         token_ids: &[i64],
         next_first: Option<i64>,
         want_drafts: bool,
+        _remaining_before_read: usize,
     ) -> Result<(i32, Vec<i32>), ApiError> {
-        self.no_staged_prefill("prefill")?;
-        self.prefill_calls += 1;
-        if self.fail_prefill_on_call == Some(self.prefill_calls) {
-            return Err(ApiError::internal("fake backend prefill failure"));
-        }
         self.prefill_log.push((slot, token_ids.len()));
-        let eos = self.eos_token;
-        let is_solo = self.slots.len() <= 1;
-        let base_c1 = self.c1_draft_count.unwrap_or(self.mtp);
         let mtp = self.mtp;
         let draft_sampling = self.draft_sampling;
         let fake = self
@@ -6860,9 +5001,8 @@ impl BatchBackend for FakeBatchBackend {
             ));
         }
         fake.absorbed_next = next_first;
-        fake.absorb_calls += 1;
         fake.prompt.extend_from_slice(token_ids);
-        let token = Self::slot_token(eos, &fake.prompt, 0, fake.sampling.as_ref(), None);
+        let token = Self::slot_token(&fake.prompt, 0, fake.sampling.as_ref(), None);
         if next_first.is_some() {
             return Ok((token, Vec::new()));
         }
@@ -6870,10 +5010,9 @@ impl BatchBackend for FakeBatchBackend {
         fake.generation = 1;
         fake.position = fake.prompt.len() as i64 - 1;
         fake.round = 0;
-        let drafts = if is_solo { base_c1 } else { mtp };
         let (drafted, proposals) = if want_drafts {
             let sampling = fake.sampling.as_ref();
-            Self::make_drafts(eos, &fake.prompt, 1, 0, drafts, sampling, draft_sampling)
+            Self::make_drafts(&fake.prompt, 1, 0, mtp, sampling, draft_sampling)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -6886,61 +5025,33 @@ impl BatchBackend for FakeBatchBackend {
         &mut self,
         inputs: &[BatchPrefillInput<'_, Self::Slot>],
     ) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        self.no_staged_prefill("prefill")?;
-        self.max_prefill_batch = self.max_prefill_batch.max(inputs.len());
-        self.prefill_batch_rows
-            .push(inputs.iter().map(|input| input.token_ids.len()).collect());
-        let mtp = self.mtp > 0;
-        let mut outcomes = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let (next_token, drafts) = if mtp {
-                self.prefill_chunk_mtp(
+        inputs
+            .iter()
+            .map(|input| {
+                self.prefill_chunk(
                     input.slot,
                     input.token_ids,
                     input.next_first,
                     input.want_drafts,
-                )?
-            } else {
-                (self.prefill_chunk(input.slot, input.token_ids)?, Vec::new())
-            };
-            outcomes.push(BatchPrefillOutcome { next_token, drafts });
-        }
-        Ok(outcomes)
+                    0,
+                )
+                .map(|(next_token, drafts)| BatchPrefillOutcome { next_token, drafts })
+            })
+            .collect()
     }
 
     fn mtp_round(
         &mut self,
         inputs: &[(Self::Slot, i64, Vec<i32>)],
         forced: &[ForcedRows],
-    ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        self.mtp_round_with_stop(inputs, forced, &MtpDraftStop::default())
-    }
-
-    fn mtp_round_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
         draft_stop: &MtpDraftStop,
     ) -> Result<Vec<MtpRoundOutcome>, ApiError> {
-        self.no_staged_prefill("MTP round")?;
-        self.mtp_calls += 1;
-        self.max_mtp_batch = self.max_mtp_batch.max(inputs.len());
-        if inputs.len() > 1
-            && let Some(counter) = &self.shared_multi_decode_steps
-        {
-            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        if self.fail_mtp_on_call == Some(self.mtp_calls) {
-            return Err(ApiError::internal("fake backend MTP round failure"));
-        }
         if !self.decode_delay.is_zero() {
             std::thread::sleep(self.decode_delay);
         }
         // Validate every input before mutating any slot: a round that
         // hands one request another's current token or drafts fails
         // here, exactly the cross-request mutations the tests inject.
-        let max_drafts = self.max_draft_count();
-        let variable = self.variable_draft_lengths();
         for (slot, current, drafts) in inputs {
             let fake = self
                 .slots
@@ -6951,113 +5062,51 @@ impl BatchBackend for FakeBatchBackend {
                     "fake backend MTP current token is not this slot's last output",
                 ));
             }
-            let len_bad = if variable {
-                drafts.is_empty() || drafts.len() > max_drafts
-            } else {
-                drafts.len() != max_drafts
-            };
-            if len_bad || *drafts != fake.drafts {
+            if drafts.len() != self.mtp || *drafts != fake.drafts {
                 return Err(ApiError::internal(
                     "fake backend MTP drafts are not this slot's drafts",
                 ));
             }
         }
-        let verify_k = if variable {
-            inputs.iter().map(|(_, _, d)| d.len()).min().unwrap_or(0)
-        } else {
-            self.mtp
-        };
-        self.verified_draft_lens.push(vec![verify_k; inputs.len()]);
-        let eos = self.eos_token;
-        let is_solo_c1 = self.slots.len() <= 1 && inputs.len() <= 1;
-        let base_c1 = self.c1_draft_count.unwrap_or(self.mtp);
-        let draft_count = if is_solo_c1 { base_c1 } else { self.mtp };
+        let mtp = self.mtp;
         let draft_sampling = self.draft_sampling;
-        let mut verified = Vec::with_capacity(inputs.len());
-        let mut next_candidates = Vec::with_capacity(inputs.len());
+        let mut outcomes = Vec::with_capacity(inputs.len());
         for (index, (slot, _, drafts)) in inputs.iter().enumerate() {
             let fake = self.slots.get_mut(slot).expect("validated slot");
-            let verify_drafts = &drafts[..verify_k];
-            let target: Vec<i32> = (0..=verify_k)
-                .map(|index| {
-                    let proposal = (index < verify_k)
-                        .then(|| fake.proposals.get(index))
-                        .flatten();
+            let target: Vec<i32> = (0..=mtp)
+                .map(|row| {
                     Self::slot_token(
-                        eos,
                         &fake.prompt,
-                        fake.generation + index,
+                        fake.generation + row,
                         fake.sampling.as_ref(),
-                        proposal,
+                        fake.proposals.get(row),
                     )
                 })
                 .collect();
-            let slot_forced: ForcedRows = if variable && verify_k < drafts.len() {
-                forced_rows_of(forced, index)
-                    .iter()
-                    .copied()
-                    .filter(|(row, _)| *row <= verify_k)
-                    .collect()
-            } else {
-                forced_rows_of(forced, index).to_vec()
-            };
-            let (accepted, replaced) = forced_accept(verify_drafts, &target, &slot_forced)
-                .map_err(|error| ApiError::internal(error.to_string()))?;
+            let (accepted, replaced) =
+                forced_accept(drafts, &target, forced_rows_of(forced, index))
+                    .map_err(|error| ApiError::internal(error.to_string()))?;
             fake.position += accepted.count as i64 + 1;
             fake.accepts.push(accepted.count);
             fake.generation += accepted.emitted.len();
             fake.last_output = Some(*accepted.emitted.last().expect("round emits"));
             fake.round += 1;
-            let finishing = draft_stop.finishes(index, &accepted.emitted);
-            if finishing {
-                verified.push((*slot, accepted, replaced));
-                next_candidates.push(None);
+            (fake.drafts, fake.proposals) = if draft_stop.finishes(index, &accepted.emitted) {
+                (Vec::new(), Vec::new())
             } else {
-                let (next_drafts, proposals) = Self::make_drafts(
-                    eos,
+                Self::make_drafts(
                     &fake.prompt,
                     fake.generation,
                     fake.round,
-                    draft_count,
+                    mtp,
                     fake.sampling.as_ref(),
                     draft_sampling,
-                );
-                verified.push((*slot, accepted, replaced));
-                next_candidates.push(Some((
-                    fake.prompt.clone(),
-                    fake.generation,
-                    next_drafts,
-                    proposals,
-                )));
-            }
-        }
-        let active_count = next_candidates.iter().filter(|c| c.is_some()).count();
-        if active_count > 0 {
-            self.draft_chains_run += 1;
-            self.drafted_slots += active_count;
-        }
-        let next_k = draft_count;
-        let mut outcomes = Vec::with_capacity(inputs.len());
-        for ((slot, accepted, replaced), candidate) in verified.into_iter().zip(next_candidates) {
-            let fake = self.slots.get_mut(&slot).expect("validated slot");
-            let next_drafts = match candidate {
-                Some((_, _, mut next_drafts, mut proposals)) => {
-                    next_drafts.truncate(next_k);
-                    proposals.truncate(next_k);
-                    fake.drafts = next_drafts.clone();
-                    fake.proposals = proposals;
-                    next_drafts
-                }
-                None => {
-                    fake.drafts.clear();
-                    fake.proposals.clear();
-                    Vec::new()
-                }
+                )
             };
             outcomes.push(MtpRoundOutcome {
                 emitted: accepted.emitted,
                 accepted: accepted.count,
-                next_drafts,
+                next_drafts: fake.drafts.clone(),
                 replaced,
             });
         }
@@ -7065,552 +5114,95 @@ impl BatchBackend for FakeBatchBackend {
             .push(outcomes.iter().map(|outcome| outcome.accepted).collect());
         Ok(outcomes)
     }
+}
 
-    fn prefill_overlap_enabled(&self) -> bool {
-        self.prefill_overlap
+/// Shorthands for the tests here and in `qwen_dflash2`.
+#[cfg(test)]
+impl<B: BatchBackend> BatchedScheduler<B> {
+    pub(crate) fn backend(&self) -> &B {
+        &self.backend
     }
 
-    fn prefill_staged(&self) -> bool {
-        self.prefill_staged.is_some()
+    pub(crate) fn is_idle(&self) -> bool {
+        self.requests.is_empty()
     }
 
-    fn prefill_overlapped(
+    pub(crate) fn submit(
         &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-    ) -> Result<(), ApiError> {
-        if self.pipeline_pending.is_some() {
-            return Err(ApiError::internal(
-                "fake backend overlapped prefill while an MTP group is staged",
-            ));
-        }
-        if inputs.is_empty() || (!flattened && inputs.len() != 1) {
-            return Err(ApiError::internal(
-                "fake backend overlapped prefill needs one chunk unless flattened",
-            ));
-        }
-        if self.prefill_staged.is_some() {
-            self.prefill_overlap_steps += 1;
-        }
-        self.finish_staged_prefill()?;
-        if inputs
-            .iter()
-            .any(|input| !self.slots.contains_key(&input.slot))
-        {
-            return Err(ApiError::internal(
-                "fake backend prefill on a released slot",
-            ));
-        }
-        self.prefill_staged = Some(FakeStagedPrefill {
-            chunks: inputs
-                .iter()
-                .map(|input| {
-                    (
-                        input.slot,
-                        input.token_ids.to_vec(),
-                        input.next_first,
-                        input.want_drafts,
-                    )
-                })
-                .collect(),
-            flattened,
-        });
-        Ok(())
+        id: u64,
+        prompt_ids: Vec<i64>,
+        max_tokens: usize,
+    ) -> Result<usize, ApiError> {
+        self.submit_sampled(id, prompt_ids, max_tokens, Sampling::GREEDY)
     }
 
-    fn prefill_overlapped_with_hint(
+    pub(crate) fn submit_sampled(
         &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-        next_chunk_hint: Option<(Self::Slot, &[i64])>,
-    ) -> Result<(), ApiError> {
-        self.recorded_prefill_hints
-            .push(next_chunk_hint.map(|(slot, ids)| (slot, ids.to_vec())));
-        self.prefill_overlapped(inputs, flattened)
-    }
-
-    fn prefill_drain(&mut self) -> Result<Vec<BatchPrefillOutcome>, ApiError> {
-        if self.prefill_staged.is_some() {
-            self.prefill_drains += 1;
-        }
-        self.finish_staged_prefill()
-    }
-
-    fn prefill_overlapped_with_mtp_finish(
-        &mut self,
-        inputs: &[BatchPrefillInput<'_, Self::Slot>],
-        flattened: bool,
-    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        if !self.overlap_mixed_turns || !self.prefill_overlap || self.mtp == 0 {
-            return Err(ApiError::internal(
-                "fake backend mixed prefill+MTP overlap is disabled",
-            ));
-        }
-        self.no_staged_prefill("mixed overlapped prefill")?;
-        if inputs.is_empty() || (!flattened && inputs.len() != 1) {
-            return Err(ApiError::internal(
-                "fake backend mixed overlapped prefill needs one chunk unless flattened",
-            ));
-        }
-        let Some(pending) = self.pipeline_pending.take() else {
-            return Err(ApiError::internal(
-                "fake backend mixed overlapped prefill needs a staged MTP batch",
-            ));
-        };
-        self.pipeline_pending_group = None;
-        let pending_forced = std::mem::take(&mut self.pipeline_forced);
-        if inputs
-            .iter()
-            .any(|input| pending.iter().any(|(slot, _, _)| *slot == input.slot))
-        {
-            return Err(ApiError::internal(
-                "fake backend mixed overlapped prefill shares a slot with staged MTP",
-            ));
-        }
-        if inputs
-            .iter()
-            .any(|input| !self.slots.contains_key(&input.slot))
-        {
-            return Err(ApiError::internal(
-                "fake backend prefill on a released slot",
-            ));
-        }
-        self.mixed_prefill_overlap_calls += 1;
-        if self.fail_mixed_prefill_overlap_on_call == Some(self.mixed_prefill_overlap_calls) {
-            return Err(ApiError::internal(
-                "fake backend mixed prefill+MTP overlap failure",
-            ));
-        }
-        let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
-        let pending_stop = std::mem::take(&mut self.pipeline_stop);
-        let outcomes = self.mtp_round_with_stop(&pending, &pending_forced, &pending_stop)?;
-        self.mixed_decode_r1_prefill_r0_steps += 1;
-        self.prefill_staged = Some(FakeStagedPrefill {
-            chunks: inputs
-                .iter()
-                .map(|input| {
-                    (
-                        input.slot,
-                        input.token_ids.to_vec(),
-                        input.next_first,
-                        input.want_drafts,
-                    )
-                })
-                .collect(),
-            flattened,
-        });
-        Ok(slots.into_iter().zip(outcomes).collect())
-    }
-
-    fn mtp_stage_overlapped_with_prefill_finish(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-    ) -> Result<(), ApiError> {
-        self.mtp_stage_overlapped_with_prefill_finish_with_stop(
-            inputs,
-            forced,
-            &MtpDraftStop::default(),
-        )
-    }
-
-    fn mtp_stage_overlapped_with_prefill_finish_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-        draft_stop: &MtpDraftStop,
-    ) -> Result<(), ApiError> {
-        if !self.overlap_mixed_turns || !self.prefill_overlap || self.mtp == 0 {
-            return Err(ApiError::internal(
-                "fake backend mixed MTP+prefill overlap is disabled",
-            ));
-        }
-        if self.pipeline_pending.is_some() {
-            return Err(ApiError::internal(
-                "fake backend mixed MTP stage while another MTP batch is staged",
-            ));
-        }
-        if inputs.is_empty() {
-            return Err(ApiError::internal(
-                "fake backend mixed MTP stage needs at least one input",
-            ));
-        }
-        if let Some(staged) = &self.prefill_staged
-            && inputs
-                .iter()
-                .any(|(slot, _, _)| staged.chunks.iter().any(|chunk| chunk.0 == *slot))
-        {
-            return Err(ApiError::internal(
-                "fake backend mixed MTP stage shares a slot with staged prefill",
-            ));
-        }
-        for (slot, current, drafts) in inputs {
-            let fake = self
-                .slots
-                .get(slot)
-                .ok_or_else(|| ApiError::internal("fake backend MTP stage on a released slot"))?;
-            if fake.last_output.map(i64::from) != Some(*current) {
-                return Err(ApiError::internal(
-                    "fake backend MTP current token is not this slot's last output",
-                ));
-            }
-            let len_bad = if self.variable_draft_lengths() {
-                drafts.is_empty() || drafts.len() > self.max_draft_count()
-            } else {
-                drafts.len() != self.mtp
-            };
-            if len_bad || *drafts != fake.drafts {
-                return Err(ApiError::internal(
-                    "fake backend MTP drafts are not this slot's drafts",
-                ));
-            }
-        }
-        self.mixed_decode_overlap_calls += 1;
-        if self.fail_mixed_decode_overlap_on_call == Some(self.mixed_decode_overlap_calls) {
-            self.prefill_staged = None;
-            return Err(ApiError::internal(
-                "fake backend mixed MTP+prefill overlap failure",
-            ));
-        }
-        if self.prefill_staged.is_some() {
-            self.mixed_prefill_r1_decode_r0_steps += 1;
-            self.finish_staged_prefill()?;
-        }
-        self.pipeline_pending = Some(inputs.to_vec());
-        self.pipeline_pending_group = None;
-        self.pipeline_forced = if forced.is_empty() {
-            Vec::new()
-        } else {
-            forced.to_vec()
-        };
-        self.pipeline_stop = draft_stop.clone();
-        Ok(())
-    }
-
-    fn mtp_pipeline_enabled(&self) -> bool {
-        self.mtp_pipeline && self.mtp > 0
-    }
-
-    fn mtp_pipeline_pending(&self) -> bool {
-        self.pipeline_pending.is_some()
-    }
-
-    fn mtp_pipeline_pending_contains(&self, slot: Self::Slot) -> bool {
-        self.pipeline_pending
-            .as_ref()
-            .is_some_and(|pending| pending.iter().any(|(staged, _, _)| *staged == slot))
-    }
-
-    fn mtp_round_pipelined(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        self.mtp_round_pipelined_with_stop(inputs, forced, &MtpDraftStop::default())
-    }
-
-    fn mtp_round_pipelined_with_stop(
-        &mut self,
-        inputs: &[(Self::Slot, i64, Vec<i32>)],
-        forced: &[ForcedRows],
-        draft_stop: &MtpDraftStop,
-    ) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        self.no_staged_prefill("pipelined MTP round")?;
-        if inputs.is_empty() {
-            return Err(ApiError::internal(
-                "fake backend pipelined MTP round needs inputs",
-            ));
-        }
-        // Partition by group, preserving scheduler order.
-        let mut by_group: [(Vec<FakeRoundInput>, Vec<ForcedRows>, Vec<usize>); 2] = [
-            (Vec::new(), Vec::new(), Vec::new()),
-            (Vec::new(), Vec::new(), Vec::new()),
-        ];
-        for (index, input) in inputs.iter().enumerate() {
-            let group = self.fake_group_of(input.0);
-            by_group[group].0.push(input.clone());
-            if !forced.is_empty() {
-                by_group[group]
-                    .1
-                    .push(forced_rows_of(forced, index).to_vec());
-            }
-            if let Some(&rem) = draft_stop.remaining.get(index) {
-                by_group[group].2.push(rem);
-            }
-        }
-        let pending_group = self.pipeline_pending_group.take();
-        let Some(pending) = self.pipeline_pending.take() else {
-            if self.rebalance_groups {
-                let len0 = by_group[0].0.len();
-                let len1 = by_group[1].0.len();
-                let (from, to) = if len0 > len1 { (0, 1) } else { (1, 0) };
-                let move_count = by_group[from]
-                    .0
-                    .len()
-                    .saturating_sub(by_group[to].0.len())
-                    / 2;
-                if move_count > 0 {
-                    let split_at = by_group[from].0.len() - move_count;
-                    for (slot, _, _) in &by_group[from].0[split_at..] {
-                        self.slot_groups.insert(*slot, to);
-                    }
-                    by_group = [
-                        (Vec::new(), Vec::new(), Vec::new()),
-                        (Vec::new(), Vec::new(), Vec::new()),
-                    ];
-                    for (index, input) in inputs.iter().enumerate() {
-                        let group = self.fake_group_of(input.0);
-                        by_group[group].0.push(input.clone());
-                        if !forced.is_empty() {
-                            by_group[group]
-                                .1
-                                .push(forced_rows_of(forced, index).to_vec());
-                        }
-                        if let Some(&rem) = draft_stop.remaining.get(index) {
-                            by_group[group].2.push(rem);
-                        }
-                    }
-                    self.group_rebalances += 1;
-                }
-            }
-            self.group_size_history
-                .push((by_group[0].0.len(), by_group[1].0.len()));
-            // Fills alternate the preferred parity, like the real
-            // backend's groups.
-            let preferred = self.pipeline_next_fill;
-            let parity = if !by_group[preferred].0.is_empty() {
-                preferred
-            } else {
-                1 - preferred
-            };
-            self.pipeline_next_fill = 1 - parity;
-            let (next, next_forced, next_remaining) = std::mem::take(&mut by_group[parity]);
-            self.pipeline_pending = Some(next);
-            self.pipeline_pending_group = Some(parity);
-            self.pipeline_forced = next_forced;
-            self.pipeline_stop = MtpDraftStop {
-                remaining: next_remaining,
-                eos_ids: draft_stop.eos_ids.clone(),
-                forbid_tree_verify: draft_stop.forbid_tree_verify,
-            };
-            return Ok(Vec::new());
-        };
-        let Some(pending_parity) = pending_group else {
-            // Mixed-turn full-decode batch finishing after prefill ended.
-            for (slot, current, drafts) in &pending {
-                let presented = inputs.iter().find(|(other, _, _)| other == slot);
-                if presented.map(|(_, c, d)| (c, d)) != Some((current, drafts)) {
-                    return Err(ApiError::internal(
-                        "fake backend pipelined inputs changed for a staged slot",
-                    ));
-                }
-            }
-            let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
-            let pending_forced = std::mem::take(&mut self.pipeline_forced);
-            let pending_stop = std::mem::take(&mut self.pipeline_stop);
-            let outcomes = self.mtp_round_with_stop(&pending, &pending_forced, &pending_stop)?;
-            return Ok(slots.into_iter().zip(outcomes).collect());
-        };
-        self.pipeline_steps += 1;
-        // Staged slots must come back in the exact same order with identical
-        // inputs, matching `BatchedMtpBackend`'s positional snapshot contract.
-        let presented = &by_group[pending_parity].0;
-        let snapshot_ok = presented.len() == pending.len()
-            && presented.iter().zip(&pending).all(
-                |((slot, current, drafts), (staged, staged_current, staged_drafts))| {
-                    slot == staged && current == staged_current && drafts == staged_drafts
-                },
-            );
-        if !snapshot_ok {
-            return Err(ApiError::internal(
-                "fake backend pipelined inputs changed for a staged slot",
-            ));
-        }
-        let (mut next, mut next_forced, mut next_remaining) =
-            std::mem::take(&mut by_group[1 - pending_parity]);
-        let mut moved = 0usize;
-        if self.rebalance_groups {
-            let move_count = next.len().saturating_sub(pending.len()) / 2;
-            if move_count > 0 {
-                let split_at = next.len() - move_count;
-                for (slot, _, _) in next.drain(split_at..) {
-                    self.slot_groups.insert(slot, pending_parity);
-                }
-                if !next_forced.is_empty() {
-                    next_forced.truncate(split_at);
-                }
-                if !next_remaining.is_empty() {
-                    next_remaining.truncate(split_at);
-                }
-                moved = move_count;
-                self.group_rebalances += 1;
-            }
-        }
-        let counts = if pending_parity == 0 {
-            (pending.len() + moved, next.len())
-        } else {
-            (next.len(), pending.len() + moved)
-        };
-        self.group_size_history.push(counts);
-        let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
-        let pending_forced = std::mem::take(&mut self.pipeline_forced);
-        let pending_stop = std::mem::take(&mut self.pipeline_stop);
-        let outcomes = self.mtp_round_with_stop(&pending, &pending_forced, &pending_stop)?;
-        self.pipeline_pending = (!next.is_empty()).then_some(next);
-        self.pipeline_pending_group = self
-            .pipeline_pending
-            .is_some()
-            .then_some(1 - pending_parity);
-        self.pipeline_forced = next_forced;
-        self.pipeline_stop = if self.pipeline_pending.is_some() {
-            MtpDraftStop {
-                remaining: next_remaining,
-                eos_ids: draft_stop.eos_ids.clone(),
-                forbid_tree_verify: draft_stop.forbid_tree_verify,
-            }
-        } else {
-            MtpDraftStop::default()
-        };
-        Ok(slots.into_iter().zip(outcomes).collect())
-    }
-
-    fn mtp_pipeline_drain(&mut self) -> Result<Vec<(Self::Slot, MtpRoundOutcome)>, ApiError> {
-        self.pipeline_pending_group = None;
-        let Some(pending) = self.pipeline_pending.take() else {
-            return Ok(Vec::new());
-        };
-        let slots: Vec<_> = pending.iter().map(|(slot, _, _)| *slot).collect();
-        let pending_forced = std::mem::take(&mut self.pipeline_forced);
-        let pending_stop = std::mem::take(&mut self.pipeline_stop);
-        let outcomes = self.mtp_round_with_stop(&pending, &pending_forced, &pending_stop)?;
-        Ok(slots.into_iter().zip(outcomes).collect())
-    }
-
-    fn decode_pipeline_enabled(&self) -> bool {
-        self.decode_pipeline && self.mtp == 0
-    }
-
-    fn decode_pipeline_pending(&self) -> bool {
-        self.decode_pipeline_pending.is_some()
-    }
-
-    fn decode_step_pipelined(
-        &mut self,
-        inputs: &[BatchDecodeInput<Self::Slot>],
-    ) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
-        self.no_staged_prefill("decode_step_pipelined")?;
-        if !self.decode_pipeline_enabled() {
-            return Err(ApiError::internal(
-                "fake backend decode_step_pipelined called while disabled",
-            ));
-        }
-        if inputs.is_empty() {
-            return Err(ApiError::internal(
-                "fake backend decode_step_pipelined requires non-empty inputs",
-            ));
-        }
-        // Validate curr slots are distinct and match their last_output.
-        let mut seen = std::collections::HashSet::new();
-        for input in inputs {
-            if !seen.insert(input.slot) {
-                return Err(ApiError::internal(
-                    "fake backend decode_step_pipelined duplicate slot",
-                ));
-            }
-            let fake = self
-                .slots
-                .get(&input.slot)
-                .ok_or_else(|| ApiError::internal("fake backend pipelined decode on released slot"))?;
-            if fake.last_output.map(i64::from) != Some(input.token) {
-                return Err(ApiError::internal(
-                    "fake backend pipelined decode input is not this slot's last output",
-                ));
-            }
-        }
-        self.decode_pipeline_sizes.push(inputs.len());
-        let prev = self.decode_pipeline_pending.take();
-        if let Some(prev) = prev {
-            for p in &prev {
-                if seen.contains(&p.slot) {
-                    return Err(ApiError::internal(
-                        "fake backend decode_step_pipelined overlapping slot with staged group",
-                    ));
-                }
-            }
-            let pairs: Vec<(usize, i64)> = prev.iter().map(|i| (i.slot, i.token)).collect();
-            let forced: Vec<ForcedRows> = prev
-                .iter()
-                .map(|i| i.forced.map_or_else(Vec::new, |t| vec![(0, t)]))
-                .collect();
-            let res = self.decode_step(&pairs, &forced)?;
-            self.decode_pipeline_overlaps += 1;
-            self.decode_pipeline_pending = Some(inputs.to_vec());
-            Ok(res
-                .into_iter()
-                .map(|(next_token, replaced)| BatchDecodeOutcome {
-                    next_token,
-                    replaced,
-                })
-                .collect())
-        } else {
-            self.decode_pipeline_pending = Some(inputs.to_vec());
-            Ok(Vec::new())
-        }
-    }
-
-    fn decode_pipeline_drain(&mut self) -> Result<Vec<BatchDecodeOutcome>, ApiError> {
-        let Some(prev) = self.decode_pipeline_pending.take() else {
-            return Ok(Vec::new());
-        };
-        let pairs: Vec<(usize, i64)> = prev.iter().map(|i| (i.slot, i.token)).collect();
-        let forced: Vec<ForcedRows> = prev
-            .iter()
-            .map(|i| i.forced.map_or_else(Vec::new, |t| vec![(0, t)]))
-            .collect();
-        let res = self.decode_step(&pairs, &forced)?;
-        self.decode_pipeline_drains += 1;
-        Ok(res
-            .into_iter()
-            .map(|(next_token, replaced)| BatchDecodeOutcome {
-                next_token,
-                replaced,
-            })
-            .collect())
+        id: u64,
+        prompt_ids: Vec<i64>,
+        max_tokens: usize,
+        sampling: Sampling,
+    ) -> Result<usize, ApiError> {
+        self.submit_request(GroupMember {
+            id,
+            prompt_ids,
+            max_tokens,
+            sampling,
+            thinking: false,
+            thinking_budget: None,
+            thinking_answer_reserve: None,
+        })
     }
 }
 
-/// Mock batched engine for `sm80-serve --mock-engine --max-batch > 1`.
-pub type MockBatchedEngine = BatchedScheduler<FakeBatchBackend>;
+#[cfg(test)]
+impl<'ctx> SingleRankDFlash2Backend<'ctx> {
+    pub(crate) fn stats(&self) -> MtpAcceptanceStats {
+        self.stats
+    }
+
+    pub(crate) fn drafter(&self) -> &Qwen4DFlash2Drafter<'ctx> {
+        &self.drafter
+    }
+}
+
+#[cfg(test)]
+impl FakeBatchBackend {
+    fn live_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// A prompt whose reply is `reply`, each token given as its
+    /// candidates, most likely first, and then the EOS.
+    pub(super) fn scripted_prompt(reply: &[&[i32]]) -> Vec<i64> {
+        let mut prompt = vec![Self::SCRIPT];
+        for candidates in reply {
+            prompt.extend(candidates.iter().map(|id| i64::from(*id)));
+            prompt.push(Self::SCRIPT_NEXT);
+        }
+        prompt
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::serve::{
-        thinking::close_id,
-        tokenizer::{MOCK_EOS, MockTokenizer},
-    };
+    use crate::serve::{thinking::close_id, tokenizer::MockTokenizer};
 
-    const MTP: Mode = Mode {
-        chunk: 4,
-        mtp: 4,
-        pipeline: false,
-        batched_prefill: true,
-    };
+    type MockBatchedEngine = BatchedScheduler<FakeBatchBackend>;
+
+    const MTP: Mode = Mode { chunk: 4, mtp: 4 };
 
     #[derive(Clone, Copy)]
     struct Mode {
         chunk: usize,
         mtp: usize,
-        pipeline: bool,
-        batched_prefill: bool,
     }
 
-    fn mode_scheduler(max_batch: usize, mode: Mode, overlap: bool) -> MockBatchedEngine {
+    fn mode_scheduler(max_batch: usize, mode: Mode) -> MockBatchedEngine {
         BatchedScheduler::new(
             FakeBatchBackend {
                 mtp: mode.mtp,
-                mtp_pipeline: mode.pipeline,
-                prefill_overlap: overlap,
                 ..FakeBatchBackend::default()
             },
             max_batch,
@@ -7618,16 +5210,11 @@ mod tests {
             DEFAULT_MAX_CONTEXT,
             vec![i64::from(MOCK_EOS)],
         )
-        .with_batched_prefill(mode.batched_prefill)
+        .with_batched_prefill(true)
     }
 
-    fn cache_scheduler(
-        max_batch: usize,
-        mode: Mode,
-        overlap: bool,
-        entries: usize,
-    ) -> MockBatchedEngine {
-        mode_scheduler(max_batch, mode, overlap).with_prefix_cache(entries)
+    fn cache_scheduler(max_batch: usize, mode: Mode, entries: usize) -> MockBatchedEngine {
+        mode_scheduler(max_batch, mode).with_prefix_cache_options(entries, false, false)
     }
 
     fn cached_turn(
@@ -7659,25 +5246,30 @@ mod tests {
         (cached, outputs.remove(&id).expect("turn output"), rows)
     }
 
-    fn run_to_idle(
+    fn step_into(
         engine: &mut MockBatchedEngine,
         outputs: &mut std::collections::HashMap<u64, (Vec<i32>, Option<bool>)>,
     ) {
         let mut events = Vec::new();
+        engine.step(&mut events).unwrap();
+        for event in events {
+            match event {
+                BatchEvent::Token { id, token } => outputs.entry(id).or_default().0.push(token),
+                BatchEvent::Finished { id, stop } => outputs.entry(id).or_default().1 = Some(stop),
+                BatchEvent::Failed { id, .. } => panic!("request {id} failed with its group"),
+            }
+        }
+    }
+
+    fn run_to_idle(
+        engine: &mut MockBatchedEngine,
+        outputs: &mut std::collections::HashMap<u64, (Vec<i32>, Option<bool>)>,
+    ) {
         for _ in 0..10_000 {
             if engine.is_idle() {
                 return;
             }
-            engine.step(&mut events).unwrap();
-            for event in events.drain(..) {
-                match event {
-                    BatchEvent::Token { id, token } => outputs.entry(id).or_default().0.push(token),
-                    BatchEvent::Finished { id, stop } => {
-                        outputs.entry(id).or_default().1 = Some(stop)
-                    }
-                    BatchEvent::Failed { id, .. } => panic!("request {id} failed with its group"),
-                }
-            }
+            step_into(engine, outputs);
         }
         panic!("scheduler did not go idle");
     }
@@ -7721,43 +5313,25 @@ mod tests {
             [9, 10, 10],
             [13, 7, 7],
         ];
-        let mut plain = mode_scheduler(1, Mode { mtp: 0, ..MTP }, false);
+        let mut plain = mode_scheduler(1, Mode { mtp: 0, ..MTP });
         let expected: Vec<_> = prompts
             .iter()
             .map(|p| cached_turn(&mut plain, 1, p, 64).1)
             .collect();
-        for (mtp, pipeline, overlap) in [
-            (0, false, false),
-            (4, false, false),
-            (4, true, false),
-            (4, true, true),
-        ] {
-            let mut engine = mode_scheduler(
-                6,
-                Mode {
-                    mtp,
-                    pipeline,
-                    ..MTP
-                },
-                overlap,
-            );
+        for mtp in [0, 4] {
+            let mut engine = mode_scheduler(6, Mode { mtp, ..MTP });
             for (id, prompt) in (1..).zip(prompts) {
                 engine.submit(id, prompt.to_vec(), 64).unwrap();
             }
             let mut out = std::collections::HashMap::new();
             run_to_idle(&mut engine, &mut out);
             for (id, tokens) in (1..).zip(&expected) {
-                assert_eq!(
-                    &out[&id], tokens,
-                    "request {id}, mtp={mtp}, pipeline={pipeline}"
-                );
+                assert_eq!(&out[&id], tokens, "request {id}, mtp={mtp}");
                 assert!(tokens.1.is_some());
             }
             let backend = engine.backend();
             assert_eq!(backend.live_slots(), 0);
             assert_eq!(backend.released, prompts.len());
-            assert_eq!(backend.pipeline_steps > 0, pipeline);
-            assert!(!backend.mtp_pipeline_pending());
             if mtp > 0 {
                 let acceptance: std::collections::HashSet<_> =
                     backend.round_accepts.iter().flatten().copied().collect();
@@ -7771,60 +5345,71 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_staged_mtp_request_drains_before_reusing_its_slot() {
+    fn cancelling_a_decoding_request_frees_its_slot_and_keeps_the_others_replies() {
         let prompts = [vec![7, 10, 13], vec![11, 20, 24]];
-        let mut engine = mode_scheduler(
-            3,
-            Mode {
-                chunk: 2,
-                pipeline: true,
-                ..MTP
-            },
-            false,
-        );
-        for (id, prompt) in (1..).zip(&prompts) {
-            engine.submit(id, prompt.clone(), 64).unwrap();
-        }
-        let mut out = std::collections::HashMap::new();
-        for _ in 0..200 {
-            let mut events = Vec::new();
-            engine.step(&mut events).unwrap();
-            for event in events {
-                if let BatchEvent::Token { id, token } = event {
-                    out.entry(id)
-                        .or_insert_with(|| (Vec::new(), None))
-                        .0
-                        .push(token);
-                }
+        for mtp in [0, 4] {
+            let mut engine = mode_scheduler(3, Mode { chunk: 2, mtp });
+            for (id, prompt) in (1..).zip(&prompts) {
+                engine.submit(id, prompt.clone(), 64).unwrap();
             }
-            if engine.backend().mtp_pipeline_pending() {
-                break;
+            let mut out = std::collections::HashMap::new();
+            // Two prefill turns for both prompts together, then the first decode turn.
+            for _ in 0..3 {
+                step_into(&mut engine, &mut out);
             }
+            assert!(out[&2].0.len() > 1, "request 2 is not decoding yet");
+            // Request 2 is not the first in the list, so cancelling must look for it.
+            for id in [2, 2, 99] {
+                engine.cancel(id).unwrap();
+            }
+            assert_eq!(engine.backend().released, 1);
+            assert_eq!(engine.capacity(), 2);
+            let prefills = engine.backend().prefill_log.len();
+            engine.submit(3, vec![9, 10, 10], 64).unwrap();
+            step_into(&mut engine, &mut out);
+            let waited = engine.backend().prefill_log.len() == prefills;
+            assert!(!waited, "a new prompt waits for running replies");
+            run_to_idle(&mut engine, &mut out);
+            let mut solo = mode_scheduler(1, MTP);
+            assert_eq!(out[&1], cached_turn(&mut solo, 1, &prompts[0], 64).1);
+            assert_eq!(out[&3], cached_turn(&mut solo, 3, &[9, 10, 10], 64).1);
+            assert_eq!(engine.backend().live_slots(), 0);
+            assert_eq!(engine.backend().admitted, engine.backend().released);
         }
-        let cancelled = engine.backend().pipeline_pending.as_ref().expect("staged")[0].0 as u64 + 1;
-        let survivor = 3 - cancelled;
-        for id in [cancelled, cancelled, 99] {
-            engine.cancel(id).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_group_member_fails_the_others_at_the_next_step() {
+        let mut prompts = vec![long_prompt(7, 23); 3];
+        for (branch, prompt) in prompts.iter_mut().enumerate() {
+            prompt.push(100 + branch as i64);
         }
-        assert!(!engine.backend().mtp_pipeline_pending());
-        assert_eq!(engine.backend().released, 1);
-        assert_eq!(engine.capacity(), 2);
-        engine.submit(3, vec![9, 10, 10], 64).unwrap();
-        run_to_idle(&mut engine, &mut out);
-        let mut solo = mode_scheduler(1, MTP, false);
-        assert_eq!(
-            out[&survivor],
-            cached_turn(&mut solo, survivor, &prompts[(survivor - 1) as usize], 64).1
-        );
-        assert_eq!(out[&3], cached_turn(&mut solo, 3, &[9, 10, 10], 64).1);
+        let mut engine = mode_scheduler(3, MTP);
+        engine
+            .submit_group(group_of(&prompts, &[12, 12, 12]), &[23])
+            .unwrap();
+        engine.cancel(2).unwrap();
+        let mut events = Vec::new();
+        engine.step(&mut events).unwrap();
+        let told: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                BatchEvent::Failed {
+                    id,
+                    cancelled: true,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [1, 3]);
+        assert!(engine.is_idle());
         assert_eq!(engine.backend().live_slots(), 0);
-        assert_eq!(engine.backend().admitted, engine.backend().released);
     }
 
     #[test]
     fn group_prefix_cache_credits_only_previous_groups() {
-        let mut cached = cache_scheduler(3, MTP, true, 2).with_group_prefix_cache(true);
-        let mut control = cache_scheduler(3, MTP, true, 0);
+        let mut cached = mode_scheduler(3, MTP).with_prefix_cache_options(2, true, false);
+        let mut control = cache_scheduler(3, MTP, 0);
         let mut prompts = vec![long_prompt(7, 23); 3];
         for (branch, prompt) in prompts.iter_mut().enumerate() {
             prompt.push(100 + branch as i64);
@@ -7839,10 +5424,7 @@ mod tests {
             };
             let run = |engine: &mut MockBatchedEngine, expected| {
                 let before = engine.backend().prefill_log.len();
-                assert_eq!(
-                    engine.submit_group_cached(members(), &[23]).unwrap(),
-                    expected
-                );
+                assert_eq!(engine.submit_group(members(), &[23]).unwrap(), expected);
                 let mut out = std::collections::HashMap::new();
                 run_to_idle(engine, &mut out);
                 let rows: usize = engine.backend().prefill_log[before..]
@@ -7857,7 +5439,8 @@ mod tests {
             assert_eq!(warm_rows + expected_cached, cold_rows);
             assert_eq!(cached.backend().live_slots(), 1);
         }
-        assert_eq!(cached.backend().retain_calls, 1);
+        // Each run forks two members. The first also fills the cache, the second reads it.
+        assert_eq!(cached.backend().fork_calls, 6);
     }
 
     #[test]
@@ -7866,18 +5449,11 @@ mod tests {
         let script: Vec<Vec<i32>> = (b'a'..=b'n').map(|id| vec![i32::from(id)]).collect();
         let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
         let prompt_ids = FakeBatchBackend::scripted_prompt(&reply);
-        for (mtp, pipeline) in [(0, false), (4, false), (4, true)] {
+        for mtp in [0, 4] {
             for (cap, thinking) in (1..=11).map(|cap| (cap, true)).chain([(4, false)]) {
-                let mut engine = mode_scheduler(
-                    3,
-                    Mode {
-                        mtp,
-                        pipeline,
-                        ..MTP
-                    },
-                    false,
-                )
-                .with_thinking_budget(Some(ThinkingBudget::qwen(cap, close)));
+                let mut engine = mode_scheduler(3, Mode { mtp, ..MTP })
+                    .with_think_close_id(Some(close))
+                    .with_thinking_budget(Some(cap));
                 engine
                     .submit_request(GroupMember {
                         id: 1,
@@ -7896,10 +5472,7 @@ mod tests {
                     expected[cap] = close;
                 }
                 expected.push(MOCK_EOS);
-                assert_eq!(
-                    out[&1].0, expected,
-                    "mtp={mtp}, pipeline={pipeline}, cap={cap}"
-                );
+                assert_eq!(out[&1].0, expected, "mtp={mtp}, cap={cap}");
             }
         }
     }
@@ -7909,8 +5482,7 @@ mod tests {
         let mode = Mode { chunk: 3072, ..MTP };
         for remainder in 1..3072 {
             let prompt = long_prompt(7, mode.chunk + remainder);
-            let mut fine =
-                cache_scheduler(3, mode, false, 1).with_prefix_cache_options(1, false, true);
+            let mut fine = mode_scheduler(3, mode).with_prefix_cache_options(1, false, true);
             fine.max_context = 8192;
             let cold = cached_turn(&mut fine, 1, &prompt, 1);
             let warm = cached_turn(&mut fine, 2, &prompt, 1);
@@ -7927,8 +5499,7 @@ mod tests {
         for len in [1, 63, 64, 65, 3072, 3073, 4097] {
             let prompt = long_prompt(7, len);
             for (fine, grid) in [(false, 3072), (true, 64)] {
-                let mut engine =
-                    cache_scheduler(3, mode, true, 1).with_prefix_cache_options(1, false, fine);
+                let mut engine = mode_scheduler(3, mode).with_prefix_cache_options(1, false, fine);
                 engine.max_context = 8192;
                 cached_turn(&mut engine, 1, &prompt, 1);
                 assert_eq!(
@@ -7941,18 +5512,13 @@ mod tests {
 
     #[test]
     fn w2_prefix_cache_fine_cut_learns_sibling_and_keeps_sampling_neutral() {
-        let mode = Mode {
-            chunk: 3072,
-            pipeline: true,
-            ..MTP
-        };
+        let mode = Mode { chunk: 3072, ..MTP };
         let source = long_prompt(7, 4200);
         let mut sibling = source[..197].to_vec();
         sibling.extend(long_prompt(991, 4030));
-        let mut engine =
-            cache_scheduler(3, mode, true, 1).with_prefix_cache_options(1, false, true);
+        let mut engine = mode_scheduler(3, mode).with_prefix_cache_options(1, false, true);
         engine.max_context = 8192;
-        engine.backend_mut().draft_sampling = true;
+        engine.backend.draft_sampling = true;
         assert_eq!(
             cached_turn_sampled(&mut engine, 1, &source, 16, warm(19)).0,
             0
@@ -7964,9 +5530,9 @@ mod tests {
         assert_eq!(engine.prefix_cache.entries[0].tokens.len(), 193);
         assert_eq!(engine.backend().live_slots(), 1);
         for (id, sampling) in [(3, Sampling::GREEDY), (4, warm(22)), (5, warm(23))] {
-            let mut cold = cache_scheduler(3, mode, true, 0);
+            let mut cold = cache_scheduler(3, mode, 0);
             cold.max_context = 8192;
-            cold.backend_mut().draft_sampling = true;
+            cold.backend.draft_sampling = true;
             let expected = cached_turn_sampled(&mut cold, id, &sibling, 16, sampling).1;
             let (credited, actual, rows) =
                 cached_turn_sampled(&mut engine, id, &sibling, 16, sampling);
@@ -7986,236 +5552,30 @@ mod tests {
     fn prefix_cache_failed_fork_replays_uncached_and_releases_request_slots() {
         let prompt = long_prompt(7, 22);
         let next = long_prompt(7, 37);
-        for overlap in [false, true] {
-            let mut engine = cache_scheduler(2, MTP, overlap, 2);
-            let mut control = cache_scheduler(1, MTP, overlap, 0);
-            let (_, expected, expected_rows) = cached_turn(&mut control, 1, &prompt, 12);
-            engine.backend_mut().fail_fork_on_call = Some(1);
-            assert_eq!(
-                cached_turn(&mut engine, 1, &prompt, 12),
-                (0, expected, expected_rows)
-            );
-            assert_eq!(engine.backend().live_slots(), 0);
-
-            engine.backend_mut().fail_fork_on_call = None;
-            cached_turn(&mut engine, 2, &prompt, 12);
-            assert_eq!(engine.backend().live_slots(), 1);
-            engine.backend_mut().fail_fork_on_call = Some(engine.backend().fork_calls + 1);
-            let (_, expected, _) = cached_turn(&mut control, 2, &next, 12);
-            let (cached, reply, rows) = cached_turn(&mut engine, 3, &next, 12);
-            assert_eq!(cached, 0);
-            assert_eq!(reply, expected);
-            assert_eq!(rows.iter().sum::<usize>(), next.len());
-            assert_eq!(
-                engine.backend().live_slots(),
-                engine.prefix_cache.entries.len()
-            );
-            assert_eq!(engine.capacity(), 2);
-        }
-    }
-
-    #[test]
-    fn continuous_decode_pipeline_matches_unpipelined_c16_uneven_lengths_and_rebalances() {
-        use std::collections::BTreeMap;
-
-        let run = |decode_pipeline: bool| -> (
-            BTreeMap<u64, Vec<i32>>,
-            BTreeMap<u64, bool>,
-            usize,
-            Vec<usize>,
-        ) {
-            let mut backend = FakeBatchBackend::default();
-            backend.decode_pipeline = decode_pipeline;
-            backend.slot_limit = 16;
-            let mut engine = BatchedScheduler::new(backend, 16, 8, 256, vec![i64::from(MOCK_EOS)])
-                .with_batched_prefill(true)
-                .with_thinking_budget(Some(ThinkingBudget::qwen(3, 999)));
-            for id in 1..=16u64 {
-                let prompt = vec![10 + (id as i64) * 3, 20 + (id as i64) * 5, 30 + id as i64];
-                let max_tokens = match id {
-                    1 => 1,
-                    2 => 2,
-                    3..=6 => 4,
-                    7..=10 => 7,
-                    11..=14 => 11,
-                    _ => 15,
-                };
-                let sampling = if id % 4 == 0 {
-                    Sampling {
-                        temperature: 0.8,
-                        top_k: 4,
-                        seed: 100 + id,
-                        ..Sampling::GREEDY
-                    }
-                } else {
-                    Sampling::GREEDY
-                };
-                engine
-                    .submit_request(GroupMember {
-                        id,
-                        prompt_ids: prompt,
-                        max_tokens,
-                        sampling,
-                        thinking: id % 3 == 0,
-                        thinking_budget: None,
-                        thinking_answer_reserve: None,
-                    })
-                    .unwrap();
-            }
-            let mut tokens: BTreeMap<u64, Vec<i32>> = BTreeMap::new();
-            let mut finished: BTreeMap<u64, bool> = BTreeMap::new();
-            let mut steps = 0usize;
-            while !engine.is_idle() {
-                let mut evs = Vec::new();
-                engine.step(&mut evs).unwrap();
-                steps += 1;
-                for ev in evs {
-                    match ev {
-                        BatchEvent::Token { id, token } => tokens.entry(id).or_default().push(token),
-                        BatchEvent::Finished { id, stop } => {
-                            finished.insert(id, stop);
-                        }
-                        BatchEvent::Failed { id, .. } => panic!("unexpected failure for {id}"),
-                    }
-                }
-                assert!(steps < 500, "scheduler did not converge");
-            }
-            assert!(!engine.backend().decode_pipeline_pending());
-            assert_eq!(engine.backend().live_slots(), 0);
-            assert_eq!(engine.capacity(), 16);
-            (
-                tokens,
-                finished,
-                engine.backend().decode_pipeline_overlaps,
-                engine.backend().decode_pipeline_sizes.clone(),
-            )
-        };
-
-        let (ref_tokens, ref_finished, ref_overlaps, _) = run(false);
-        let (pipe_tokens, pipe_finished, pipe_overlaps, pipe_sizes) = run(true);
-        assert_eq!(ref_overlaps, 0);
-        assert!(pipe_overlaps >= 8, "expected steady-state overlaps, saw {pipe_overlaps}");
-        // After request 1 finishes on prefill (max_tokens=1), 15 decoders split cleanly 7+8!
-        assert!(
-            matches!(pipe_sizes.as_slice(), [7, 8, ..] | [8, 7, ..]),
-            "expected balanced initial A/B split, got {pipe_sizes:?}"
-        );
-        assert_eq!(pipe_tokens, ref_tokens);
-        assert_eq!(pipe_finished, ref_finished);
-    }
-
-    #[test]
-    fn continuous_decode_pipeline_cancel_staged_vs_unstaged_and_mid_decode_prefill() {
-        use std::collections::BTreeMap;
-
-        let mut backend = FakeBatchBackend::default();
-        backend.decode_pipeline = true;
-        backend.slot_limit = 16;
-        let mut engine =
-            BatchedScheduler::new(backend, 16, 4, 256, vec![i64::from(MOCK_EOS)])
-                .with_batched_prefill(true);
-        for id in 1..=8u64 {
-            engine.submit(id, vec![10 + id as i64, 20 + id as i64], 8).unwrap();
-        }
-        // Step 1: prefill all 8 requests.
-        let mut tokens: BTreeMap<u64, Vec<i32>> = BTreeMap::new();
-        let mut finished: BTreeMap<u64, bool> = BTreeMap::new();
-        let mut apply = |evs: Vec<BatchEvent>| {
-            for ev in evs {
-                match ev {
-                    BatchEvent::Token { id, token } => tokens.entry(id).or_default().push(token),
-                    BatchEvent::Finished { id, stop } => {
-                        finished.insert(id, stop);
-                    }
-                    BatchEvent::Failed { id, .. } => panic!("unexpected failure for {id}"),
-                }
-            }
-        };
-        let mut evs = Vec::new();
-        engine.step(&mut evs).unwrap();
-        apply(evs);
-        // Step 2: opening fill stages 4 requests (Group A: ids 1..=4).
-        let mut evs = Vec::new();
-        engine.step(&mut evs).unwrap();
-        assert!(evs.is_empty());
-        assert!(engine.backend().decode_pipeline_pending());
-        assert_eq!(engine.backend().decode_pipeline_drains, 0);
-
-        // Cancel an UNSTAGED request (id 8): must NOT drain the staged group!
-        engine.cancel(8).unwrap();
-        assert!(engine.backend().decode_pipeline_pending());
-        assert_eq!(engine.backend().decode_pipeline_drains, 0);
-
-        // Cancel a STAGED request (id 2): MUST drain the staged group and queue peers' tokens!
-        engine.cancel(2).unwrap();
-        assert!(!engine.backend().decode_pipeline_pending());
-        assert_eq!(engine.backend().decode_pipeline_drains, 1);
-
-        // Run one fill + one overlap step so a group is staged again, then submit a new prefill!
-        let mut evs = Vec::new();
-        engine.step(&mut evs).unwrap();
-        apply(evs);
-        assert!(engine.backend().decode_pipeline_pending());
-        let drains_before_prefill = engine.backend().decode_pipeline_drains;
-
-        // Mid-decode prefill arrives (id 99): next step must drain the staged decode group first!
-        engine.submit(99, vec![50, 51, 52, 53, 54, 55], 6).unwrap();
-        let mut evs = Vec::new();
-        engine.step(&mut evs).unwrap();
-        apply(evs);
-        assert!(!engine.backend().decode_pipeline_pending());
+        let mut engine = cache_scheduler(2, MTP, 2);
+        let mut control = cache_scheduler(1, MTP, 0);
+        let (_, expected, expected_rows) = cached_turn(&mut control, 1, &prompt, 12);
+        engine.backend.fail_fork_on_call = Some(1);
         assert_eq!(
-            engine.backend().decode_pipeline_drains,
-            drains_before_prefill + 1
+            cached_turn(&mut engine, 1, &prompt, 12),
+            (0, expected, expected_rows)
         );
-
-        // Run all remaining requests to completion.
-        while !engine.is_idle() {
-            let mut evs = Vec::new();
-            engine.step(&mut evs).unwrap();
-            apply(evs);
-        }
-        assert!(!engine.backend().decode_pipeline_pending());
         assert_eq!(engine.backend().live_slots(), 0);
-        assert!(!finished.contains_key(&2));
-        assert!(!finished.contains_key(&8));
 
-        // Verify every surviving request + late request 99 matches unpipelined reference exactly!
-        let mut ref_engine = BatchedScheduler::new(
-            FakeBatchBackend::default(),
-            16,
-            4,
-            256,
-            vec![i64::from(MOCK_EOS)],
-        )
-        .with_batched_prefill(true);
-        for id in [1u64, 3, 4, 5, 6, 7] {
-            ref_engine
-                .submit(id, vec![10 + id as i64, 20 + id as i64], 8)
-                .unwrap();
-        }
-        ref_engine
-            .submit(99, vec![50, 51, 52, 53, 54, 55], 6)
-            .unwrap();
-        let mut ref_tokens: BTreeMap<u64, Vec<i32>> = BTreeMap::new();
-        let mut ref_finished: BTreeMap<u64, bool> = BTreeMap::new();
-        while !ref_engine.is_idle() {
-            let mut evs = Vec::new();
-            ref_engine.step(&mut evs).unwrap();
-            for ev in evs {
-                match ev {
-                    BatchEvent::Token { id, token } => ref_tokens.entry(id).or_default().push(token),
-                    BatchEvent::Finished { id, stop } => {
-                        ref_finished.insert(id, stop);
-                    }
-                    BatchEvent::Failed { id, .. } => panic!("unexpected failure for {id}"),
-                }
-            }
-        }
-        assert_eq!(finished, ref_finished);
-        for (&id, expected) in &ref_tokens {
-            assert_eq!(tokens.get(&id), Some(expected), "request {id} mismatch");
-        }
+        engine.backend.fail_fork_on_call = None;
+        cached_turn(&mut engine, 2, &prompt, 12);
+        assert_eq!(engine.backend().live_slots(), 1);
+        engine.backend.fail_fork_on_call = Some(engine.backend().fork_calls + 1);
+        let (_, expected, _) = cached_turn(&mut control, 2, &next, 12);
+        let (cached, reply, rows) = cached_turn(&mut engine, 3, &next, 12);
+        assert_eq!(cached, 0);
+        assert_eq!(reply, expected);
+        assert_eq!(rows.iter().sum::<usize>(), next.len());
+        assert_eq!(
+            engine.backend().live_slots(),
+            engine.prefix_cache.entries.len()
+        );
+        assert_eq!(engine.capacity(), 2);
     }
 
     #[test]
@@ -8225,26 +5585,11 @@ mod tests {
         let reply: Vec<&[i32]> = script.iter().map(Vec::as_slice).collect();
         let prompt_ids = FakeBatchBackend::scripted_prompt(&reply);
 
-        // 1. Per-request thinking_budget works with no server --thinking-budget across
-        //    plain decode, continuous decode pipeline, serial MTP, and pipelined MTP,
-        //    and increments thinking_budget_closes.
-        for (mtp, pipeline, decode_pipeline) in [
-            (0, false, false),
-            (0, false, true),
-            (4, false, false),
-            (4, true, false),
-        ] {
-            let mut engine = mode_scheduler(
-                3,
-                Mode {
-                    mtp,
-                    pipeline,
-                    ..MTP
-                },
-                false,
-            )
-            .with_think_close_id(Some(close));
-            engine.backend_mut().decode_pipeline = decode_pipeline;
+        // 1. Per-request thinking_budget works with no server --thinking-budget for
+        //    plain decode and MTP, and counts the forced close.
+        for mtp in [0, 4] {
+            let mut engine =
+                mode_scheduler(3, Mode { mtp, ..MTP }).with_think_close_id(Some(close));
             engine
                 .submit_request(GroupMember {
                     id: 1,
@@ -8261,12 +5606,9 @@ mod tests {
             let mut expected: Vec<_> = script.iter().map(|tokens| tokens[0]).collect();
             expected[4] = close;
             expected.push(MOCK_EOS);
-            assert_eq!(
-                out[&1].0, expected,
-                "mtp={mtp}, pipeline={pipeline}, decode_pipeline={decode_pipeline}"
-            );
-            assert_eq!(engine.thinking_budget_closes(), 1);
-            assert_eq!(engine.tool_call_header_newlines(), 0);
+            assert_eq!(out[&1].0, expected, "mtp={mtp}");
+            assert_eq!(engine.thinking_closes, 1);
+            assert_eq!(engine.header_newlines, 0);
         }
 
         // 2. Server-wide --thinking-answer-reserve and per-request overrides:
@@ -8283,9 +5625,9 @@ mod tests {
             (None, None, None, Some(10), 3, Some(1)),
             (None, Some(10), None, Some(2), 10, Some(7)),
         ] {
-            let mut engine = mode_scheduler(2, Mode { mtp: 4, ..MTP }, false)
+            let mut engine = mode_scheduler(2, MTP)
                 .with_think_close_id(Some(close))
-                .with_thinking_budget(server_budget.map(|n| ThinkingBudget::qwen(n, close)))
+                .with_thinking_budget(server_budget)
                 .with_thinking_answer_reserve(server_reserve);
             engine
                 .submit_request(GroupMember {
@@ -8308,7 +5650,7 @@ mod tests {
                 out[&1].0, expected,
                 "server=({server_budget:?},{server_reserve:?}) req=({req_budget:?},{req_reserve:?}) max={max_tokens}"
             );
-            assert_eq!(engine.thinking_budget_closes(), 1);
+            assert_eq!(engine.thinking_closes, 1);
             if let Some(pos) = expected_close_at {
                 let effective_reserve = req_reserve.or(server_reserve);
                 if let Some(r) = effective_reserve
@@ -8324,8 +5666,7 @@ mod tests {
 
         // 3. Start groups apply independent per-member budgets and reserves across
         //    both fresh (member 0) and unforked (members 1..N) slots.
-        let mut engine = mode_scheduler(3, Mode { mtp: 4, ..MTP }, false)
-            .with_think_close_id(Some(close));
+        let mut engine = mode_scheduler(3, MTP).with_think_close_id(Some(close));
         let group = vec![
             GroupMember {
                 id: 10,
@@ -8355,9 +5696,7 @@ mod tests {
                 thinking_answer_reserve: Some(3),
             },
         ];
-        engine
-            .submit_group_cached(group, &[prompt_ids.len() - 1])
-            .unwrap();
+        engine.submit_group(group, &[prompt_ids.len() - 1]).unwrap();
         let mut out = std::collections::HashMap::new();
         run_to_idle(&mut engine, &mut out);
         let mut exp10: Vec<_> = script[..10].iter().map(|t| t[0]).collect();
@@ -8368,12 +5707,12 @@ mod tests {
         assert_eq!(out[&10].0, exp10);
         assert_eq!(out[&11].0, exp11);
         assert_eq!(out[&12].0, exp12);
-        assert_eq!(engine.thinking_budget_closes(), 2);
+        assert_eq!(engine.thinking_closes, 2);
         assert_eq!(engine.backend().live_slots(), 0);
 
         // 4. Fail-closed 400 when think_close_id is None, with zero leaked slots
         //    for both single requests and start groups (even when only an unforked member requests it).
-        let mut no_close = mode_scheduler(3, Mode { mtp: 0, ..MTP }, false);
+        let mut no_close = mode_scheduler(3, Mode { mtp: 0, ..MTP });
         let err = no_close
             .submit_request(GroupMember {
                 id: 20,
@@ -8390,7 +5729,7 @@ mod tests {
         assert_eq!(no_close.backend().live_slots(), 0);
 
         let group_err = no_close
-            .submit_group_cached(
+            .submit_group(
                 vec![
                     GroupMember {
                         id: 21,

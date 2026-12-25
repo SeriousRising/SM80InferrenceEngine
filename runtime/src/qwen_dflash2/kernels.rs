@@ -1,5 +1,5 @@
 //! `sm80-cuda-kernels/v1` kernel pack loader and strict ABI validator for the
-//! 13 native SM80 CUDA kernels in `qwen4_dflash2.cubin`.
+//! 12 native SM80 CUDA kernels in `qwen4_dflash2.cubin`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -8,13 +8,12 @@ use serde::Deserialize;
 
 use crate::cuda::{Context, Function, LaunchConfig};
 use crate::execution_package::sha256;
-use crate::executor::ExecutorError;
+use crate::executor::{ExecutorError, parse_sha256};
 
 pub const DFLASH2_CUBIN_NAME: &str = "qwen4_dflash2.cubin";
 pub const DFLASH2_KERNEL_MANIFEST_FORMAT: &str = "sm80-cuda-kernels/v1";
 pub const DFLASH2_MAX_SPLITS: u32 = 16;
 
-pub const K_HC_COMBINE_MEAN: &str = "dflash2_hc_combine_mean_2048_cuda";
 pub const K_RMSNORM: &str = "dflash2_rmsnorm_2048_cuda";
 pub const K_ADD_RMSNORM: &str = "dflash2_add_rmsnorm_2048_cuda";
 pub const K_GCONV_PREPARE: &str = "dflash2_gconv_prepare_2048_cuda";
@@ -43,8 +42,7 @@ pub const DFLASH2_QSA_SIDECAR_KERNEL_NAMES: [&str; 6] = [
     K_QSA_SPARSE_ATTN_MERGE_GATE,
 ];
 
-pub const DFLASH2_KERNEL_NAMES: [&str; 13] = [
-    K_HC_COMBINE_MEAN,
+pub const DFLASH2_KERNEL_NAMES: [&str; 12] = [
     K_RMSNORM,
     K_ADD_RMSNORM,
     K_GCONV_PREPARE,
@@ -59,12 +57,14 @@ pub const DFLASH2_KERNEL_NAMES: [&str; 13] = [
     K_SELECTOR_WALK,
 ];
 
+/// Older packs still hold these; nothing launches them.
+const IGNORED_KERNELS: &[&str] = &["dflash2_hc_combine_mean_2048_cuda"];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ArgKind {
     PtrBf16,
     PtrInt32,
     PtrFp32,
-    PtrUniform,
     PtrBoolMask,
     ScalarU32,
 }
@@ -78,22 +78,7 @@ struct KernelContract {
     args: &'static [ArgKind],
 }
 
-const CONTRACTS: [KernelContract; 19] = [
-    KernelContract {
-        name: K_HC_COMBINE_MEAN,
-        num_warps: 8,
-        grid: "(rows, 1, 1)",
-        constexprs: &[("H", 2048), ("HC", 4)],
-        args: &[
-            ArgKind::PtrBf16,
-            ArgKind::PtrBf16,
-            ArgKind::PtrBf16,
-            ArgKind::PtrBf16,
-            ArgKind::ScalarU32,
-            ArgKind::ScalarU32,
-            ArgKind::ScalarU32,
-        ],
-    },
+const CONTRACTS: [KernelContract; 18] = [
     KernelContract {
         name: K_RMSNORM,
         num_warps: 8,
@@ -267,7 +252,7 @@ const CONTRACTS: [KernelContract; 19] = [
             ArgKind::PtrInt32,
             ArgKind::PtrInt32,
             ArgKind::PtrFp32,
-            ArgKind::PtrUniform,
+            ArgKind::PtrFp32,
             ArgKind::PtrFp32,
             ArgKind::PtrBoolMask,
             ArgKind::PtrInt32,
@@ -377,20 +362,6 @@ const CONTRACTS: [KernelContract; 19] = [
     },
 ];
 
-/// ABI width of `greedy_mask` declared by `dflash2_selector_walk_cuda` in `manifest.json`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GreedyMaskAbi {
-    U8,
-    U32,
-}
-
-/// ABI width of `uniforms` declared by `dflash2_selector_walk_cuda` in `manifest.json`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum UniformsAbi {
-    F32,
-    F64,
-}
-
 #[derive(Clone, Debug, Deserialize)]
 struct RawKernelManifest {
     format: String,
@@ -433,37 +404,15 @@ struct RawKernelSpec {
 pub struct ValidatedKernelMeta {
     pub name: String,
     pub entry_symbol: String,
-    pub cubin: String,
     pub sha256: [u8; 32],
     pub num_warps: u32,
     pub shared_memory_bytes: u32,
-    pub grid: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct DFlash2KernelManifest {
     pub architecture: u32,
     pub kernels: HashMap<String, ValidatedKernelMeta>,
-    pub greedy_mask_abi: GreedyMaskAbi,
-    pub uniforms_abi: UniformsAbi,
-}
-
-fn parse_sha256(text: &str) -> Result<[u8; 32], ExecutorError> {
-    if text.len() != 64
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(ExecutorError::Manifest(
-            "dflash2 kernel SHA-256 must be 64 lowercase hexadecimal digits".to_owned(),
-        ));
-    }
-    let mut digest = [0u8; 32];
-    for (idx, slot) in digest.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&text[idx * 2..idx * 2 + 2], 16)
-            .map_err(|_| ExecutorError::Manifest("invalid dflash2 kernel SHA-256".to_owned()))?;
-    }
-    Ok(digest)
 }
 
 fn normalize_ws(text: &str) -> String {
@@ -480,12 +429,7 @@ fn check_arg_type(
         ArgKind::PtrBf16 => actual == "*bf16" || actual == "*u16",
         ArgKind::PtrInt32 => actual == "*i32" || actual == "*u32",
         ArgKind::PtrFp32 => actual == "*fp32" || actual == "*f32",
-        ArgKind::PtrUniform => {
-            actual == "*fp32" || actual == "*f32" || actual == "*fp64" || actual == "*f64"
-        }
-        ArgKind::PtrBoolMask => {
-            actual == "*u8" || actual == "*i8" || actual == "*u32" || actual == "*i32"
-        }
+        ArgKind::PtrBoolMask => actual == "*u8" || actual == "*i8",
         ArgKind::ScalarU32 => actual == "u32" || actual == "i32",
     };
     if !ok {
@@ -519,10 +463,11 @@ impl DFlash2KernelManifest {
         let contract_by_name: HashMap<&str, KernelContract> =
             CONTRACTS.iter().copied().map(|c| (c.name, c)).collect();
         let mut kernels = HashMap::new();
-        let mut greedy_mask_abi = GreedyMaskAbi::U32;
-        let mut uniforms_abi = UniformsAbi::F32;
 
         for spec in raw.kernels {
+            if IGNORED_KERNELS.contains(&spec.name.as_str()) {
+                continue;
+            }
             let Some(&contract) = contract_by_name.get(spec.name.as_str()) else {
                 return Err(ExecutorError::Manifest(format!(
                     "unexpected kernel {:?} in dflash2 kernel manifest",
@@ -569,20 +514,6 @@ impl DFlash2KernelManifest {
             }
             for (idx, (arg, &kind)) in spec.arguments.iter().zip(contract.args.iter()).enumerate() {
                 check_arg_type(&spec.name, idx, &arg.arg_type, kind)?;
-                if spec.name == K_SELECTOR_WALK && idx == 6 {
-                    uniforms_abi = if arg.arg_type == "*fp64" || arg.arg_type == "*f64" {
-                        UniformsAbi::F64
-                    } else {
-                        UniformsAbi::F32
-                    };
-                }
-                if spec.name == K_SELECTOR_WALK && idx == 8 {
-                    greedy_mask_abi = if arg.arg_type == "*u8" || arg.arg_type == "*i8" {
-                        GreedyMaskAbi::U8
-                    } else {
-                        GreedyMaskAbi::U32
-                    };
-                }
             }
             for &(key, expected_val) in contract.constexprs {
                 let actual = spec
@@ -598,15 +529,17 @@ impl DFlash2KernelManifest {
                     )));
                 }
             }
-            let sha = parse_sha256(&spec.sha256)?;
+            let sha = parse_sha256(&spec.sha256).ok_or_else(|| {
+                ExecutorError::Manifest(
+                    "dflash2 kernel SHA-256 must be 64 lowercase hexadecimal digits".to_owned(),
+                )
+            })?;
             let meta = ValidatedKernelMeta {
                 name: spec.name.clone(),
                 entry_symbol: spec.entry_symbol,
-                cubin: spec.cubin,
                 sha256: sha,
                 num_warps: spec.num_warps,
                 shared_memory_bytes: spec.shared_memory_bytes,
-                grid: spec.grid,
             };
             if kernels.insert(spec.name.clone(), meta).is_some() {
                 return Err(ExecutorError::Manifest(format!(
@@ -627,8 +560,6 @@ impl DFlash2KernelManifest {
         Ok(Self {
             architecture: raw.target.architecture,
             kernels,
-            greedy_mask_abi,
-            uniforms_abi,
         })
     }
 
@@ -654,7 +585,7 @@ impl DFlash2KernelManifest {
     }
 }
 
-/// Loaded and ABI-verified `qwen4_dflash2.cubin` kernel pack containing all 13 entry points.
+/// Loaded and ABI-verified `qwen4_dflash2.cubin` kernel pack containing all 12 entry points.
 pub struct DFlash2KernelPack<'ctx> {
     manifest: DFlash2KernelManifest,
     functions: HashMap<String, Function<'ctx>>,
@@ -687,37 +618,6 @@ impl<'ctx> DFlash2KernelPack<'ctx> {
         })
     }
 
-    /// Loads only `dflash2_hc_combine_mean_2048_cuda` (plus its verified warp/smem metadata)
-    /// for installation on the target `Layer0Executor` tap hook.
-    pub fn load_combine_mean_function(
-        ctx: &'ctx Context,
-        directory: &Path,
-    ) -> Result<(Function<'ctx>, u32, u32), ExecutorError> {
-        let manifest = DFlash2KernelManifest::load_file(directory)?;
-        manifest.validate_device(&ctx.device_info())?;
-        let meta = &manifest.kernels[K_HC_COMBINE_MEAN];
-        let cubin_path = directory.join(&meta.cubin);
-        let bytes = std::fs::read(&cubin_path).map_err(|source| ExecutorError::Io {
-            path: cubin_path,
-            source,
-        })?;
-        let actual_sha = *sha256(&bytes).as_bytes();
-        if meta.sha256 != actual_sha {
-            return Err(ExecutorError::KernelHashMismatch(meta.name.clone()));
-        }
-        let module = ctx.load_module(&bytes)?;
-        let func = module.get_function(&meta.entry_symbol)?;
-        Ok((func, meta.num_warps, meta.shared_memory_bytes))
-    }
-
-    pub fn greedy_mask_abi(&self) -> GreedyMaskAbi {
-        self.manifest.greedy_mask_abi
-    }
-
-    pub fn uniforms_abi(&self) -> UniformsAbi {
-        self.manifest.uniforms_abi
-    }
-
     pub fn has_qsa_sidecar_kernels(&self) -> bool {
         DFLASH2_QSA_SIDECAR_KERNEL_NAMES
             .iter()
@@ -726,10 +626,6 @@ impl<'ctx> DFlash2KernelPack<'ctx> {
 
     pub fn function(&self, name: &str) -> &Function<'ctx> {
         &self.functions[name]
-    }
-
-    pub fn meta(&self, name: &str) -> &ValidatedKernelMeta {
-        &self.manifest.kernels[name]
     }
 
     pub fn launch_config(&self, name: &str, grid: [u32; 3]) -> LaunchConfig {

@@ -1,17 +1,15 @@
 // Native SM80 CUDA 50L ViT-G/14 Perception Encoder kernels for Muse Glimmer 1.5 30B NVFP4.
 //
-// Ten `extern "C" __global__` entry points in one SM80 cubin (`muse_vision.cubin`),
+// `extern "C" __global__` entry points in one SM80 cubin (`muse_vision.cubin`),
 // CUDA 12.0+ compatible (no <cuda_fp8.h>), 0 B stack frame / 0 B local spills,
 // <= 48 KiB static shared memory:
 //   1. mg_vit_add_pos_emb_ij
 //   2. mg_vit_layernorm_bf16
 //   3. mg_vit_permute_gather
-//   4. mg_vit_rope_2d_neox
 //   5. mg_vit_attn_bf16
 //   6. mg_mxfp8_dequant_bf16_2d
 //   7. mg_vit_bias_gelu_exact
 //   8. mg_vit_bias_add_residual
-//   9. mg_vit_add_bias
 //  10. mg_vit_pixel_shuffle_channel_major
 
 #include <cuda_bf16.h>
@@ -20,47 +18,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common_cuda/sm80_helpers.cuh"
+
 namespace {
-
-__device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits) {
-  return __uint_as_float(static_cast<uint32_t>(bits) << 16);
-}
-
-__device__ __forceinline__ float bf16_to_f32(__nv_bfloat16 v) {
-  return __bfloat162float(v);
-}
-
-__device__ __forceinline__ float ldg_bf16_to_f32(const __nv_bfloat16* p) {
-  const uint16_t bits = __ldg(reinterpret_cast<const uint16_t*>(p));
-  return bf16_bits_to_f32(bits);
-}
-
-__device__ __forceinline__ __nv_bfloat16 f32_to_bf16(float v) {
-  return __float2bfloat16_rn(v);
-}
-
-__device__ __forceinline__ uint16_t f32_to_bf16_bits(float v) {
-  const __nv_bfloat16 b = __float2bfloat16_rn(v);
-  return *reinterpret_cast<const uint16_t*>(&b);
-}
-
-__device__ __forceinline__ uint32_t pack_bf16x2_u32(float a, float b) {
-  const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
-  return *reinterpret_cast<const uint32_t*>(&h);
-}
 
 __device__ __forceinline__ float mul_rn_f32(float a, float b) {
   float r;
   asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
   return r;
-}
-
-__device__ __forceinline__ float warp_reduce_sum(float v) {
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    v += __shfl_xor_sync(0xffffffffu, v, off);
-  }
-  return v;
 }
 
 __device__ __forceinline__ float block_reduce_sum_256(float v, float* sh_warp) {
@@ -266,39 +231,33 @@ extern "C" __global__ __launch_bounds__(256) void mg_vit_permute_gather(
   }
 }
 
-// 4. Exact NEOX half-split 2D RoPE in FP32 on Q and K.
-//    Grid: (N, num_heads, 1), Block: (64, 1, 1).
-//    cos_tbl, sin_tbl: [N, head_dim / 2] FP32.
-extern "C" __global__ __launch_bounds__(64) void mg_vit_rope_2d_neox(
-    __nv_bfloat16* __restrict__ q,
-    __nv_bfloat16* __restrict__ k,
-    const float* __restrict__ cos_tbl,
-    const float* __restrict__ sin_tbl,
-    int N,
-    int num_heads,
-    int head_dim) {
-  const int tok = blockIdx.x;
-  const int head = blockIdx.y;
-  if (tok >= N || head >= num_heads || head_dim <= 0) return;
+__device__ __forceinline__ void mvit_load_row(
+    const __nv_bfloat16* row, int lane, bool d0_ok, bool d1_ok, bool d2_ok, float& v0, float& v1, float& v2) {
+  const uint16_t* src = reinterpret_cast<const uint16_t*>(row);
+  if (d0_ok) v0 = bf16_bits_to_f32(__ldg(src + lane));
+  if (d1_ok) v1 = bf16_bits_to_f32(__ldg(src + lane + 32));
+  if (d2_ok) v2 = bf16_bits_to_f32(__ldg(src + lane + 64));
+}
 
-  const int half_d = head_dim >> 1;
-  const size_t qk_base = (static_cast<size_t>(tok) * num_heads + head) * head_dim;
-  const size_t cs_base = static_cast<size_t>(tok) * half_d;
+// One online-softmax step of a query row against one key with score s and value (v0, v1, v2).
+__device__ __forceinline__ void mvit_softmax_step(
+    float s, const float& v0, const float& v1, const float& v2, float& m, float& l, float& o0, float& o1, float& o2) {
+  const float m_new = fmaxf(m, s);
+  const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
+  const float w = __expf(s - m_new);
+  l = l * alpha + w;
+  o0 = o0 * alpha + w * v0;
+  o1 = o1 * alpha + w * v1;
+  o2 = o2 * alpha + w * v2;
+  m = m_new;
+}
 
-  for (int i = threadIdx.x; i < half_d; i += blockDim.x) {
-    const float c = __ldg(cos_tbl + cs_base + i);
-    const float s = __ldg(sin_tbl + cs_base + i);
-
-    const float q1 = bf16_to_f32(q[qk_base + i]);
-    const float q2 = bf16_to_f32(q[qk_base + i + half_d]);
-    q[qk_base + i] = f32_to_bf16(q1 * c - q2 * s);
-    q[qk_base + i + half_d] = f32_to_bf16(q2 * c + q1 * s);
-
-    const float k1 = bf16_to_f32(k[qk_base + i]);
-    const float k2 = bf16_to_f32(k[qk_base + i + half_d]);
-    k[qk_base + i] = f32_to_bf16(k1 * c - k2 * s);
-    k[qk_base + i + half_d] = f32_to_bf16(k2 * c + k1 * s);
-  }
+__device__ __forceinline__ void mvit_store_row(
+    __nv_bfloat16* out, int lane, bool d0_ok, bool d1_ok, bool d2_ok, float inv_l, float o0, float o1, float o2) {
+  uint16_t* dst = reinterpret_cast<uint16_t*>(out);
+  if (d0_ok) dst[lane] = f32_to_bf16_bits(o0 * inv_l);
+  if (d1_ok) dst[lane + 32] = f32_to_bf16_bits(o1 * inv_l);
+  if (d2_ok) dst[lane + 64] = f32_to_bf16_bits(o2 * inv_l);
 }
 
 // 5. Bidirectional varlen multi-head self-attention (num_heads=16, head_dim=96).
@@ -362,34 +321,10 @@ extern "C" __global__ __launch_bounds__(128) void mg_vit_attn_bf16(
   const size_t head_stride = static_cast<size_t>(num_heads) * head_dim;
   const size_t head_off = static_cast<size_t>(head) * head_dim;
 
-  if (v0) {
-    const uint16_t* qr = reinterpret_cast<const uint16_t*>(
-        q + static_cast<size_t>(seq_start + qi0) * head_stride + head_off);
-    if (d0_ok) q0_0 = bf16_bits_to_f32(__ldg(qr + lane));
-    if (d1_ok) q0_1 = bf16_bits_to_f32(__ldg(qr + lane + 32));
-    if (d2_ok) q0_2 = bf16_bits_to_f32(__ldg(qr + lane + 64));
-  }
-  if (v1) {
-    const uint16_t* qr = reinterpret_cast<const uint16_t*>(
-        q + static_cast<size_t>(seq_start + qi1) * head_stride + head_off);
-    if (d0_ok) q1_0 = bf16_bits_to_f32(__ldg(qr + lane));
-    if (d1_ok) q1_1 = bf16_bits_to_f32(__ldg(qr + lane + 32));
-    if (d2_ok) q1_2 = bf16_bits_to_f32(__ldg(qr + lane + 64));
-  }
-  if (v2) {
-    const uint16_t* qr = reinterpret_cast<const uint16_t*>(
-        q + static_cast<size_t>(seq_start + qi2) * head_stride + head_off);
-    if (d0_ok) q2_0 = bf16_bits_to_f32(__ldg(qr + lane));
-    if (d1_ok) q2_1 = bf16_bits_to_f32(__ldg(qr + lane + 32));
-    if (d2_ok) q2_2 = bf16_bits_to_f32(__ldg(qr + lane + 64));
-  }
-  if (v3) {
-    const uint16_t* qr = reinterpret_cast<const uint16_t*>(
-        q + static_cast<size_t>(seq_start + qi3) * head_stride + head_off);
-    if (d0_ok) q3_0 = bf16_bits_to_f32(__ldg(qr + lane));
-    if (d1_ok) q3_1 = bf16_bits_to_f32(__ldg(qr + lane + 32));
-    if (d2_ok) q3_2 = bf16_bits_to_f32(__ldg(qr + lane + 64));
-  }
+  if (v0) mvit_load_row(q + static_cast<size_t>(seq_start + qi0) * head_stride + head_off, lane, d0_ok, d1_ok, d2_ok, q0_0, q0_1, q0_2);
+  if (v1) mvit_load_row(q + static_cast<size_t>(seq_start + qi1) * head_stride + head_off, lane, d0_ok, d1_ok, d2_ok, q1_0, q1_1, q1_2);
+  if (v2) mvit_load_row(q + static_cast<size_t>(seq_start + qi2) * head_stride + head_off, lane, d0_ok, d1_ok, d2_ok, q2_0, q2_1, q2_2);
+  if (v3) mvit_load_row(q + static_cast<size_t>(seq_start + qi3) * head_stride + head_off, lane, d0_ok, d1_ok, d2_ok, q3_0, q3_1, q3_2);
 
   float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
   float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
@@ -435,46 +370,10 @@ extern "C" __global__ __launch_bounds__(128) void mg_vit_attn_bf16(
         const float vd1 = d1_ok ? bf16_bits_to_f32(sh_v[tk][lane + 32]) : 0.0f;
         const float vd2 = d2_ok ? bf16_bits_to_f32(sh_v[tk][lane + 64]) : 0.0f;
 
-        {
-          const float m_new = fmaxf(m0, s0);
-          const float alpha = (m0 == -INFINITY) ? 0.0f : __expf(m0 - m_new);
-          const float w = __expf(s0 - m_new);
-          l0 = l0 * alpha + w;
-          o0_0 = o0_0 * alpha + w * vd0;
-          o0_1 = o0_1 * alpha + w * vd1;
-          o0_2 = o0_2 * alpha + w * vd2;
-          m0 = m_new;
-        }
-        {
-          const float m_new = fmaxf(m1, s1);
-          const float alpha = (m1 == -INFINITY) ? 0.0f : __expf(m1 - m_new);
-          const float w = __expf(s1 - m_new);
-          l1 = l1 * alpha + w;
-          o1_0 = o1_0 * alpha + w * vd0;
-          o1_1 = o1_1 * alpha + w * vd1;
-          o1_2 = o1_2 * alpha + w * vd2;
-          m1 = m_new;
-        }
-        {
-          const float m_new = fmaxf(m2, s2);
-          const float alpha = (m2 == -INFINITY) ? 0.0f : __expf(m2 - m_new);
-          const float w = __expf(s2 - m_new);
-          l2 = l2 * alpha + w;
-          o2_0 = o2_0 * alpha + w * vd0;
-          o2_1 = o2_1 * alpha + w * vd1;
-          o2_2 = o2_2 * alpha + w * vd2;
-          m2 = m_new;
-        }
-        {
-          const float m_new = fmaxf(m3, s3);
-          const float alpha = (m3 == -INFINITY) ? 0.0f : __expf(m3 - m_new);
-          const float w = __expf(s3 - m_new);
-          l3 = l3 * alpha + w;
-          o3_0 = o3_0 * alpha + w * vd0;
-          o3_1 = o3_1 * alpha + w * vd1;
-          o3_2 = o3_2 * alpha + w * vd2;
-          m3 = m_new;
-        }
+        mvit_softmax_step(s0, vd0, vd1, vd2, m0, l0, o0_0, o0_1, o0_2);
+        mvit_softmax_step(s1, vd0, vd1, vd2, m1, l1, o1_0, o1_1, o1_2);
+        mvit_softmax_step(s2, vd0, vd1, vd2, m2, l2, o2_0, o2_1, o2_2);
+        mvit_softmax_step(s3, vd0, vd1, vd2, m3, l3, o3_0, o3_1, o3_2);
       }
     }
     __syncthreads();
@@ -482,35 +381,19 @@ extern "C" __global__ __launch_bounds__(128) void mg_vit_attn_bf16(
 
   if (v0) {
     const float inv_l = (l0 > 0.0f) ? __fdiv_rn(1.0f, l0) : 0.0f;
-    uint16_t* dst = reinterpret_cast<uint16_t*>(
-        out + static_cast<size_t>(seq_start + qi0) * head_stride + head_off);
-    if (d0_ok) dst[lane] = f32_to_bf16_bits(o0_0 * inv_l);
-    if (d1_ok) dst[lane + 32] = f32_to_bf16_bits(o0_1 * inv_l);
-    if (d2_ok) dst[lane + 64] = f32_to_bf16_bits(o0_2 * inv_l);
+    mvit_store_row(out + static_cast<size_t>(seq_start + qi0) * head_stride + head_off, lane, d0_ok, d1_ok, d2_ok, inv_l, o0_0, o0_1, o0_2);
   }
   if (v1) {
     const float inv_l = (l1 > 0.0f) ? __fdiv_rn(1.0f, l1) : 0.0f;
-    uint16_t* dst = reinterpret_cast<uint16_t*>(
-        out + static_cast<size_t>(seq_start + qi1) * head_stride + head_off);
-    if (d0_ok) dst[lane] = f32_to_bf16_bits(o1_0 * inv_l);
-    if (d1_ok) dst[lane + 32] = f32_to_bf16_bits(o1_1 * inv_l);
-    if (d2_ok) dst[lane + 64] = f32_to_bf16_bits(o1_2 * inv_l);
+    mvit_store_row(out + static_cast<size_t>(seq_start + qi1) * head_stride + head_off, lane, d0_ok, d1_ok, d2_ok, inv_l, o1_0, o1_1, o1_2);
   }
   if (v2) {
     const float inv_l = (l2 > 0.0f) ? __fdiv_rn(1.0f, l2) : 0.0f;
-    uint16_t* dst = reinterpret_cast<uint16_t*>(
-        out + static_cast<size_t>(seq_start + qi2) * head_stride + head_off);
-    if (d0_ok) dst[lane] = f32_to_bf16_bits(o2_0 * inv_l);
-    if (d1_ok) dst[lane + 32] = f32_to_bf16_bits(o2_1 * inv_l);
-    if (d2_ok) dst[lane + 64] = f32_to_bf16_bits(o2_2 * inv_l);
+    mvit_store_row(out + static_cast<size_t>(seq_start + qi2) * head_stride + head_off, lane, d0_ok, d1_ok, d2_ok, inv_l, o2_0, o2_1, o2_2);
   }
   if (v3) {
     const float inv_l = (l3 > 0.0f) ? __fdiv_rn(1.0f, l3) : 0.0f;
-    uint16_t* dst = reinterpret_cast<uint16_t*>(
-        out + static_cast<size_t>(seq_start + qi3) * head_stride + head_off);
-    if (d0_ok) dst[lane] = f32_to_bf16_bits(o3_0 * inv_l);
-    if (d1_ok) dst[lane + 32] = f32_to_bf16_bits(o3_1 * inv_l);
-    if (d2_ok) dst[lane + 64] = f32_to_bf16_bits(o3_2 * inv_l);
+    mvit_store_row(out + static_cast<size_t>(seq_start + qi3) * head_stride + head_off, lane, d0_ok, d1_ok, d2_ok, inv_l, o3_0, o3_1, o3_2);
   }
 }
 
@@ -547,10 +430,10 @@ extern "C" __global__ __launch_bounds__(256) void mg_mxfp8_dequant_bf16_2d(
     const float v7 = mul_rn_f32(fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.y >> 24) & 0xFFu)), sc);
 
     uint4 res;
-    res.x = pack_bf16x2_u32(v0, v1);
-    res.y = pack_bf16x2_u32(v2, v3);
-    res.z = pack_bf16x2_u32(v4, v5);
-    res.w = pack_bf16x2_u32(v6, v7);
+    res.x = pack_bf16x2_rn(v0, v1);
+    res.y = pack_bf16x2_rn(v2, v3);
+    res.z = pack_bf16x2_rn(v4, v5);
+    res.w = pack_bf16x2_rn(v6, v7);
     out_vec[g] = res;
   }
 }
@@ -601,26 +484,6 @@ extern "C" __global__ __launch_bounds__(256) void mg_vit_bias_add_residual(
       v += ldg_bf16_to_f32(bias + col);
     }
     residual[idx] = f32_to_bf16(v);
-  }
-}
-
-// 9. In-place bias add: x[idx] += bias[idx % D].
-//    Grid: (min(1184, ceil((N*D)/256)), 1, 1), Block: (256, 1, 1).
-extern "C" __global__ __launch_bounds__(256) void mg_vit_add_bias(
-    __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ bias,
-    int N,
-    int D) {
-  if (N <= 0 || D <= 0 || bias == nullptr) return;
-
-  const int64_t total = static_cast<int64_t>(N) * D;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       idx < total;
-       idx += stride) {
-    const int col = static_cast<int>(idx % D);
-    const float v = bf16_to_f32(x[idx]) + ldg_bf16_to_f32(bias + col);
-    x[idx] = f32_to_bf16(v);
   }
 }
 
@@ -677,38 +540,6 @@ extern "C" __global__ __launch_bounds__(256) void mg_vit_pixel_shuffle_channel_m
 }
 
 namespace {
-__device__ __forceinline__ uint32_t mvit_smem_u32(const void* p) {
-  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
-__device__ __forceinline__ void mvit_cp16(void* dst, const void* src) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-               :: "r"(mvit_smem_u32(dst)), "l"(src) : "memory");
-}
-__device__ __forceinline__ void mvit_cp_commit() {
-  asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-__device__ __forceinline__ void mvit_cp_wait0() {
-  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-}
-__device__ __forceinline__ void mvit_ldmatrix_x4(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
-}
-__device__ __forceinline__ void mvit_ldmatrix_x4_trans(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
-}
-__device__ __forceinline__ void mvit_mma_m16n8k16_bf16(
-    float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
-        "f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]));
-}
 // Padded stride 104 BF16s (208 B = 13 * 16 B, gcd(13,8)=1 -> 0-way bank conflict!)
 struct alignas(16) Mvit64x96Smem {
   __nv_bfloat16 k[64 * 104];  // 13,312 B
@@ -763,7 +594,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void mg_vit_attn_tc_bf16(
       const int c8 = lin - r * 12;
       __nv_bfloat16* d = dst + r * 104 + c8 * 8;
       if (local_r0 + r < seq_len) {
-        mvit_cp16(d, src + static_cast<size_t>(seq_start + local_r0 + r) * row_stride + h_off + c8 * 8);
+        cp16(d, src + static_cast<size_t>(seq_start + local_r0 + r) * row_stride + h_off + c8 * 8);
       } else {
         *reinterpret_cast<uint4*>(d) = make_uint4(0u, 0u, 0u, 0u);
       }
@@ -771,46 +602,42 @@ extern "C" __global__ __launch_bounds__(128, 2) void mg_vit_attn_tc_bf16(
   };
 
   load_tile(q, sm.k, t0);
-  mvit_cp_commit();
-  mvit_cp_wait0();
+  cp_commit();
+  cp_wait<0>();
   __syncthreads();
 
   uint32_t qf[6][4];
   const int a_row = w * 16 + (ld_mat & 1) * 8 + ld_row;
 #pragma unroll
   for (int kt = 0; kt < 6; ++kt) {
-    mvit_ldmatrix_x4(qf[kt][0], qf[kt][1], qf[kt][2], qf[kt][3],
-        mvit_smem_u32(&sm.k[a_row * 104 + (kt * 2 + (ld_mat >> 1)) * 8]));
+    ldmatrix_x4(qf[kt][0], qf[kt][1], qf[kt][2], qf[kt][3],
+        smem_u32(&sm.k[a_row * 104 + (kt * 2 + (ld_mat >> 1)) * 8]));
   }
   __syncthreads();
 
   load_tile(k_in, sm.k, 0);
-  mvit_cp_commit();
+  cp_commit();
 
-  float o[12][4];
-#pragma unroll
-  for (int nt = 0; nt < 12; ++nt) { o[nt][0] = 0.0f; o[nt][1] = 0.0f; o[nt][2] = 0.0f; o[nt][3] = 0.0f; }
+  float o[12][4] = {};
   float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
   for (int k0 = 0; k0 < seq_len; k0 += 64) {
-    mvit_cp_wait0();
+    cp_wait<0>();
     __syncthreads();
     load_tile(v_in, sm.v, k0);
-    mvit_cp_commit();
+    cp_commit();
 
-    float s[8][4];
-#pragma unroll
-    for (int nt = 0; nt < 8; ++nt) { s[nt][0] = 0.0f; s[nt][1] = 0.0f; s[nt][2] = 0.0f; s[nt][3] = 0.0f; }
+    float s[8][4] = {};
 #pragma unroll
     for (int kt = 0; kt < 6; ++kt) {
 #pragma unroll
       for (int np = 0; np < 4; ++np) {
         const int br = np * 16 + (ld_mat >> 1) * 8 + ld_row;
         uint32_t x0, x1, x2, x3;
-        mvit_ldmatrix_x4(x0, x1, x2, x3,
-            mvit_smem_u32(&sm.k[br * 104 + (kt * 2 + (ld_mat & 1)) * 8]));
-        mvit_mma_m16n8k16_bf16(s[np * 2], qf[kt], x0, x1);
-        mvit_mma_m16n8k16_bf16(s[np * 2 + 1], qf[kt], x2, x3);
+        ldmatrix_x4(x0, x1, x2, x3,
+            smem_u32(&sm.k[br * 104 + (kt * 2 + (ld_mat & 1)) * 8]));
+        mma_m16n8k16_bf16(s[np * 2], qf[kt], x0, x1);
+        mma_m16n8k16_bf16(s[np * 2 + 1], qf[kt], x2, x3);
       }
     }
 
@@ -845,8 +672,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void mg_vit_attn_tc_bf16(
       const float w11 = exp2f(s[nt][3] - c);
       p0 += w00 + w01;
       p1 += w10 + w11;
-      pf[nt >> 1][(nt & 1) * 2] = pack_bf16x2_u32(w00, w01);
-      pf[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16x2_u32(w10, w11);
+      pf[nt >> 1][(nt & 1) * 2] = pack_bf16x2_rn(w00, w01);
+      pf[nt >> 1][(nt & 1) * 2 + 1] = pack_bf16x2_rn(w10, w11);
     }
     p0 += __shfl_xor_sync(0xffffffffu, p0, 1); p0 += __shfl_xor_sync(0xffffffffu, p0, 2);
     p1 += __shfl_xor_sync(0xffffffffu, p1, 1); p1 += __shfl_xor_sync(0xffffffffu, p1, 2);
@@ -854,18 +681,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void mg_vit_attn_tc_bf16(
     l1 = fmaf(l1, al1, p1);
     m0 = a;
     m1 = c;
-#pragma unroll
-    for (int nt = 0; nt < 12; ++nt) {
-      o[nt][0] *= al0; o[nt][1] *= al0;
-      o[nt][2] *= al1; o[nt][3] *= al1;
-    }
+    scale_rows(o, al0, al1);
 
-    mvit_cp_wait0();
+    cp_wait<0>();
     __syncthreads();
     if (k0 + 64 < seq_len) {
       load_tile(k_in, sm.k, k0 + 64);
     }
-    mvit_cp_commit();
+    cp_commit();
 
 #pragma unroll
     for (int kt = 0; kt < 4; ++kt) {
@@ -873,14 +696,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void mg_vit_attn_tc_bf16(
 #pragma unroll
       for (int np = 0; np < 6; ++np) {
         uint32_t x0, x1, x2, x3;
-        mvit_ldmatrix_x4_trans(x0, x1, x2, x3,
-            mvit_smem_u32(&sm.v[vr * 104 + (np * 2 + (ld_mat >> 1)) * 8]));
-        mvit_mma_m16n8k16_bf16(o[np * 2], pf[kt], x0, x1);
-        mvit_mma_m16n8k16_bf16(o[np * 2 + 1], pf[kt], x2, x3);
+        ldmatrix_x4_trans(x0, x1, x2, x3,
+            smem_u32(&sm.v[vr * 104 + (np * 2 + (ld_mat >> 1)) * 8]));
+        mma_m16n8k16_bf16(o[np * 2], pf[kt], x0, x1);
+        mma_m16n8k16_bf16(o[np * 2 + 1], pf[kt], x2, x3);
       }
     }
   }
-  mvit_cp_wait0();
+  cp_wait<0>();
 
   const float i0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
   const float i1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
@@ -891,11 +714,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void mg_vit_attn_tc_bf16(
     const int c = nt * 8 + tg * 2;
     if (r0 < seq_len) {
       *reinterpret_cast<uint32_t*>(out + static_cast<size_t>(seq_start + r0) * row_stride + h_off + c) =
-          pack_bf16x2_u32(o[nt][0] * i0, o[nt][1] * i0);
+          pack_bf16x2_rn(o[nt][0] * i0, o[nt][1] * i0);
     }
     if (r1 < seq_len) {
       *reinterpret_cast<uint32_t*>(out + static_cast<size_t>(seq_start + r1) * row_stride + h_off + c) =
-          pack_bf16x2_u32(o[nt][2] * i1, o[nt][3] * i1);
+          pack_bf16x2_rn(o[nt][2] * i1, o[nt][3] * i1);
     }
   }
 }
@@ -966,7 +789,7 @@ extern "C" __global__ __launch_bounds__(256) void mg_vit_bias_gelu_exact_vec(
     const float inv_sqrt2 = 0.70710678118654752440f;
     const float y0 = 0.5f * x0 * (1.0f + erff(x0 * inv_sqrt2));
     const float y1 = 0.5f * x1 * (1.0f + erff(x1 * inv_sqrt2));
-    return pack_bf16x2_u32(y0, y1);
+    return pack_bf16x2_rn(y0, y1);
   };
 
   uint4* row_ptr = reinterpret_cast<uint4*>(x + static_cast<size_t>(row) * D);

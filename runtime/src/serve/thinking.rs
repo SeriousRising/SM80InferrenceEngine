@@ -15,19 +15,11 @@
 //! The tag is the `</think>` token, which the tokenizer's decode writes
 //! marked ([`MARK`](super::tokenizer::MARK)). `</think>` written as
 //! plain text (a quoted template, this file) is text on either side.
-//! Hy4 uses suffixed delimiters and retains the newlines on both sides.
 
 use serde_json::Value;
 
 use super::tokenizer::unmark;
 use super::tool_calls::{Piece, ToolCall, ToolCallStream};
-
-/// Wire format of generated replies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ReplyFormat {
-    #[default]
-    Qwen,
-}
 
 /// The `</think>` token as decoded.
 pub const CLOSE: &str = "\u{fdd1}/think>";
@@ -122,7 +114,7 @@ pub enum Part {
     Call(ToolCall),
 }
 
-/// Splits the selected model's reasoning and tool calls into OpenAI fields.
+/// Splits a reply's reasoning and tool calls into OpenAI fields.
 pub struct ReplyStream {
     think: Option<ThinkSplit>,
     tools: Option<ToolCallStream>,
@@ -130,10 +122,6 @@ pub struct ReplyStream {
 
 impl ReplyStream {
     pub fn new(thinking: bool, tools: Vec<Value>) -> Self {
-        Self::with_format(ReplyFormat::Qwen, thinking, tools)
-    }
-
-    pub fn with_format(_format: ReplyFormat, thinking: bool, tools: Vec<Value>) -> Self {
         Self {
             think: thinking.then(ThinkSplit::default),
             tools: (!tools.is_empty()).then(|| ToolCallStream::new(tools)),
@@ -198,7 +186,7 @@ impl From<Piece> for Part {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::serve::openai::PrefixDetokenizer;
+    use crate::serve::tool_calls::tests::every_split;
 
     fn split(pushes: &[&str]) -> (String, String) {
         let mut think = ThinkSplit::default();
@@ -212,31 +200,6 @@ mod tests {
         }
         reasoning.push_str(&think.finish());
         (reasoning, answer)
-    }
-
-    fn every_split(reply: &str) -> (String, String) {
-        let expected = split(&[reply]);
-        let bytes = reply.as_bytes();
-        let through_detokenizer = |cuts: &[usize]| {
-            let mut detok = PrefixDetokenizer::default();
-            let mut deltas: Vec<String> = cuts
-                .iter()
-                .map(|cut| detok.push(&String::from_utf8_lossy(&bytes[..*cut]), false))
-                .collect();
-            deltas.push(detok.push(reply, true));
-            let deltas: Vec<&str> = deltas.iter().map(String::as_str).collect();
-            split(&deltas)
-        };
-        for cut in 0..=bytes.len() {
-            assert_eq!(through_detokenizer(&[cut]), expected, "split at byte {cut}");
-        }
-        let every_byte: Vec<usize> = (0..=bytes.len()).collect();
-        assert_eq!(
-            through_detokenizer(&every_byte),
-            expected,
-            "one byte per delta"
-        );
-        expected
     }
 
     #[test]
@@ -253,7 +216,7 @@ mod tests {
             ("unclosed\n".into(), "unclosed\n", ""),
         ] {
             assert_eq!(
-                every_split(&reply),
+                every_split(&reply, split),
                 (thought.to_owned(), content.to_owned()),
                 "{reply:?}"
             );

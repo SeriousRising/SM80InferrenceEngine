@@ -18,7 +18,9 @@ fn conv_kernels_receive_the_pool_line_count_in_every_gdn_mode() {
             let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
             let held: Vec<_> = (0..slots).map(|_| executor.acquire().unwrap()).collect();
             mock::clear_launches();
-            executor.step(&[decode(held[slots - 1], 2)]).unwrap();
+            executor
+                .step_generation_timed(&[decode(held[slots - 1], 2)])
+                .unwrap();
             let lines: Vec<u64> = mock::launches()
                 .iter()
                 .filter_map(|launch| match launch.name.as_str() {

@@ -25,9 +25,6 @@ ESC = "\ufdd2"
 TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
 
 _MARKERS_SPEC = {}
-_KEY_RANK_START = SENT + "\ufdd3"
-_KEY_RANK_END = "\ufdd4"
-_KEY_RANK_RE = re.compile(re.escape(_KEY_RANK_START) + r"\d{6}" + re.escape(_KEY_RANK_END))
 _RESTORE_RE = re.compile(SENT + "(.)", flags=re.S)
 
 
@@ -114,7 +111,6 @@ class Markers:
             if k % 2:
                 ids.append(self.ids[piece])
             elif piece:
-                piece = _KEY_RANK_RE.sub("", piece)
                 piece = _RESTORE_RE.sub(lambda m: self.back.get(m.group(1), m.group(0)), piece)
                 ids += (plain_encode(self.tokenizer, piece) if prefix_cache is None
                         else prefix_cache.encode(piece, plain=True))
@@ -481,11 +477,6 @@ def serve_one(tokenizer, line, prefix_cache=None):
             if not ids:
                 raise ValueError("the templated prompt is empty")
             return {"prompt_ids": ids}
-        if op == "encode_raw":
-            text = request.get("text")
-            if not isinstance(text, str):
-                raise ValueError("raw text must be a string")
-            return {"prompt_ids": tokenizer.encode(text, add_special_tokens=False)}
         if op == "decode":  # plain text, for a server built before the reply tags were marked
             ids = valid_ids(request.get("ids"), allow_empty=True)
             return {"text": tokenizer.decode(ids, skip_special_tokens=True) if ids else ""}
@@ -505,10 +496,6 @@ def serve_one(tokenizer, line, prefix_cache=None):
                 except Exception as error:
                     results.append({"error": str(error)})
             return {"rows": results}
-        if op == "special_token_ids":
-            ids = {int(i) for i in tokenizer.all_special_ids}
-            ids.update(int(i) for i, token in tokenizer.added_tokens_decoder.items() if token.special)
-            return {"ids": sorted(ids)}
         if op == "token_ids":  # asked once at start by sm80-serve --tool-call-header-newline / --thinking-budget
             added, plain = request.get("added"), request.get("plain")
             if not isinstance(added, str) or not isinstance(plain, list) or not all(isinstance(t, str) for t in plain):

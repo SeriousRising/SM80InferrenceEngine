@@ -1,24 +1,21 @@
 //! Comprehensive unit and mock-driver E2E tests for the pure native Rust + SM80
 //! CUDA `Qwen4-35B-A3B-Dflash2` drafter, target tap hooks, and serving backend.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_json::{Value, json};
 
 use crate::cuda::cublaslt::mock as blas_mock;
 use crate::cuda::ffi::mock;
 use crate::cuda::{Blas, Context};
-use crate::execution_package::{DType, ExecutionPackage, Layout, sha256};
+use crate::executor::cuda_pack_test::{TempDir, entry, write_pack};
 use crate::executor::generate::SingleRankGenerator;
+use crate::executor::qwen4_35b_tests::synthetic_qwen4_executor;
 use crate::executor::sample::{self, Sampling, TOP_K_MAX};
 use crate::executor::small_gemm_cuda::SmallGemmCudaBackend;
-use crate::executor::topk_cuda::{self, TopkCudaBackend};
-use crate::executor::{
-    ExecutorOptions, Layer0Executor, QwenModelSpec, SharedLmHead, head_tensor_specs_for,
-    open_host_tensors, ple_state_specs_for, qsa_state_specs_for, qsa_tensor_specs_for,
-    state_specs_for, tensor_specs_for,
-};
+use crate::executor::topk_cuda::TopkCudaBackend;
+use crate::executor::{Layer0Executor, SharedLmHead};
 use crate::serve::engine::{
     BatchBackend, BatchEvent, BatchedEngine, BatchedScheduler, SingleRankDFlash2Backend,
     build_dflash2_proposals,
@@ -26,106 +23,43 @@ use crate::serve::engine::{
 
 use super::kernels::{
     DFLASH2_CUBIN_NAME, DFLASH2_KERNEL_NAMES, DFlash2KernelManifest, DFlash2KernelPack,
-    GreedyMaskAbi, K_ATTN_CAUSAL_SWA_MERGE, K_ATTN_CAUSAL_SWA_SPLIT, K_EMBED_BLOCK,
-    K_GCONV_FINISH, K_GCONV_FINISH_ADD_RMSNORM, K_GCONV_PREPARE, K_HC_COMBINE_MEAN,
-    K_K_NORM_ROPE_RING_WRITE, K_QK_NORM_ROPE_BLOCK, K_RMSNORM, K_SELECTOR_WALK, K_SILU_MUL,
-    UniformsAbi,
+    K_ATTN_CAUSAL_SWA_MERGE, K_ATTN_CAUSAL_SWA_SPLIT, K_EMBED_BLOCK, K_GCONV_FINISH,
+    K_GCONV_FINISH_ADD_RMSNORM, K_GCONV_PREPARE, K_K_NORM_ROPE_RING_WRITE, K_QK_NORM_ROPE_BLOCK,
+    K_RMSNORM, K_SELECTOR_WALK, K_SILU_MUL,
 };
 use super::package::{
-    DFLASH2_EXPECTED_TENSOR_COUNT, DFLASH2_HIDDEN_SIZE, DFLASH2_MASK_TOKEN_ID, DFLASH2_MODEL_TYPE,
-    DFLASH2_NUM_LAYERS, DFLASH2_PACKAGE_FORMAT, DFLASH2_QSA_SIDECAR_TENSOR_COUNT,
+    DFLASH2_EXPECTED_TENSOR_COUNT, DFLASH2_HIDDEN_SIZE, DFLASH2_MODEL_TYPE, DFLASH2_NUM_LAYERS,
+    DFLASH2_PACKAGE_FORMAT, DFLASH2_QSA_DEFAULT_MIN_CTX, DFLASH2_QSA_SIDECAR_TENSOR_COUNT,
     DFLASH2_SELECTOR_TOP_K, DFLASH2_SLIDING_WINDOW, DFLASH2_STEPS, DFLASH2_TARGET_LAYER_IDS,
     DFLASH2_VOCAB_SIZE, DFlash2Config, DFlash2Manifest, DFlash2Weights,
     expected_qsa_sidecar_tensor_shapes, expected_tensor_shapes,
 };
-use super::Qwen4DFlash2Drafter;
+use super::{DFlash2LmHead, Qwen4DFlash2Drafter};
 
-static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
-
-const REAL_LAYER_MANIFEST: &str = include_str!("../../../docs/kernels-layer0.manifest.json");
-const REAL_QSA_MANIFEST: &str = include_str!("../../../docs/kernels-qsa.manifest.json");
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "sm80-qwen4-dflash2-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn digest_hex(digest: &[u8; 32]) -> String {
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn dtype_str(dt: DType) -> &'static str {
-    match dt {
-        DType::U8 => "u8",
-        DType::I8 => "i8",
-        DType::I32 => "i32",
-        DType::I64 => "i64",
-        DType::Bf16 => "bf16",
-        DType::F16 => "f16",
-        DType::F32 => "f32",
-        DType::Fp8E4m3 => "fp8e4m3",
-    }
-}
-
-fn layout_str(l: Layout) -> &'static str {
-    match l {
-        Layout::RowMajor => "row-major",
-        Layout::DimMajor => "dim-major",
-        Layout::HeadValueKey => "head-value-key",
-        Layout::HcDownInjectV1 => "hc-down-inject-v1",
-        Layout::GdnConvV1 => "gdn-conv-v1",
-        Layout::ModeloptNvfp4WeightV1 => "modelopt-nvfp4-weight-v1",
-        Layout::ModeloptNvfp4BlockScaleV1 => "modelopt-nvfp4-block-scale-v1",
-        Layout::ModeloptNvfp4GlobalScaleV1 => "modelopt-nvfp4-global-scale-v1",
-        Layout::Mxfp8E4m3WeightV1 => "mxfp8-e4m3-weight-v1",
-        Layout::Mxfp8Ue8m0ScaleV1 => "mxfp8-ue8m0-scale-v1",
-        Layout::W8a16Sm80V1 => "w8a16-sm80-v1",
-        Layout::W8a16Sm80ScaleV1 => "w8a16-sm80-scale-v1",
-        Layout::QsaPagedV1 => "qsa-paged-v1",
+/// Appends BF16 tensors of these shapes to the weights file `manifest` describes.
+fn append_tensors(manifest: &mut Value, shapes: &BTreeMap<String, Vec<usize>>) {
+    for (name, shape) in shapes {
+        let offset = manifest["weights_bytes"].as_u64().unwrap();
+        let nbytes = 2 * shape.iter().product::<usize>() as u64;
+        manifest["tensors"][name] = json!({
+            "dtype": "bf16",
+            "shape": shape,
+            "offset": offset,
+            "nbytes": nbytes,
+            "sha256": "aa".repeat(32),
+        });
+        manifest["weights_bytes"] = json!(offset + nbytes);
     }
 }
 
 fn build_valid_dflash2_manifest_json() -> Value {
-    let shapes = expected_tensor_shapes();
-    let mut tensors = serde_json::Map::new();
-    let mut offset = 256u64;
-    for (name, shape) in &shapes {
-        let elems: u64 = shape.iter().map(|&d| d as u64).product();
-        let nbytes = elems * 2;
-        tensors.insert(
-            name.clone(),
-            json!({
-                "dtype": "bf16",
-                "shape": shape,
-                "offset": offset,
-                "nbytes": nbytes,
-                "sha256": "aa".repeat(32),
-            }),
-        );
-        offset += nbytes;
-    }
-    json!({
+    let mut manifest = json!({
         "format": DFLASH2_PACKAGE_FORMAT,
         "model_type": DFLASH2_MODEL_TYPE,
         "config_sha256": "11".repeat(32),
         "weights_file": "model.safetensors",
         "weights_sha256": "22".repeat(32),
-        "weights_bytes": offset,
+        "weights_bytes": 256,
         "config": {
             "layers": 5,
             "hidden_size": 2048,
@@ -146,600 +80,205 @@ fn build_valid_dflash2_manifest_json() -> Value {
             "rope_theta": 10000000.0,
             "rms_norm_eps": 1e-6,
         },
-        "tensors": tensors,
-    })
+        "tensors": {},
+    });
+    append_tensors(&mut manifest, &expected_tensor_shapes());
+    manifest
 }
 
-fn build_mock_dflash2_kernel_manifest_json(
-    cubin_sha: &str,
-    greedy_type: &str,
-    uniforms_type: &str,
-) -> Value {
-    let kernel = |name: &str,
-                  num_warps: u32,
-                  grid: &str,
-                  constexprs: Value,
-                  args: &[(&str, &str)]| {
-        json!({
-            "name": name,
-            "entry_symbol": name,
-            "cubin": DFLASH2_CUBIN_NAME,
-            "sha256": cubin_sha,
-            "num_warps": num_warps,
-            "shared_memory_bytes": 0,
-            "grid": grid,
-            "hidden_arguments": [],
-            "constexprs": constexprs,
-            "arguments": args.iter().map(|(n, t)| json!({"name": n, "type": t})).collect::<Vec<_>>(),
-        })
-    };
-    json!({
-        "format": "sm80-cuda-kernels/v1",
-        "target": {
-            "backend": "cuda",
-            "architecture": 80,
-            "warp_size": 32,
-        },
-        "kernels": [
-            kernel(
-                K_HC_COMBINE_MEAN,
-                8,
-                "(rows, 1, 1)",
-                json!({"H": 2048, "HC": 4}),
-                &[
-                    ("streams_b", "*bf16"),
-                    ("pending_block", "*bf16"),
-                    ("pending_injection", "*bf16"),
-                    ("taps_out", "*bf16"),
-                    ("tap_idx", "u32"),
-                    ("num_taps", "u32"),
-                    ("rows", "u32"),
-                ],
-            ),
-            kernel(
-                K_RMSNORM,
-                8,
-                "(rows, 1, 1)",
-                json!({"H": 2048}),
-                &[("x", "*bf16"), ("w", "*bf16"), ("out", "*bf16"), ("rows", "u32")],
-            ),
-            kernel(
-                super::kernels::K_ADD_RMSNORM,
-                8,
-                "(rows, 1, 1)",
-                json!({"H": 2048}),
-                &[
-                    ("h", "*bf16"),
-                    ("residual", "*bf16"),
-                    ("w", "*bf16"),
-                    ("out", "*bf16"),
-                    ("rows", "u32"),
-                ],
-            ),
-            kernel(
-                K_GCONV_PREPARE,
-                8,
-                "(batch, 8, 1)",
-                json!({"H": 2048, "GROUP": 16, "TAPS": 2, "BLOCK": 8}),
-                &[
-                    ("x", "*bf16"),
-                    ("coef", "*bf16"),
-                    ("base_side0", "*bf16"),
-                    ("out", "*bf16"),
-                    ("batch", "u32"),
-                ],
-            ),
-            kernel(
-                K_GCONV_FINISH,
-                8,
-                "(batch, 8, 1)",
-                json!({"H": 2048, "GROUP": 16, "TAPS": 2, "BLOCK": 8}),
-                &[
-                    ("x", "*bf16"),
-                    ("coef", "*bf16"),
-                    ("base_side1", "*bf16"),
-                    ("out", "*bf16"),
-                    ("batch", "u32"),
-                ],
-            ),
-            kernel(
-                K_GCONV_FINISH_ADD_RMSNORM,
-                8,
-                "(batch, 8, 1)",
-                json!({"H": 2048, "GROUP": 16, "TAPS": 2, "BLOCK": 8}),
-                &[
-                    ("x", "*bf16"),
-                    ("coef", "*bf16"),
-                    ("base_side1", "*bf16"),
-                    ("residual", "*bf16"),
-                    ("w", "*bf16"),
-                    ("out", "*bf16"),
-                    ("batch", "u32"),
-                ],
-            ),
-            kernel(
-                K_K_NORM_ROPE_RING_WRITE,
-                2,
-                "(rows, 1, 1)",
-                json!({"KV_HEADS": 2, "D": 128, "WINDOW": 2048}),
-                &[
-                    ("kv_in", "*bf16"),
-                    ("k_norm_w", "*bf16"),
-                    ("slots", "*u32"),
-                    ("positions", "*u32"),
-                    ("k_ring", "*bf16"),
-                    ("v_ring", "*bf16"),
-                    ("layer_idx", "u32"),
-                    ("num_layers", "u32"),
-                    ("rows", "u32"),
-                ],
-            ),
-            kernel(
-                K_QK_NORM_ROPE_BLOCK,
-                4,
-                "(rows, 18, 1)",
-                json!({"Q_HEADS": 16, "KV_HEADS": 2, "D": 128}),
-                &[
-                    ("qkv_in_out", "*bf16"),
-                    ("q_norm_w", "*bf16"),
-                    ("k_norm_w", "*bf16"),
-                    ("positions", "*u32"),
-                    ("rows", "u32"),
-                ],
-            ),
-            kernel(
-                K_ATTN_CAUSAL_SWA_SPLIT,
-                8,
-                "(batch * 2 * splits, 8, 1)",
-                json!({"Q_HEADS": 16, "KV_HEADS": 2, "D": 128, "WINDOW": 2048, "BLOCK": 8, "MAX_SPLITS": 16}),
-                &[
-                    ("qkv_block", "*bf16"),
-                    ("k_ring", "*bf16"),
-                    ("v_ring", "*bf16"),
-                    ("slots", "*u32"),
-                    ("anchor_positions", "*u32"),
-                    ("ctx_lens", "*u32"),
-                    ("layer_idx", "u32"),
-                    ("num_layers", "u32"),
-                    ("splits", "u32"),
-                    ("partial_out", "*fp32"),
-                    ("partial_lse", "*fp32"),
-                    ("batch", "u32"),
-                ],
-            ),
-            kernel(
-                K_ATTN_CAUSAL_SWA_MERGE,
-                4,
-                "(batch * 8, 16, 1)",
-                json!({"Q_HEADS": 16, "D": 128, "BLOCK": 8, "MAX_SPLITS": 16}),
-                &[
-                    ("partial_out", "*fp32"),
-                    ("partial_lse", "*fp32"),
-                    ("out", "*bf16"),
-                    ("splits", "u32"),
-                    ("batch", "u32"),
-                ],
-            ),
-            kernel(
-                K_SILU_MUL,
-                8,
-                "(rows, 3, 1)",
-                json!({"INTER": 6144}),
-                &[("gate_up", "*bf16"), ("out", "*bf16"), ("rows", "u32")],
-            ),
-            kernel(
-                K_EMBED_BLOCK,
-                8,
-                "(batch, 8, 1)",
-                json!({"H": 2048, "BLOCK": 8}),
-                &[
-                    ("embed_table", "*bf16"),
-                    ("anchors", "*u32"),
-                    ("out", "*bf16"),
-                    ("mask_token_id", "u32"),
-                    ("batch", "u32"),
-                ],
-            ),
-            kernel(
-                K_SELECTOR_WALK,
-                8,
-                "(batch, 1, 1)",
-                json!({"RANK": 256, "TOPK": 16, "STEPS": 7}),
-                &[
-                    ("pred_cb", "*bf16"),
-                    ("succ_cb", "*bf16"),
-                    ("hp", "*bf16"),
-                    ("anchors", "*u32"),
-                    ("cand_ids", "*u32"),
-                    ("unary_vals", "*fp32"),
-                    ("uniforms", uniforms_type),
-                    ("temperatures", "*fp32"),
-                    ("greedy_mask", greedy_type),
-                    ("draft_tokens_out", "*u32"),
-                    ("q_rows_out", "*fp32"),
-                    ("batch", "u32"),
-                ],
-            ),
-        ],
-    })
-}
-
-fn write_mock_dflash2_kernel_pack(
-    dir: &Path,
-    greedy_type: &str,
-    uniforms_type: &str,
-) -> String {
-    let cubin_bytes = b"mock qwen4_dflash2 sm80 cubin image";
-    let cubin_sha = sha256(cubin_bytes).hex();
-    std::fs::write(dir.join(DFLASH2_CUBIN_NAME), cubin_bytes).unwrap();
-    let manifest = build_mock_dflash2_kernel_manifest_json(&cubin_sha, greedy_type, uniforms_type);
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-    cubin_sha
-}
-
-fn write_mock_topk_pack_q4(dir: &Path) {
-    topk_cuda::write_mock_pack_v8(dir);
-    let path = dir.join("manifest.json");
-    let mut manifest: Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    for k in manifest["kernels"].as_array_mut().unwrap() {
-        if let Some(cs) = k["constexprs"].as_object_mut() {
-            if cs.contains_key("HIDDEN_SIZE") {
-                cs.insert("HIDDEN_SIZE".into(), json!(2048));
-            }
-            if cs.contains_key("HC_WIDTH") {
-                cs.insert("HC_WIDTH".into(), json!(8192));
-            }
-        }
-    }
-    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
-}
-
-fn write_mock_qsa_pack_q4(dir: &Path) {
-    let mut manifest: Value = serde_json::from_str(REAL_QSA_MANIFEST).unwrap();
-    for entry in manifest["kernels"].as_array_mut().unwrap() {
-        let patch = |entry: &mut Value| {
-            if let Some(cs) = entry["constexprs"].as_object_mut() {
-                for (k, v) in cs.iter_mut() {
-                    match (k.as_str(), v.as_u64()) {
-                        ("QKV_STRIDE", Some(13952)) => *v = json!(9856),
-                        ("NUM_HEADS" | "HEADS" | "H_Q", Some(24)) => *v = json!(16),
-                        ("ATTN_WIDTH" | "OUT_WIDTH", Some(6144)) => *v = json!(4096),
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(grid) = entry["grid"].as_str() {
-                entry["grid"] = json!(grid.replace("24", "16"));
-            }
-            let cubin = entry["cubin"].as_str().unwrap();
-            let image = format!("mock q4 qsa cubin {cubin}");
-            std::fs::write(dir.join(cubin), &image).unwrap();
-            entry["sha256"] = json!(sha256(image.as_bytes()).hex());
-        };
-        patch(entry);
-        if let Some(variants) = entry.get_mut("variants").and_then(Value::as_array_mut) {
-            variants.iter_mut().for_each(patch);
-        }
-    }
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-}
-
-fn write_mock_layer_pack_q4(dir: &Path) {
-    let mut manifest: Value = serde_json::from_str(REAL_LAYER_MANIFEST).unwrap();
-    for entry in manifest["kernels"].as_array_mut().unwrap() {
-        let patch = |entry: &mut Value| {
-            if let Some(cs) = entry["constexprs"].as_object_mut() {
-                for (k, v) in cs.iter_mut() {
-                    match (k.as_str(), v.as_u64()) {
-                        ("H" | "HIDDEN" | "HIDDEN_SIZE" | "PLE_EMBED" | "K", Some(2560)) => {
-                            *v = json!(2048)
-                        }
-                        ("HC_WIDTH" | "C" | "CONV_DIM" | "W" | "dim", Some(10240)) => {
-                            *v = json!(8192)
-                        }
-                        ("R" | "HC_R", Some(320)) => *v = json!(256),
-                        ("DOWN_N" | "HC_DOWN_N", Some(336)) => *v = json!(272),
-                        ("EXPERTS" | "E" | "NUM_EXPERTS", Some(512)) => *v = json!(256),
-                        ("TOPK" | "TOP_K", Some(10)) => *v = json!(8),
-                        ("INTER" | "N" | "MOE_INTER", Some(640)) => *v = json!(512),
-                        ("HV" | "NUM_V_HEADS" | "NUM_VALUE_HEADS", Some(48)) => *v = json!(32),
-                        ("VALUE_DIM", Some(6144)) => *v = json!(4096),
-                        ("QKVZ_WIDTH" | "QKVZ_STRIDE", Some(16384)) => *v = json!(12288),
-                        ("BA_STRIDE", Some(96)) => *v = json!(64),
-                        ("PLE_KV_WIDTH", Some(12800)) => *v = json!(10240),
-                        ("NSPLIT_H", Some(16)) => *v = json!(8),
-                        ("MOE_SPLITS", Some(5)) => *v = json!(4),
-                        ("stride_conv_state_seq", Some(71680)) => *v = json!(57344),
-                        ("stride_init_state_token" | "stride_final_state_token", Some(786432)) => {
-                            *v = json!(524288)
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let cubin = entry["cubin"].as_str().unwrap();
-            let image = format!("mock q4 layer cubin {cubin}");
-            std::fs::write(dir.join(cubin), &image).unwrap();
-            entry["sha256"] = json!(sha256(image.as_bytes()).hex());
-        };
-        patch(entry);
-        if let Some(variants) = entry.get_mut("variants").and_then(Value::as_array_mut) {
-            variants.iter_mut().for_each(patch);
-        }
-    }
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-}
-
-fn build_synthetic_qwen4_full_executor<'ctx>(
-    ctx: &'ctx Context,
-    slots: usize,
-    max_decode_tokens: Option<usize>,
-    cuda_graph: bool,
-) -> (Layer0Executor<'ctx>, TempDir, TempDir, TempDir) {
-    let spec = QwenModelSpec::QWEN4_35B_A3B;
-    let layer_dir = TempDir::new("layer_pack_q4");
-    write_mock_layer_pack_q4(&layer_dir.0);
-    let qsa_dir = TempDir::new("qsa_pack_q4");
-    write_mock_qsa_pack_q4(&qsa_dir.0);
-    let host_dir = TempDir::new("host_q4");
-
-    let embed_bytes = vec![0u8; 16 * spec.hidden_size * 2];
-    let ple_table = vec![0u8; 16 * (spec.ple_embed / 16)];
-    std::fs::write(host_dir.0.join("embed.bin"), &embed_bytes).unwrap();
-    std::fs::write(host_dir.0.join("ple.bin"), &ple_table).unwrap();
-
-    let layer_specs = tensor_specs_for(spec);
-    let qsa_specs = qsa_tensor_specs_for(spec);
-    let head_specs = head_tensor_specs_for(spec);
-    let mut tensors: Vec<(String, DType, Vec<u64>, Layout, Vec<u8>)> = Vec::new();
-    for layer in 0..spec.num_layers {
-        let qsa = layer % 4 == 3;
-        for ts in &layer_specs {
-            if qsa && ts.name.starts_with("linear_attn.") {
-                continue;
-            }
-            let width = ts.dtype.byte_width() as usize;
-            tensors.push((
-                format!("layers.{layer}.{}", ts.name),
-                ts.dtype,
-                vec![1],
-                ts.layout,
-                vec![0u8; width],
-            ));
-        }
-        if qsa {
-            for ts in &qsa_specs {
-                let width = ts.dtype.byte_width() as usize;
-                tensors.push((
-                    format!("layers.{layer}.{}", ts.name),
-                    ts.dtype,
-                    vec![1],
-                    ts.layout,
-                    vec![0u8; width],
-                ));
-            }
-        }
-        if layer == 1 {
-            let i64s = |vals: &[i64]| -> Vec<u8> {
-                vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-            };
-            for (name, dt, shape, payload) in [
-                ("kv_proj.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                ("norm_key.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                ("norm_query.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                ("norm_conv.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                ("conv1d.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                (
-                    "ple_embedding.layer_multipliers",
-                    DType::I64,
-                    vec![3],
-                    i64s(&[1, 3, 5]),
-                ),
-                (
-                    "ple_embedding.ngram_heads_vocab_sizes",
-                    DType::I64,
-                    vec![16],
-                    i64s(&[1; 16]),
-                ),
-                (
-                    "ple_embedding.ngram_heads_offsets",
-                    DType::I64,
-                    vec![16],
-                    i64s(&(0..16).collect::<Vec<_>>()),
-                ),
-                ("ple_embedding.eos_token_id", DType::I64, vec![1], i64s(&[0])),
-                (
-                    "ple_embedding.ngram_embedding.weight_scale",
-                    DType::F32,
-                    vec![1],
-                    0.375f32.to_le_bytes().to_vec(),
-                ),
-            ] {
-                tensors.push((
-                    format!("layers.1.ple.{name}"),
-                    dt,
-                    shape,
-                    Layout::RowMajor,
-                    payload,
-                ));
-            }
-        }
-    }
-    for ts in &head_specs {
-        let width = ts.dtype.byte_width() as usize;
-        tensors.push((
-            ts.name.to_owned(),
-            ts.dtype,
-            vec![1],
-            ts.layout,
-            vec![0u8; width],
-        ));
-    }
-
-    let widths: Vec<usize> = tensors.iter().map(|t| t.4.len()).collect();
-    let digests: Vec<String> = tensors
-        .iter()
-        .map(|t| digest_hex(sha256(&t.4).as_bytes()))
-        .collect();
-    let mut offsets = vec![0usize; tensors.len()];
-    let mut file_bytes = 0usize;
-    let core_states = state_specs_for(spec);
-    let ple_states = ple_state_specs_for(spec);
-    let qsa_states = qsa_state_specs_for(spec);
-    let extra = [
-        format!("shape hybrid_decode 0-{} 1 16 4", spec.last_layer),
-        format!(
-            "host_tensor embed_tokens.weight bf16 16,{} row-major embed.bin 0 {} {}",
-            spec.hidden_size,
-            embed_bytes.len(),
-            digest_hex(sha256(&embed_bytes).as_bytes())
+fn mock_dflash2_kernels() -> Vec<Value> {
+    vec![
+        entry(
+            K_RMSNORM,
+            &[
+                ("x", "*bf16"),
+                ("w", "*bf16"),
+                ("out", "*bf16"),
+                ("rows", "u32"),
+            ],
+            "(rows, 1, 1)",
+            8,
+            json!({"H": 2048}),
         ),
-        "provenance embed_tokens.weight host-copy synthetic".to_owned(),
-        format!(
-            "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,{} row-major ple.bin 0 {} {}",
-            spec.ple_embed / 16,
-            ple_table.len(),
-            digest_hex(sha256(&ple_table).as_bytes())
+        entry(
+            super::kernels::K_ADD_RMSNORM,
+            &[
+                ("h", "*bf16"),
+                ("residual", "*bf16"),
+                ("w", "*bf16"),
+                ("out", "*bf16"),
+                ("rows", "u32"),
+            ],
+            "(rows, 1, 1)",
+            8,
+            json!({"H": 2048}),
         ),
-        "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
-            .to_owned(),
-    ];
-    let pkg_bytes = loop {
-        let mut lines = vec![
-            "sm80-exec/v2".to_owned(),
-            "model qwen4_moe".to_owned(),
-            format!("config_sha256 {}", "00".repeat(32)),
-            format!("checkpoint synthetic-shard {}", "00".repeat(32)),
-            format!("kernel synthetic revision {}", "00".repeat(32)),
-            "exporter synthetic revision".to_owned(),
-            extra[0].clone(),
-            "alignment 256".to_owned(),
-            format!("file_bytes {file_bytes}"),
-        ];
-        for state in core_states.iter().chain(&ple_states).chain(&qsa_states) {
-            let shape = state
-                .shape
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            lines.push(format!(
-                "state {} {} {shape} {}",
-                state.name,
-                dtype_str(state.dtype),
-                layout_str(state.layout)
-            ));
-        }
-        for name in [
-            "layer_output",
-            "gdn_recurrent",
-            "gdn_conv",
-            "qsa_attention",
-            "hc_pending",
-            "logits",
-        ] {
-            lines.push(format!("tolerance {name} 0.02 0.02"));
-        }
-        lines.push(format!("tensor_count {}", tensors.len()));
-        for (index, (name, dt, shape, lay, _)) in tensors.iter().enumerate() {
-            let shape_s = shape
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            lines.push(format!(
-                "tensor {name} {} {shape_s} {} {} {} {}",
-                dtype_str(*dt),
-                layout_str(*lay),
-                offsets[index],
-                widths[index],
-                digests[index]
-            ));
-            lines.push(format!("provenance {name} copy synthetic.source.{index}"));
-        }
-        lines.extend(extra[1..].iter().cloned());
-        lines.push("end".to_owned());
-        let header = lines.join("\n") + "\n";
-        let mut next = header.len().div_ceil(256) * 256;
-        for (index, width) in widths.iter().enumerate() {
-            offsets[index] = next;
-            next += width;
-            next = next.div_ceil(256) * 256;
-        }
-        let mut bytes = header.into_bytes();
-        if !offsets.is_empty() {
-            bytes.resize(offsets[0], 0);
-        }
-        for (index, (_, _, _, _, payload)) in tensors.iter().enumerate() {
-            bytes.resize(offsets[index], 0);
-            bytes.extend_from_slice(payload);
-        }
-        if file_bytes == bytes.len() {
-            break bytes;
-        }
-        file_bytes = bytes.len();
-    };
+        entry(
+            K_GCONV_PREPARE,
+            &[
+                ("x", "*bf16"),
+                ("coef", "*bf16"),
+                ("base_side0", "*bf16"),
+                ("out", "*bf16"),
+                ("batch", "u32"),
+            ],
+            "(batch, 8, 1)",
+            8,
+            json!({"H": 2048, "GROUP": 16, "TAPS": 2, "BLOCK": 8}),
+        ),
+        entry(
+            K_GCONV_FINISH,
+            &[
+                ("x", "*bf16"),
+                ("coef", "*bf16"),
+                ("base_side1", "*bf16"),
+                ("out", "*bf16"),
+                ("batch", "u32"),
+            ],
+            "(batch, 8, 1)",
+            8,
+            json!({"H": 2048, "GROUP": 16, "TAPS": 2, "BLOCK": 8}),
+        ),
+        entry(
+            K_GCONV_FINISH_ADD_RMSNORM,
+            &[
+                ("x", "*bf16"),
+                ("coef", "*bf16"),
+                ("base_side1", "*bf16"),
+                ("residual", "*bf16"),
+                ("w", "*bf16"),
+                ("out", "*bf16"),
+                ("batch", "u32"),
+            ],
+            "(batch, 8, 1)",
+            8,
+            json!({"H": 2048, "GROUP": 16, "TAPS": 2, "BLOCK": 8}),
+        ),
+        entry(
+            K_K_NORM_ROPE_RING_WRITE,
+            &[
+                ("kv_in", "*bf16"),
+                ("k_norm_w", "*bf16"),
+                ("slots", "*u32"),
+                ("positions", "*u32"),
+                ("k_ring", "*bf16"),
+                ("v_ring", "*bf16"),
+                ("layer_idx", "u32"),
+                ("num_layers", "u32"),
+                ("rows", "u32"),
+            ],
+            "(rows, 1, 1)",
+            2,
+            json!({"KV_HEADS": 2, "D": 128, "WINDOW": 2048}),
+        ),
+        entry(
+            K_QK_NORM_ROPE_BLOCK,
+            &[
+                ("qkv_in_out", "*bf16"),
+                ("q_norm_w", "*bf16"),
+                ("k_norm_w", "*bf16"),
+                ("positions", "*u32"),
+                ("rows", "u32"),
+            ],
+            "(rows, 18, 1)",
+            4,
+            json!({"Q_HEADS": 16, "KV_HEADS": 2, "D": 128}),
+        ),
+        entry(
+            K_ATTN_CAUSAL_SWA_SPLIT,
+            &[
+                ("qkv_block", "*bf16"),
+                ("k_ring", "*bf16"),
+                ("v_ring", "*bf16"),
+                ("slots", "*u32"),
+                ("anchor_positions", "*u32"),
+                ("ctx_lens", "*u32"),
+                ("layer_idx", "u32"),
+                ("num_layers", "u32"),
+                ("splits", "u32"),
+                ("partial_out", "*fp32"),
+                ("partial_lse", "*fp32"),
+                ("batch", "u32"),
+            ],
+            "(batch * 2 * splits, 8, 1)",
+            8,
+            json!({"Q_HEADS": 16, "KV_HEADS": 2, "D": 128, "WINDOW": 2048, "BLOCK": 8, "MAX_SPLITS": 16}),
+        ),
+        entry(
+            K_ATTN_CAUSAL_SWA_MERGE,
+            &[
+                ("partial_out", "*fp32"),
+                ("partial_lse", "*fp32"),
+                ("out", "*bf16"),
+                ("splits", "u32"),
+                ("batch", "u32"),
+            ],
+            "(batch * 8, 16, 1)",
+            4,
+            json!({"Q_HEADS": 16, "D": 128, "BLOCK": 8, "MAX_SPLITS": 16}),
+        ),
+        entry(
+            K_SILU_MUL,
+            &[("gate_up", "*bf16"), ("out", "*bf16"), ("rows", "u32")],
+            "(rows, 3, 1)",
+            8,
+            json!({"INTER": 6144}),
+        ),
+        entry(
+            K_EMBED_BLOCK,
+            &[
+                ("embed_table", "*bf16"),
+                ("anchors", "*u32"),
+                ("out", "*bf16"),
+                ("mask_token_id", "u32"),
+                ("batch", "u32"),
+            ],
+            "(batch, 8, 1)",
+            8,
+            json!({"H": 2048, "BLOCK": 8}),
+        ),
+        entry(
+            K_SELECTOR_WALK,
+            &[
+                ("pred_cb", "*bf16"),
+                ("succ_cb", "*bf16"),
+                ("hp", "*bf16"),
+                ("anchors", "*u32"),
+                ("cand_ids", "*u32"),
+                ("unary_vals", "*fp32"),
+                ("uniforms", "*fp32"),
+                ("temperatures", "*fp32"),
+                ("greedy_mask", "*u8"),
+                ("draft_tokens_out", "*u32"),
+                ("q_rows_out", "*fp32"),
+                ("batch", "u32"),
+            ],
+            "(batch, 1, 1)",
+            8,
+            json!({"RANK": 256, "TOPK": 16, "STEPS": 7}),
+        ),
+    ]
+}
 
-    let base_opts = ExecutorOptions {
-        final_head: true,
-        head_multi: false,
-        pipeline_payload: false,
-        layers: Some((0, spec.last_layer)),
-        slots: Some(slots),
-        max_decode_tokens,
-        cuda_graph,
-        host_dir: Some(host_dir.0.clone()),
-        qsa_kernels: Some(qsa_dir.0.clone()),
-        ..ExecutorOptions::default()
-    };
-    let (opts, _) = open_host_tensors(&pkg_bytes, &base_opts).unwrap();
-    let exec = Layer0Executor::load_non_strict_for_test(
-        ctx,
-        ExecutionPackage::parse(&pkg_bytes).unwrap(),
-        &layer_dir.0,
-        &opts,
-    )
-    .unwrap();
-    (exec, layer_dir, qsa_dir, host_dir)
+fn write_mock_dflash2_kernel_pack(dir: &Path) {
+    write_pack(dir, DFLASH2_CUBIN_NAME, mock_dflash2_kernels());
 }
 
 fn build_mock_drafter<'ctx>(
     ctx: &'ctx Context,
     slots: usize,
-    max_batch: usize,
-    cuda_graph: bool,
-    with_small_gemm: bool,
-) -> (Qwen4DFlash2Drafter<'ctx>, TempDir, TempDir, Option<TempDir>) {
+) -> (Qwen4DFlash2Drafter<'ctx>, [TempDir; 3]) {
     let kdir = TempDir::new("dflash2_kernels");
-    write_mock_dflash2_kernel_pack(&kdir.0, "*u8", "*fp32");
+    write_mock_dflash2_kernel_pack(&kdir.0);
     let kernel_pack = DFlash2KernelPack::load(ctx, &kdir.0).unwrap();
 
     let topk_dir = TempDir::new("topk_q4");
-    write_mock_topk_pack_q4(&topk_dir.0);
-    let topk =
-        TopkCudaBackend::load_with_spec(ctx, &topk_dir.0, QwenModelSpec::QWEN4_35B_A3B).unwrap();
+    crate::executor::topk_cuda::write_mock_pack_v8(&topk_dir.0);
+    let topk = TopkCudaBackend::load(ctx, &topk_dir.0).unwrap();
 
-    let (small_gemm, sg_dir) = if with_small_gemm {
-        let dir = TempDir::new("small_gemm");
-        crate::executor::small_gemm_cuda::write_mock_pack(&dir.0);
-        let backend = SmallGemmCudaBackend::load(ctx, &dir.0).unwrap();
-        (Some(backend), Some(dir))
-    } else {
-        (None, None)
-    };
+    let small_gemm_dir = TempDir::new("small_gemm");
+    crate::executor::small_gemm_cuda::write_mock_pack(&small_gemm_dir.0);
+    let small_gemm = SmallGemmCudaBackend::load(ctx, &small_gemm_dir.0).unwrap();
 
     let weights = DFlash2Weights::allocate_mock(ctx).unwrap();
     let lm_head_buf = ctx
@@ -755,16 +294,22 @@ fn build_mock_drafter<'ctx>(
         blas,
         kernel_pack,
         weights,
-        lm_head,
+        DFlash2LmHead::Bf16(lm_head),
+        None,
         topk,
-        small_gemm,
+        Some(small_gemm),
+        None,
+        None,
+        DFLASH2_QSA_DEFAULT_MIN_CTX,
         slots,
-        max_batch,
+        slots,
         64,
-        cuda_graph,
+        true,
+        false,
+        false,
     )
     .unwrap();
-    (drafter, kdir, topk_dir, sg_dir)
+    (drafter, [kdir, topk_dir, small_gemm_dir])
 }
 
 #[test]
@@ -836,29 +381,21 @@ fn kernel_pack_abi_validation_and_cubin_hash_verification() {
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-    // 1. Valid pack with *u8 greedy_mask and *fp32 uniforms.
-    let dir_u8 = TempDir::new("kpack_u8");
-    let sha = write_mock_dflash2_kernel_pack(&dir_u8.0, "*u8", "*fp32");
-    let pack_u8 = DFlash2KernelPack::load(&ctx, &dir_u8.0).unwrap();
-    assert_eq!(pack_u8.greedy_mask_abi(), GreedyMaskAbi::U8);
-    assert_eq!(pack_u8.uniforms_abi(), UniformsAbi::F32);
+    // 1. Valid pack.
+    let dir = TempDir::new("kpack");
+    write_mock_dflash2_kernel_pack(&dir.0);
+    let pack = DFlash2KernelPack::load(&ctx, &dir.0).unwrap();
     for name in DFLASH2_KERNEL_NAMES {
-        let _ = pack_u8.function(name);
+        let _ = pack.function(name);
     }
 
-    // 2. Valid pack with *u32 greedy_mask and *fp64 uniforms.
-    let dir_u32 = TempDir::new("kpack_u32");
-    write_mock_dflash2_kernel_pack(&dir_u32.0, "*u32", "*fp64");
-    let pack_u32 = DFlash2KernelPack::load(&ctx, &dir_u32.0).unwrap();
-    assert_eq!(pack_u32.greedy_mask_abi(), GreedyMaskAbi::U32);
-    assert_eq!(pack_u32.uniforms_abi(), UniformsAbi::F64);
+    // 2. Cubin SHA-256 mismatch rejected.
+    std::fs::write(dir.0.join(DFLASH2_CUBIN_NAME), b"tampered cubin").unwrap();
+    assert!(DFlash2KernelPack::load(&ctx, &dir.0).is_err());
 
-    // 3. Cubin SHA-256 mismatch rejected.
-    std::fs::write(dir_u8.0.join(DFLASH2_CUBIN_NAME), b"tampered cubin").unwrap();
-    assert!(DFlash2KernelPack::load(&ctx, &dir_u8.0).is_err());
-
-    // 4. Negative manifest cases.
-    let base = build_mock_dflash2_kernel_manifest_json(&sha, "*u8", "*fp32");
+    // 3. Negative manifest cases.
+    let manifest = std::fs::read(dir.0.join("manifest.json")).unwrap();
+    let base: Value = serde_json::from_slice(&manifest).unwrap();
 
     // Wrong format
     let mut bad = base.clone();
@@ -870,7 +407,7 @@ fn kernel_pack_abi_validation_and_cubin_hash_verification() {
     bad["target"]["architecture"] = json!(89);
     assert!(DFlash2KernelManifest::parse(&bad.to_string()).is_err());
 
-    // Missing kernel (12 instead of 13)
+    // Missing kernel (11 instead of 12)
     let mut bad = base.clone();
     bad["kernels"].as_array_mut().unwrap().pop();
     assert!(DFlash2KernelManifest::parse(&bad.to_string()).is_err());
@@ -894,70 +431,95 @@ fn kernel_pack_abi_validation_and_cubin_hash_verification() {
     let mut bad = base.clone();
     bad["kernels"][1]["arguments"].as_array_mut().unwrap().pop();
     assert!(DFlash2KernelManifest::parse(&bad.to_string()).is_err());
+
+    // Wrong element width of the selector's uniforms and greedy mask
+    for (index, name, wrong) in [(6, "uniforms", "*fp64"), (8, "greedy_mask", "*u32")] {
+        let mut bad = base.clone();
+        let selector = bad["kernels"].as_array_mut().unwrap().last_mut().unwrap();
+        assert_eq!(selector["arguments"][index]["name"], name);
+        selector["arguments"][index]["type"] = json!(wrong);
+        assert!(DFlash2KernelManifest::parse(&bad.to_string()).is_err());
+    }
 }
 
 #[test]
-fn target_hidden_taps_opt_in_launches_five_hooks_and_captures_in_graph() {
+fn kernel_pack_ignores_retired_entries() {
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
-    let (mut exec, _l, _q, _h) = build_synthetic_qwen4_full_executor(&ctx, 4, None, true);
+    let dir = TempDir::new("kpack_retired");
+    let mut entries = mock_dflash2_kernels();
+    entries.push(entry(
+        "dflash2_hc_combine_mean_2048_cuda",
+        &[],
+        "(rows, 1, 1)",
+        8,
+        json!({}),
+    ));
+    write_pack(&dir.0, DFLASH2_CUBIN_NAME, entries);
+    DFlash2KernelPack::load(&ctx, &dir.0).unwrap();
+}
 
-    // Disabled by default: 0 B overhead and None device ptr.
+#[test]
+fn target_hidden_taps_opt_in_copies_five_layers_and_captures_in_graph() {
+    mock::reset();
+    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    let (mut exec, _dirs) = synthetic_qwen4_executor(&ctx, "qwen4_moe", 4, true);
+
+    // Disabled by default: 0 B overhead and no buffer.
     assert!(!exec.dflash2_taps_enabled());
-    assert!(exec.dflash2_taps_device_ptr().is_none());
-    assert!(exec.dflash2_taps_ready_rows().is_none());
-
-    let kdir = TempDir::new("taps_kpack");
-    write_mock_dflash2_kernel_pack(&kdir.0, "*u8", "*fp32");
-    let (combine_fn, num_warps, smem) =
-        DFlash2KernelPack::load_combine_mean_function(&ctx, &kdir.0).unwrap();
+    assert!(exec.dflash2_taps_buffer().is_none());
 
     // Duplicate tap layer rejected.
-    let (dup_fn, _, _) = DFlash2KernelPack::load_combine_mean_function(&ctx, &kdir.0).unwrap();
-    assert!(exec.enable_dflash2_taps(dup_fn, num_warps, smem, [19, 19, 27, 31, 35]).is_err());
+    assert!(exec.enable_dflash2_taps([19, 19, 27, 31, 35]).is_err());
 
     // Enable on canonical layers [19, 23, 27, 31, 35].
-    exec.enable_dflash2_taps(combine_fn, num_warps, smem, DFLASH2_TARGET_LAYER_IDS)
-        .unwrap();
+    exec.enable_dflash2_taps(DFLASH2_TARGET_LAYER_IDS).unwrap();
     assert!(exec.dflash2_taps_enabled());
-    assert!(exec.dflash2_taps_device_ptr().is_some());
     assert_eq!(
         exec.dflash2_taps_buffer().unwrap().len(),
         exec.max_step_tokens() * 5 * DFLASH2_HIDDEN_SIZE
     );
 
+    // (tap index, rows) of every copy into the tap buffer.
+    let tap_copies = |exec: &Layer0Executor<'_>, copies: Vec<mock::DeviceCopy>| {
+        let taps = exec.dflash2_taps_buffer().unwrap();
+        let range = taps.address()..taps.address() + taps.byte_len() as u64;
+        copies
+            .iter()
+            .filter(|copy| range.contains(&copy.destination))
+            .map(|copy| {
+                let offset = (copy.destination - range.start) as usize;
+                (offset / (DFLASH2_HIDDEN_SIZE * 2), copy.rows)
+            })
+            .collect::<Vec<_>>()
+    };
+    let five_taps = |rows: usize| (0..5).map(|tap| (tap, rows)).collect::<Vec<_>>();
+
     let mut generator = SingleRankGenerator::new(exec).unwrap();
     let req = generator.admit().unwrap();
 
     // Step 1: 4-token prefill with cuda_graph=true captures and replays the 5 attn_mix taps.
-    mock::clear_launches();
     let _tok = generator.prefill_chunk(req, &[1, 2, 3, 4]).unwrap();
-    assert_eq!(generator.dflash2_taps_ready_rows(), Some(4));
     assert_eq!(generator.executor().graph_bucket_count(), 1);
-    assert!(
-        mock::launches()
-            .into_iter()
-            .all(|l| l.name != K_HC_COMBINE_MEAN),
-        "default attn_mix tap mode captures attn_input via strided D2D without hc_combine_mean"
+    assert_eq!(
+        tap_copies(generator.executor(), mock::captured_copies()),
+        five_taps(4)
     );
 
     // Step 2: first 1-token decode captures the 1-token graph bucket.
     let _ = generator.decode_step(&[(req, 5)]).unwrap();
-    assert_eq!(generator.dflash2_taps_ready_rows(), Some(1));
     assert_eq!(generator.executor().graph_bucket_count(), 2);
+    assert_eq!(
+        tap_copies(generator.executor(), mock::captured_copies()),
+        five_taps(1)
+    );
 
     // Step 3: second 1-token decode replays the cached graph via cuGraphLaunch ->
-    // 0 eager cuLaunchKernel calls and graph replay count increments!
-    mock::clear_launches();
+    // 0 eager tap copies and graph replay count increments!
+    mock::clear_device_copies();
     let _ = generator.decode_step(&[(req, 6)]).unwrap();
-    assert_eq!(generator.dflash2_taps_ready_rows(), Some(1));
     assert_eq!(generator.executor().graph_bucket_count(), 2);
-    assert!(
-        mock::launches()
-            .into_iter()
-            .all(|l| l.name != K_HC_COMBINE_MEAN),
-        "cached graph replay should invoke cuGraphLaunch without eager tap launches"
-    );
+    assert!(tap_copies(generator.executor(), mock::device_copies()).is_empty());
     let counts = generator.executor().graph_step_counts();
     assert!(
         counts.values().any(|c| c.replayed >= 1),
@@ -965,29 +527,36 @@ fn target_hidden_taps_opt_in_launches_five_hooks_and_captures_in_graph() {
     );
     generator.release(req).unwrap();
 
-    // Eager mode (cuda_graph=false) launches exactly 5 tap hooks per step.
-    let (mut eager_exec, _l2, _q2, _h2) = build_synthetic_qwen4_full_executor(&ctx, 2, None, false);
-    let (combine_fn2, nw2, sm2) =
-        DFlash2KernelPack::load_combine_mean_function(&ctx, &kdir.0).unwrap();
+    // Eager mode (cuda_graph=false) copies exactly 5 taps per step.
+    let (mut eager_exec, _eager_dirs) = synthetic_qwen4_executor(&ctx, "qwen4_moe", 2, false);
     eager_exec
-        .enable_dflash2_taps(combine_fn2, nw2, sm2, DFLASH2_TARGET_LAYER_IDS)
+        .enable_dflash2_taps(DFLASH2_TARGET_LAYER_IDS)
         .unwrap();
     let mut eager_gen = SingleRankGenerator::new(eager_exec).unwrap();
     let req2 = eager_gen.admit().unwrap();
-    mock::clear_launches();
+    mock::clear_device_copies();
     let _ = eager_gen.prefill_chunk(req2, &[1, 2, 3]).unwrap();
-    assert_eq!(eager_gen.dflash2_taps_ready_rows(), Some(3));
+    assert_eq!(
+        tap_copies(eager_gen.executor(), mock::device_copies()),
+        five_taps(3)
+    );
     eager_gen.release(req2).unwrap();
 }
 
 #[test]
-fn drafter_project_draft_graph_small_gemm_fork_and_rewind() {
+fn drafter_project_draft_graph_small_gemm_and_fork() {
     mock::reset();
     blas_mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
-    let (mut drafter, _kd, _td, _sd) = build_mock_drafter(&ctx, 4, 4, true, true);
-    assert!(drafter.cuda_graph_enabled());
-    assert_eq!(drafter.mask_token_id(), DFLASH2_MASK_TOKEN_ID);
+    let (mut drafter, _dirs) = build_mock_drafter(&ctx, 4);
+    // Without the split-K tile for small N: that has its own branch in the drafter.
+    let small_gemm_launches = || {
+        mock::launches()
+            .iter()
+            .filter(|launch| launch.name.starts_with("bf16_gemm_tc_m8_n8"))
+            .count()
+    };
+    let blas_gemm_launches = || blas_mock::matmul_algorithms().len();
     assert_eq!(drafter.slot_ctx_len(0).unwrap(), 0);
 
     // 1. Contiguous zero-copy projection on slot 0 (6 tokens at positions 0..6).
@@ -999,7 +568,7 @@ fn drafter_project_draft_graph_small_gemm_fork_and_rewind() {
         .unwrap();
     assert_eq!(drafter.slot_ctx_len(0).unwrap(), 6);
     assert!(
-        drafter.small_gemm_launches() > 0,
+        small_gemm_launches() > 0,
         "M=6 <= 8 projection should route through SmallGemmCudaBackend"
     );
 
@@ -1016,21 +585,21 @@ fn drafter_project_draft_graph_small_gemm_fork_and_rewind() {
     assert_eq!(drafter.slot_ctx_len(1).unwrap(), 4);
 
     // 3. B=1 draft_block runs eager warmup + captures CUDA graph on first call and replays on second call.
-    let small_before = drafter.small_gemm_launches();
-    let blas_before = drafter.blas_gemm_launches();
-    let (toks1, qs1) = drafter
+    let small_before = small_gemm_launches();
+    let blas_before = blas_gemm_launches();
+    let out1 = drafter
         .draft_block(&[0], &[42], &[9], &[true], &[0.0], &[[0.0; DFLASH2_STEPS]])
         .unwrap();
-    assert_eq!(toks1.len(), 1);
-    assert_eq!(qs1.len(), 1);
+    assert_eq!(out1.draft_tokens.len(), 1);
+    assert_eq!(out1.q_rows.len(), 1);
     assert_eq!(drafter.graph_bucket_count(), 1);
     assert_eq!(drafter.graph_replays(), 0);
     assert!(
-        drafter.small_gemm_launches() > small_before,
+        small_gemm_launches() > small_before,
         "B=1 (M=8/M=7) dense projections should use SmallGemmCudaBackend"
     );
     assert!(
-        drafter.blas_gemm_launches() > blas_before,
+        blas_gemm_launches() > blas_before,
         "lm_head should still run on cuBLASLt"
     );
 
@@ -1042,10 +611,10 @@ fn drafter_project_draft_graph_small_gemm_fork_and_rewind() {
     assert_eq!(drafter.graph_replays(), 1);
 
     // 4. B=2 draft_block warms up + captures a second graph bucket and uses cuBLASLt for M=16 > 8.
-    let small_b2_before = drafter.small_gemm_launches();
-    let blas_b2_before = drafter.blas_gemm_launches();
+    let small_b2_before = small_gemm_launches();
+    let blas_b2_before = blas_gemm_launches();
     let out_b2 = drafter
-        .draft_block_with_candidates(
+        .draft_block(
             &[0, 1],
             &[44, 55],
             &[11, 4],
@@ -1060,19 +629,16 @@ fn drafter_project_draft_graph_small_gemm_fork_and_rewind() {
     assert_eq!(drafter.graph_bucket_count(), 2);
     assert_eq!(drafter.graph_replays(), 1);
     assert_eq!(
-        drafter.small_gemm_launches(),
+        small_gemm_launches(),
         small_b2_before,
         "B=2 (M=16/M=14 > 8) should fall back to cuBLASLt"
     );
-    assert!(drafter.blas_gemm_launches() > blas_b2_before);
+    assert!(blas_gemm_launches() > blas_b2_before);
 
-    // 5. fork_slot (< WINDOW strided D2D), rewind_slot, and full-ring fork (>= WINDOW).
+    // 5. fork_slot (< WINDOW strided D2D) and full-ring fork (>= WINDOW).
     drafter.fork_slot(0, 2, 9).unwrap();
     assert_eq!(drafter.slot_ctx_len(2).unwrap(), 9);
-    drafter.rewind_slot(2, 5).unwrap();
-    assert_eq!(drafter.slot_ctx_len(2).unwrap(), 5);
-    assert!(drafter.rewind_slot(2, 6).is_err());
-    assert!(drafter.fork_slot(2, 3, 6).is_err());
+    assert!(drafter.fork_slot(2, 3, 10).is_err());
 
     // Project a position >= WINDOW (2048) to exercise full-ring fork_slot path.
     drafter
@@ -1114,7 +680,8 @@ fn build_dflash2_proposals_normalizes_deduplicates_and_verifies_losslessly() {
         assert_eq!(prop.position, 101 + s as u64);
         assert_eq!(prop.token, drafts[s] as i32);
         assert_eq!(prop.q.len(), 2);
-        assert!((prop.drawn_prob() - 0.5).abs() < 1e-6);
+        let drawn = prop.q.iter().find(|(id, _)| *id == prop.token).unwrap();
+        assert!((drawn.1 - 0.5).abs() < 1e-6);
     }
 
     // Verify lossless speculative acceptance using sample::verify:
@@ -1147,12 +714,9 @@ fn single_rank_dflash2_backend_and_batched_scheduler_e2e_greedy_and_sampled() {
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
     // Build mock 40-layer Qwen4-35B-A3B target with DFlash2 taps enabled (5-token verify width = 1 anchor + 4 drafts).
-    let (mut exec, _ld, _qd, _hd) = build_synthetic_qwen4_full_executor(&ctx, 8, None, false);
-    let (drafter, kdir, _td, _sd) = build_mock_drafter(&ctx, 8, 8, true, true);
-    let (combine_fn, num_warps, smem) =
-        DFlash2KernelPack::load_combine_mean_function(&ctx, &kdir.0).unwrap();
-    exec.enable_dflash2_taps(combine_fn, num_warps, smem, DFLASH2_TARGET_LAYER_IDS)
-        .unwrap();
+    let (mut exec, _dirs) = synthetic_qwen4_executor(&ctx, "qwen4_moe", 8, false);
+    let (drafter, _drafter_dirs) = build_mock_drafter(&ctx, 8);
+    exec.enable_dflash2_taps(DFLASH2_TARGET_LAYER_IDS).unwrap();
 
     let argmax_addr = exec.head_argmax_address();
     let (draft_tok_addr, q_rows_addr, cand_ids_addr) = drafter.draft_output_addresses();
@@ -1163,7 +727,7 @@ fn single_rank_dflash2_backend_and_batched_scheduler_e2e_greedy_and_sampled() {
 
     let mut scheduler = BatchedScheduler::new(backend, 2, 16, 1024, vec![999])
         .with_batched_prefill(true)
-        .with_prefix_cache(2);
+        .with_prefix_cache_options(2, false, false);
 
     // Helper to queue mock DFlash2 outputs for a batch of size `b`.
     let queue_draft = |drafts_per_req: &[[u32; DFLASH2_STEPS]]| {
@@ -1281,160 +845,119 @@ fn single_rank_dflash2_backend_and_batched_scheduler_e2e_greedy_and_sampled() {
     assert!(scheduler.backend().drafter().graph_replays() >= 1);
 }
 
-fn write_mock_dflash2_19_kernel_pack(dir: &Path, greedy_type: &str, uniforms_type: &str) -> String {
-    let cubin_bytes = b"MOCK_QWEN4_DFLASH2_19_SM80_CUBIN";
-    std::fs::write(dir.join(DFLASH2_CUBIN_NAME), cubin_bytes).unwrap();
-    let sha = digest_hex(sha256(cubin_bytes).as_bytes());
-    let mut manifest = build_mock_dflash2_kernel_manifest_json(&sha, greedy_type, uniforms_type);
-    let kernel = |name: &str,
-                  num_warps: u32,
-                  grid: &str,
-                  constexprs: Value,
-                  args: &[(&str, &str)]| {
-        json!({
-            "name": name,
-            "entry_symbol": name,
-            "cubin": DFLASH2_CUBIN_NAME,
-            "sha256": sha,
-            "num_warps": num_warps,
-            "shared_memory_bytes": 0,
-            "grid": grid,
-            "hidden_arguments": [],
-            "constexprs": constexprs,
-            "arguments": args.iter().map(|(n, t)| json!({"name": n, "type": t})).collect::<Vec<_>>(),
-        })
-    };
-    let arr = manifest["kernels"].as_array_mut().unwrap();
-    arr.push(kernel(
-        "dflash2_mtp_fusion_prep_2048_cuda",
-        8,
-        "(batch, 1, 1)",
-        json!({"H": 2048, "BLOCK": 8}),
-        &[
-            ("res_buf", "*bf16"),
-            ("prev_hidden", "*bf16"),
-            ("slots", "*i32"),
-            ("enorm_w", "*bf16"),
-            ("hnorm_w", "*bf16"),
-            ("out_4096", "*bf16"),
-            ("batch", "u32"),
-        ],
-    ));
-    arr.push(kernel(
-        "dflash2_mtp_fusion_apply_2048_cuda",
-        8,
-        "(batch, 1, 1)",
-        json!({"H": 2048, "BLOCK": 8}),
-        &[
-            ("fused", "*bf16"),
-            ("gate", "*bf16"),
-            ("ctx_lens", "*i32"),
-            ("min_ctx", "u32"),
-            ("res_buf", "*bf16"),
-            ("batch", "u32"),
-        ],
-    ));
-    arr.push(kernel(
-        "dflash2_gconv_finish_add_gemma_rmsnorm_2048_cuda",
-        8,
-        "(batch, 8, 1)",
-        json!({"H": 2048, "GROUP": 16, "TAPS": 2, "BLOCK": 8}),
-        &[
-            ("x", "*bf16"),
-            ("coef", "*bf16"),
-            ("base_side1", "*bf16"),
-            ("residual", "*bf16"),
-            ("w", "*bf16"),
-            ("out", "*bf16"),
-            ("batch", "u32"),
-        ],
-    ));
-    arr.push(kernel(
-        "dflash2_qsa_q_norm_rope_block_cuda",
-        8,
-        "(rows, 16, 1)",
-        json!({"Q_HEADS": 16, "QSA_D": 256, "QSA_ROTARY": 64}),
-        &[
-            ("qg_in_out", "*bf16"),
-            ("q_norm_w", "*bf16"),
-            ("positions", "*i32"),
-            ("rows", "u32"),
-        ],
-    ));
-    arr.push(kernel(
-        "dflash2_qsa_sparse_attn_split_cuda",
-        8,
-        "(batch * 2 * splits, 8, 1)",
-        json!({
-            "Q_HEADS": 16,
-            "KV_HEADS": 2,
-            "QSA_D": 256,
-            "QSA_SEL_STRIDE": 2052,
-            "BLOCK": 8,
-            "MAX_SPLITS": 16
-        }),
-        &[
-            ("qg_block", "*bf16"),
-            ("k_cache", "*bf16"),
-            ("v_cache", "*bf16"),
-            ("slot_sel", "*i32"),
-            ("slots", "*i32"),
-            ("anchor_positions", "*i32"),
-            ("ctx_lens", "*i32"),
-            ("layer_idx", "u32"),
-            ("num_layers", "u32"),
-            ("max_context", "u32"),
-            ("min_ctx", "u32"),
-            ("splits", "u32"),
-            ("partial_out", "*fp32"),
-            ("partial_lse", "*fp32"),
-            ("batch", "u32"),
-        ],
-    ));
-    arr.push(kernel(
-        "dflash2_qsa_sparse_attn_merge_gate_cuda",
-        8,
-        "(batch * 8, 16, 1)",
-        json!({"Q_HEADS": 16, "QSA_D": 256, "BLOCK": 8, "MAX_SPLITS": 16}),
-        &[
-            ("partial_out", "*fp32"),
-            ("partial_lse", "*fp32"),
-            ("qg_block", "*bf16"),
-            ("out", "*bf16"),
-            ("splits", "u32"),
-            ("batch", "u32"),
-        ],
-    ));
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-    sha
+fn write_mock_dflash2_18_kernel_pack(dir: &Path) {
+    let mut kernels = mock_dflash2_kernels();
+    kernels.extend([
+        entry(
+            "dflash2_mtp_fusion_prep_2048_cuda",
+            &[
+                ("res_buf", "*bf16"),
+                ("prev_hidden", "*bf16"),
+                ("slots", "*i32"),
+                ("enorm_w", "*bf16"),
+                ("hnorm_w", "*bf16"),
+                ("out_4096", "*bf16"),
+                ("batch", "u32"),
+            ],
+            "(batch, 1, 1)",
+            8,
+            json!({"H": 2048, "BLOCK": 8}),
+        ),
+        entry(
+            "dflash2_mtp_fusion_apply_2048_cuda",
+            &[
+                ("fused", "*bf16"),
+                ("gate", "*bf16"),
+                ("ctx_lens", "*i32"),
+                ("min_ctx", "u32"),
+                ("res_buf", "*bf16"),
+                ("batch", "u32"),
+            ],
+            "(batch, 1, 1)",
+            8,
+            json!({"H": 2048, "BLOCK": 8}),
+        ),
+        entry(
+            "dflash2_gconv_finish_add_gemma_rmsnorm_2048_cuda",
+            &[
+                ("x", "*bf16"),
+                ("coef", "*bf16"),
+                ("base_side1", "*bf16"),
+                ("residual", "*bf16"),
+                ("w", "*bf16"),
+                ("out", "*bf16"),
+                ("batch", "u32"),
+            ],
+            "(batch, 8, 1)",
+            8,
+            json!({"H": 2048, "GROUP": 16, "TAPS": 2, "BLOCK": 8}),
+        ),
+        entry(
+            "dflash2_qsa_q_norm_rope_block_cuda",
+            &[
+                ("qg_in_out", "*bf16"),
+                ("q_norm_w", "*bf16"),
+                ("positions", "*i32"),
+                ("rows", "u32"),
+            ],
+            "(rows, 16, 1)",
+            8,
+            json!({"Q_HEADS": 16, "QSA_D": 256, "QSA_ROTARY": 64}),
+        ),
+        entry(
+            "dflash2_qsa_sparse_attn_split_cuda",
+            &[
+                ("qg_block", "*bf16"),
+                ("k_cache", "*bf16"),
+                ("v_cache", "*bf16"),
+                ("slot_sel", "*i32"),
+                ("slots", "*i32"),
+                ("anchor_positions", "*i32"),
+                ("ctx_lens", "*i32"),
+                ("layer_idx", "u32"),
+                ("num_layers", "u32"),
+                ("max_context", "u32"),
+                ("min_ctx", "u32"),
+                ("splits", "u32"),
+                ("partial_out", "*fp32"),
+                ("partial_lse", "*fp32"),
+                ("batch", "u32"),
+            ],
+            "(batch * 2 * splits, 8, 1)",
+            8,
+            json!({
+                "Q_HEADS": 16,
+                "KV_HEADS": 2,
+                "QSA_D": 256,
+                "QSA_SEL_STRIDE": 2052,
+                "BLOCK": 8,
+                "MAX_SPLITS": 16
+            }),
+        ),
+        entry(
+            "dflash2_qsa_sparse_attn_merge_gate_cuda",
+            &[
+                ("partial_out", "*fp32"),
+                ("partial_lse", "*fp32"),
+                ("qg_block", "*bf16"),
+                ("out", "*bf16"),
+                ("splits", "u32"),
+                ("batch", "u32"),
+            ],
+            "(batch * 8, 16, 1)",
+            8,
+            json!({"Q_HEADS": 16, "QSA_D": 256, "BLOCK": 8, "MAX_SPLITS": 16}),
+        ),
+    ]);
+    write_pack(dir, DFLASH2_CUBIN_NAME, kernels);
 }
 
 #[test]
 fn package_manifest_validates_105_qsa_sidecar_tensors_and_rejects_partial() {
     let mut json_doc = build_valid_dflash2_manifest_json();
-    let mut offset = json_doc["weights_bytes"].as_u64().unwrap();
     let extra = expected_qsa_sidecar_tensor_shapes();
     assert_eq!(extra.len(), DFLASH2_QSA_SIDECAR_TENSOR_COUNT);
-    for (name, shape) in &extra {
-        let elems: u64 = shape.iter().map(|&d| d as u64).product();
-        let nbytes = elems * 2;
-        json_doc["tensors"].as_object_mut().unwrap().insert(
-            name.clone(),
-            json!({
-                "dtype": "bf16",
-                "shape": shape,
-                "offset": offset,
-                "nbytes": nbytes,
-                "sha256": "bb".repeat(32),
-            }),
-        );
-        offset += nbytes;
-    }
-    json_doc["weights_bytes"] = json!(offset);
+    append_tensors(&mut json_doc, &extra);
     json_doc["has_qsa_sidecar"] = json!(true);
 
     let manifest = DFlash2Manifest::parse(&json_doc.to_string()).unwrap();
@@ -1463,88 +986,59 @@ fn qsa_sidecar_drafter_context_gating_graphs_fork_and_slot_sync() {
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
 
-    // 13-kernel pack must be rejected when QSA sidecar weights are present.
-    let k13_dir = TempDir::new("dflash2_k13");
-    write_mock_dflash2_kernel_pack(&k13_dir.0, "*u8", "*fp32");
-    let k13 = DFlash2KernelPack::load(&ctx, &k13_dir.0).unwrap();
-    assert!(!k13.has_qsa_sidecar_kernels());
+    let k12_dir = TempDir::new("dflash2_k12");
+    write_mock_dflash2_kernel_pack(&k12_dir.0);
+    let k12 = DFlash2KernelPack::load(&ctx, &k12_dir.0).unwrap();
+    assert!(!k12.has_qsa_sidecar_kernels());
 
-    let k19_dir = TempDir::new("dflash2_k19");
-    write_mock_dflash2_19_kernel_pack(&k19_dir.0, "*u8", "*fp32");
-    let k19 = DFlash2KernelPack::load(&ctx, &k19_dir.0).unwrap();
-    assert!(k19.has_qsa_sidecar_kernels());
+    let k18_dir = TempDir::new("dflash2_k18");
+    write_mock_dflash2_18_kernel_pack(&k18_dir.0);
+    let k18 = DFlash2KernelPack::load(&ctx, &k18_dir.0).unwrap();
+    assert!(k18.has_qsa_sidecar_kernels());
 
     let topk_dir = TempDir::new("topk_q4_qsa");
-    write_mock_topk_pack_q4(&topk_dir.0);
-    let topk =
-        TopkCudaBackend::load_with_spec(&ctx, &topk_dir.0, QwenModelSpec::QWEN4_35B_A3B).unwrap();
+    crate::executor::topk_cuda::write_mock_pack_v8(&topk_dir.0);
 
     let slots = 3usize;
     let max_ctx = 64usize;
-    let make_kv = || {
-        std::array::from_fn::<_, DFLASH2_NUM_LAYERS, _>(|_| {
+    // A drafter with QSA sidecar weights and min_ctx=16.
+    let load = |pack| {
+        let lm_head = SharedLmHead::from_buffer(
+            ctx.allocate::<u16>(DFLASH2_VOCAB_SIZE * DFLASH2_HIDDEN_SIZE)
+                .unwrap(),
+        );
+        let topk = TopkCudaBackend::load(&ctx, &topk_dir.0).unwrap();
+        let kv = std::array::from_fn::<_, DFLASH2_NUM_LAYERS, _>(|_| {
             (
                 ctx.allocate::<u16>(slots * max_ctx * 512).unwrap(),
                 ctx.allocate::<u16>(slots * max_ctx * 512).unwrap(),
             )
-        })
+        });
+        Qwen4DFlash2Drafter::new(
+            &ctx,
+            ctx.stream().unwrap(),
+            Blas::with_library(&ctx, blas_mock::library()).unwrap(),
+            pack,
+            DFlash2Weights::allocate_mock_with_qsa_sidecar(&ctx).unwrap(),
+            DFlash2LmHead::Bf16(lm_head),
+            None,
+            topk,
+            None,
+            None,
+            Some((kv, max_ctx)),
+            16,
+            slots,
+            slots,
+            64,
+            true,
+            false,
+            false,
+        )
     };
-
-    // Reject 13-kernel pack with QSA sidecar weights.
-    let lm_head_bad = SharedLmHead::from_buffer(
-        ctx.allocate::<u16>(DFLASH2_VOCAB_SIZE * DFLASH2_HIDDEN_SIZE)
-            .unwrap(),
-    );
-    let res_bad = Qwen4DFlash2Drafter::new_with_qsa_sidecar(
-        &ctx,
-        ctx.stream().unwrap(),
-        Blas::with_library(&ctx, blas_mock::library()).unwrap(),
-        k13,
-        DFlash2Weights::allocate_mock_with_qsa_sidecar(&ctx).unwrap(),
-        crate::qwen_dflash2::DFlash2LmHead::Bf16(lm_head_bad),
-        None,
-        TopkCudaBackend::load_with_spec(&ctx, &topk_dir.0, QwenModelSpec::QWEN4_35B_A3B).unwrap(),
-        None,
-        None,
-        Some((make_kv(), max_ctx)),
-        16,
-        slots,
-        slots,
-        64,
-        true,
-        false,
-        false,
-    );
-    assert!(res_bad.is_err());
-
-    // Valid 19-kernel QSA-sidecar drafter with min_ctx=16.
-    let lm_head = SharedLmHead::from_buffer(
-        ctx.allocate::<u16>(DFLASH2_VOCAB_SIZE * DFLASH2_HIDDEN_SIZE)
-            .unwrap(),
-    );
-    let mut drafter = Qwen4DFlash2Drafter::new_with_qsa_sidecar(
-        &ctx,
-        ctx.stream().unwrap(),
-        Blas::with_library(&ctx, blas_mock::library()).unwrap(),
-        k19,
-        DFlash2Weights::allocate_mock_with_qsa_sidecar(&ctx).unwrap(),
-        crate::qwen_dflash2::DFlash2LmHead::Bf16(lm_head),
-        None,
-        topk,
-        None,
-        None,
-        Some((make_kv(), max_ctx)),
-        16,
-        slots,
-        slots,
-        64,
-        true,
-        false,
-        false,
-    )
-    .unwrap();
+    // The 12-kernel pack lacks the sidecar kernels, the 18-kernel pack has them.
+    assert!(load(k12).is_err());
+    let mut drafter = load(k18).unwrap();
     assert!(drafter.has_qsa_sidecar());
-    assert_eq!(drafter.qsa_sidecar_min_ctx(), Some(16));
 
     // Sync QSA selection + final hidden tap rows on slot 0.
     let sel_buf = ctx

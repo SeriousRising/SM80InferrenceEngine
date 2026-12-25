@@ -7,7 +7,6 @@ use std::hash::{BuildHasher, Hasher};
 
 use serde_json::{Map, Value, json};
 
-use super::thinking::ReplyFormat;
 use super::tool_calls::ToolCall;
 use crate::executor::sample::{Sampling, TOP_K_MAX};
 
@@ -64,14 +63,13 @@ impl SamplingPolicy {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub role: String,
-    /// Plain text. Hy4 keeps content-part lists intact in `extra` for the template.
+    /// Plain text.
     pub content: String,
     /// The request had fields or content forms outside native text-only chat.
     pub native_fallback: bool,
     /// `tool_calls` (each call's `arguments` as an object, which is what
     /// the chat template iterates), `tool_call_id`, `name` and
-    /// `reasoning_content`, handed to the template as they are. Hy4 also reads
-    /// `reasoning`, `id` and structured text tool results.
+    /// `reasoning_content`, handed to the template as they are.
     pub extra: Map<String, Value>,
 }
 
@@ -80,16 +78,13 @@ impl Message {
     pub fn to_json(&self) -> Value {
         let mut message = self.extra.clone();
         message.insert("role".to_owned(), self.role.as_str().into());
-        message
-            .entry("content")
-            .or_insert_with(|| self.content.as_str().into());
+        message.insert("content".to_owned(), self.content.as_str().into());
         Value::Object(message)
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct ChatRequest {
-    pub model: String,
     pub messages: Vec<Message>,
     /// Declared function tools, as sent. Empty when the request has
     /// none or sets `tool_choice: "none"`; only a request with tools
@@ -97,7 +92,6 @@ pub struct ChatRequest {
     pub tools: Vec<Value>,
     pub max_tokens: usize,
     pub stream: bool,
-    pub return_token_ids: bool,
     pub include_usage: bool,
     /// The request's object with `enable_thinking` set to `thinking`
     /// and, when thinking, `reasoning_effort` set to the template's
@@ -264,11 +258,7 @@ fn positive_tokens(
 
 /// One assistant tool call as the chat template wants it: the call as
 /// sent, with `function.arguments` a mapping instead of JSON text.
-fn template_tool_call(
-    call: &Value,
-    message: usize,
-    format: ReplyFormat,
-) -> Result<Value, ApiError> {
+fn template_tool_call(call: &Value, message: usize) -> Result<Value, ApiError> {
     let bad =
         |what: String| ApiError::bad_request(format!("messages[{message}].tool_calls: {what}"));
     let function = call
@@ -298,9 +288,7 @@ fn template_tool_call(
     };
     let mut call = call.clone();
     call["function"]["arguments"] = arguments;
-    if format == ReplyFormat::Qwen {
-        call.sort_all_objects();
-    }
+    call.sort_all_objects();
     Ok(call)
 }
 
@@ -407,7 +395,6 @@ fn template_effort(obj: &Map<String, Value>) -> Option<&'static str> {
 
 fn request_template(
     obj: &Map<String, Value>,
-    format: ReplyFormat,
     default_thinking: bool,
 ) -> Result<(bool, Value), ApiError> {
     let mut kwargs = match obj.get("chat_template_kwargs") {
@@ -419,7 +406,6 @@ fn request_template(
             ));
         }
     };
-    let _ = format;
     let thinking = decide_thinking(obj, Some(&kwargs), default_thinking)?;
     kwargs["enable_thinking"] = thinking.into();
     if thinking {
@@ -442,8 +428,9 @@ fn request_template(
     Ok((thinking, kwargs))
 }
 
-/// Parses and validates one `POST /v1/chat/completions` body for Qwen
-/// (default [`ReplyFormat::Qwen`]).
+/// Parses and validates one `POST /v1/chat/completions` body.
+/// A request whose sampling fields the server cannot honour under `sampling` is a
+/// 400, never silently greedified (`request_sampling`).
 pub fn parse_chat_request(
     body: &[u8],
     served_model: &str,
@@ -452,54 +439,24 @@ pub fn parse_chat_request(
     sampling: SamplingPolicy,
     default_thinking: bool,
 ) -> Result<ChatRequest, ApiError> {
-    parse_chat_request_with_format(
-        body,
-        served_model,
-        default_max_tokens,
-        max_context,
-        sampling,
-        default_thinking,
-        ReplyFormat::Qwen,
-    )
-}
-
-/// Parses and validates one `POST /v1/chat/completions` body.
-/// A request whose sampling fields the server cannot honour under `sampling` is a
-/// 400, never silently greedified (`request_sampling`).
-pub fn parse_chat_request_with_format(
-    body: &[u8],
-    served_model: &str,
-    default_max_tokens: usize,
-    max_context: usize,
-    sampling: SamplingPolicy,
-    default_thinking: bool,
-    reply_format: ReplyFormat,
-) -> Result<ChatRequest, ApiError> {
     let mut value: Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))?;
-    // Hy4 renders JSON object keys in the caller's insertion order. Qwen's
-    // existing prompt contract used serde_json's sorted maps.
-    if reply_format == ReplyFormat::Qwen {
-        value.sort_all_objects();
-    }
+    // The prompt contract is sorted object keys, whatever order the client sent.
+    value.sort_all_objects();
     let obj = value
         .as_object()
         .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
 
-    let model = match obj.get("model") {
-        None | Some(Value::Null) => served_model.to_owned(),
-        Some(value) => {
-            let model = value
-                .as_str()
-                .ok_or_else(|| ApiError::bad_request("model must be a string"))?;
-            if model != served_model {
-                return Err(ApiError::bad_request(format!(
-                    "model {model:?} is not served here (served model: {served_model:?})"
-                )));
-            }
-            model.to_owned()
+    if let Some(value) = obj.get("model").filter(|value| !value.is_null()) {
+        let model = value
+            .as_str()
+            .ok_or_else(|| ApiError::bad_request("model must be a string"))?;
+        if model != served_model {
+            return Err(ApiError::bad_request(format!(
+                "model {model:?} is not served here (served model: {served_model:?})"
+            )));
         }
-    };
+    }
 
     let raw_messages = obj
         .get("messages")
@@ -523,8 +480,7 @@ pub fn parse_chat_request_with_format(
             None => return Err(ApiError::bad_request("each message needs content")),
             Some(content) => content_text(content)?,
         };
-        let extra_keys: &[&str] = &["tool_call_id", "name", "reasoning_content"];
-        for &key in extra_keys {
+        for key in ["tool_call_id", "name", "reasoning_content"] {
             match item.get(key) {
                 None | Some(Value::Null) => {}
                 Some(value @ Value::String(_)) => {
@@ -543,7 +499,7 @@ pub fn parse_chat_request_with_format(
             Some(Value::Array(calls)) => {
                 let calls = calls
                     .iter()
-                    .map(|call| template_tool_call(call, index, reply_format))
+                    .map(|call| template_tool_call(call, index))
                     .collect::<Result<Vec<_>, _>>()?;
                 extra.insert("tool_calls".to_owned(), Value::Array(calls));
             }
@@ -576,7 +532,7 @@ pub fn parse_chat_request_with_format(
             .as_bool()
             .ok_or_else(|| ApiError::bad_request("stream must be a boolean"))?,
     };
-    let (thinking, chat_template_kwargs) = request_template(obj, reply_format, default_thinking)?;
+    let (thinking, chat_template_kwargs) = request_template(obj, default_thinking)?;
     let thinking_budget = positive_tokens(obj, "thinking_budget", max_context)?;
     let thinking_answer_reserve = positive_tokens(obj, "thinking_answer_reserve", max_context)?;
 
@@ -616,7 +572,7 @@ pub fn parse_chat_request_with_format(
             })?,
     };
 
-    let sampling = request_sampling(obj, sampling, thinking, reply_format)?;
+    let sampling = request_sampling(obj, sampling, thinking)?;
     match obj.get("n") {
         None | Some(Value::Null) => {}
         Some(value) if value.as_u64() == Some(1) => {}
@@ -651,10 +607,7 @@ pub fn parse_chat_request_with_format(
         }
     };
 
-    let return_token_ids = false;
     Ok(ChatRequest {
-        return_token_ids,
-        model,
         messages,
         tools,
         max_tokens,
@@ -683,17 +636,16 @@ fn random_seed() -> u64 {
 /// its reply mode (`thinking`): `--temperature`, `--top-p`, `--top-k`
 /// (greedy when not given), or the model card's with
 /// `--model-card-sampling`.
-/// An omitted `top_k` inherits that default. For Hy4, -1 or 0 selects the
-/// entire vocabulary. Qwen caps positive values and off at [`TOP_K_MAX`].
+/// An omitted `top_k` inherits that default. Positive values and off
+/// (-1 or 0) are capped at [`TOP_K_MAX`].
 ///
-/// The resident Hy4 target applies reply penalties before greedy argmax.
-/// Qwen and serial greedy-only workers reject explicit sampling fields they
-/// would ignore. Positive temperature requires a worker that supports sampling.
+/// Greedy requests and serial greedy-only workers reject explicit sampling
+/// fields they would ignore. Positive temperature requires a worker that
+/// supports sampling.
 fn request_sampling(
     obj: &serde_json::Map<String, Value>,
     policy: SamplingPolicy,
     thinking: bool,
-    reply_format: ReplyFormat,
 ) -> Result<Sampling, ApiError> {
     const IGNORE: &str =
         "start sm80-serve with --allow-nongreedy-as-greedy to accept and ignore sampling fields";
@@ -723,7 +675,6 @@ fn request_sampling(
         |p| p > 0.0 && p <= 100.0,
         "above 0 and at most 100",
     )?;
-    let _ = reply_format;
     // vLLM/OpenAI conventions: -1 or 0 turns top-k off.
     let top_k = match obj.get("top_k").filter(|value| !value.is_null()) {
         None => None,
@@ -914,60 +865,6 @@ pub fn sse_event(value: &Value) -> String {
 
 pub fn sse_done() -> &'static str {
     "data: [DONE]\n\n"
-}
-
-/// Incremental detokenization over whole-prefix decodes.
-///
-/// The tokenizer decodes every generated id so far (`decode(ids)`,
-/// special tokens skipped). While a multi-byte UTF-8 character is split
-/// across tokens, that decode ends in U+FFFD; those trailing replacement
-/// characters are held back until a later token completes the character
-/// (or `finish` flushes them), so streamed deltas never contain a
-/// half-character and concatenating them reproduces the final decode.
-#[derive(Default)]
-pub struct PrefixDetokenizer {
-    emitted: String,
-}
-
-impl PrefixDetokenizer {
-    /// Returns the new text to stream for the latest whole-prefix decode.
-    pub fn push(&mut self, decoded: &str, finish: bool) -> String {
-        let ready: &str = if finish {
-            decoded
-        } else {
-            decoded.trim_end_matches('\u{fffd}')
-        };
-        if let Some(delta) = ready.strip_prefix(&self.emitted) {
-            let delta = delta.to_owned();
-            self.emitted = ready.to_owned();
-            return delta;
-        }
-        // Decodes are prefix-stable for byte-level BPE once the trailing
-        // partial character is held; if a decode ever rewrites emitted
-        // text, stream only what extends past the emitted length rather
-        // than re-sending (already delivered text cannot be retracted).
-        let common = self
-            .emitted
-            .chars()
-            .zip(ready.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a.len_utf8())
-            .sum::<usize>();
-        let from = common.max(self.emitted.len().min(ready.len()));
-        if from >= ready.len() {
-            return String::new();
-        }
-        let boundary = (from..=ready.len())
-            .find(|index| ready.is_char_boundary(*index))
-            .unwrap_or(ready.len());
-        let delta = ready[boundary..].to_owned();
-        self.emitted = ready.to_owned();
-        delta
-    }
-
-    pub fn emitted(&self) -> &str {
-        &self.emitted
-    }
 }
 
 #[cfg(test)]

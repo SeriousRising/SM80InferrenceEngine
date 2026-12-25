@@ -28,11 +28,11 @@ def tiny_attention(seed=3):
     c = TINY
     weight = lambda *shape: rng.standard_normal(shape, dtype=np.float32) * 0.3  # noqa: E731
     return QSAAttention(c, {
-        "qkv": weight(c.qkv_rows, c.hidden_size),
+        "qkv": weight(2 * (c.num_heads + c.num_kv_heads) * c.head_dim, c.hidden_size),
         "q_norm": weight(c.head_dim),
         "k_norm": weight(c.head_dim),
         "o_proj": weight(c.hidden_size, c.num_heads * c.head_dim),
-        "index_qk": weight(c.index_rows, c.hidden_size),
+        "index_qk": weight((c.index_heads + 1) * c.index_head_dim, c.hidden_size),
         "index_q_norm": weight(c.index_head_dim),
         "index_k_norm": weight(c.index_head_dim),
     })

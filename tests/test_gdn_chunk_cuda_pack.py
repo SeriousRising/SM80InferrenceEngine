@@ -5,11 +5,20 @@ from pathlib import Path
 
 import numpy as np
 
-from _cuda_pack_fixtures import assert_build_dispatch, dry_run, ptxas_output, assert_rejects_tampered_entry, write_fake_nvcc
+from _cuda_pack_fixtures import assert_build_dispatch, dry_run, kernel_source, ptxas_output, assert_rejects_tampered_entry, write_fake_nvcc
 
 from tools import build_kernels, gdn_chunk_cuda, test_gdn_chunk_cuda
 
-ROOT = Path(__file__).resolve().parents[1]
+KERNEL_NAMES = [
+    gdn_chunk_cuda.WY_PREP_KERNEL,
+    gdn_chunk_cuda.STATE_SCAN_KERNEL,
+    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_KERNEL,
+    gdn_chunk_cuda.STATE_SCAN_V4_KERNEL,
+    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V4_KERNEL,
+    gdn_chunk_cuda.WY_PREP_V5_KERNEL,
+    gdn_chunk_cuda.STATE_SCAN_V5_KERNEL,
+    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V5_KERNEL,
+]
 
 SAMPLE_PTXAS_OK = ptxas_output([
     ("gdn_chunk64_wy_prep_cuda", 76, 25360, 448),
@@ -25,22 +34,6 @@ SAMPLE_PTXAS_OK = ptxas_output([
 
 def _write_fake_nvcc(path: Path, ptxas_stderr: str = SAMPLE_PTXAS_OK) -> None:
     write_fake_nvcc(path, 'FAKE_SM80_CUBIN_GDN_CHUNK_CUDA', ptxas_stderr)
-
-
-def _swz_col_f32(r: int, c: int) -> int:
-    return c ^ (((r & 3) << 3) | (r & 4))
-
-
-def _swz32_bf16_c8(r: int, c8: int) -> int:
-    return c8 ^ ((r >> 1) & 3)
-
-
-def _swz64_bf16_c8(r: int, c8: int) -> int:
-    return c8 ^ (r & 7)
-
-
-def _swz128_bf16_c8(r: int, c8: int) -> int:
-    return c8 ^ (r & 7)
 
 
 def _to_bf16(x: np.ndarray) -> np.ndarray:
@@ -201,19 +194,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
             cubin_bytes = (out_dir / gdn_chunk_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
             self.assertEqual(len(manifest["kernels"]), 8)
-            self.assertEqual(
-                [k["name"] for k in manifest["kernels"]],
-                [
-                    gdn_chunk_cuda.WY_PREP_KERNEL,
-                    gdn_chunk_cuda.STATE_SCAN_KERNEL,
-                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_KERNEL,
-                    gdn_chunk_cuda.STATE_SCAN_V4_KERNEL,
-                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V4_KERNEL,
-                    gdn_chunk_cuda.WY_PREP_V5_KERNEL,
-                    gdn_chunk_cuda.STATE_SCAN_V5_KERNEL,
-                    gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-                ],
-            )
+            self.assertEqual([k["name"] for k in manifest["kernels"]], KERNEL_NAMES)
             self.assertEqual(
                 [k["grid"] for k in manifest["kernels"]],
                 [
@@ -310,19 +291,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
 
     def test_test_gdn_chunk_cuda_default_dry_run_writes_no_files(self):
         payload = dry_run(self, "test_gdn_chunk_cuda.py")
-        self.assertEqual(
-            payload["kernels"],
-            [
-                gdn_chunk_cuda.WY_PREP_KERNEL,
-                gdn_chunk_cuda.STATE_SCAN_KERNEL,
-                gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_KERNEL,
-                gdn_chunk_cuda.STATE_SCAN_V4_KERNEL,
-                gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V4_KERNEL,
-                gdn_chunk_cuda.WY_PREP_V5_KERNEL,
-                gdn_chunk_cuda.STATE_SCAN_V5_KERNEL,
-                gdn_chunk_cuda.CONV_PREPARE_BA_PREFILL_V5_KERNEL,
-            ],
-        )
+        self.assertEqual(payload["kernels"], KERNEL_NAMES)
         self.assertEqual(
             payload["single_seq_lengths"],
             [1, 17, 63, 64, 65, 128, 257, 1024, 2048],
@@ -343,7 +312,7 @@ class GdnChunkCudaPackTest(unittest.TestCase):
         assert_rejects_tampered_entry(self, gdn_chunk_cuda, 1)
 
     def test_cuda_source_contract(self):
-        src = gdn_chunk_cuda.SOURCE_FILE.read_text(encoding="utf-8")
+        src = kernel_source(gdn_chunk_cuda.SOURCE_FILE)
         self.assertNotIn("torch/", src)
         self.assertNotIn("ATen/", src)
         self.assertIn("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32", src)
@@ -367,84 +336,6 @@ class GdnChunkCudaPackTest(unittest.TestCase):
         # h0 and ht may alias: never __restrict__ them.
         self.assertNotIn("__restrict__ h0", src)
         self.assertNotIn("__restrict__ ht", src)
-
-    def test_xor_swizzle_zero_bank_conflicts_and_vector_alignment(self):
-        # 1. BF16 swizzles for widths 32, 64, 128
-        for width, swz_fn in (
-            (32, _swz32_bf16_c8),
-            (64, _swz64_bf16_c8),
-            (128, _swz128_bf16_c8),
-        ):
-            chunks_per_row = width // 8
-            for r in range(64):
-                mapped = [swz_fn(r, c8) for c8 in range(chunks_per_row)]
-                self.assertEqual(sorted(mapped), list(range(chunks_per_row)))
-            # ldmatrix.x4 A and B/trans: each of the 4 8x8 mats hits all 32 banks
-            for r0 in range(0, 64, 16):
-                for c0 in range(0, chunks_per_row, 2):
-                    for mat in range(4):
-                        banks_a = set()
-                        banks_b = set()
-                        for lr in range(8):
-                            ra = r0 + (mat & 1) * 8 + lr
-                            ca = swz_fn(ra, c0 + (mat >> 1))
-                            b0_a = (((ra * width + ca * 8) * 2) // 4) % 32
-                            for k in range(4):
-                                banks_a.add((b0_a + k) % 32)
-                            rb = r0 + (mat >> 1) * 8 + lr
-                            cb = swz_fn(rb, c0 + (mat & 1))
-                            b0_b = (((rb * width + cb * 8) * 2) // 4) % 32
-                            for k in range(4):
-                                banks_b.add((b0_b + k) % 32)
-                        self.assertEqual(len(banks_a), 32)
-                        self.assertEqual(len(banks_b), 32)
-            # bf16x2 MMA epilogue stores (32 lanes x 1 bank = 32 banks)
-            for r0 in range(0, 64, 8):
-                for c8 in range(chunks_per_row):
-                    banks = {
-                        (((r0 + (lane >> 2)) * width + swz_fn(r0 + (lane >> 2), c8) * 8 + (lane & 3) * 2) * 2 // 4)
-                        % 32
-                        for lane in range(32)
-                    }
-                    self.assertEqual(len(banks), 32)
-            # uint4 (128-bit) global-to-smem stores: 4 phases of 8 lanes x 4 banks = 32 banks
-            for base in range(0, 64 * chunks_per_row, 32):
-                for phase in range(4):
-                    banks = set()
-                    for sub in range(8):
-                        idx = base + phase * 8 + sub
-                        r = idx // chunks_per_row
-                        sc = swz_fn(r, idx % chunks_per_row)
-                        b0 = (((r * width + sc * 8) * 2) // 4) % 32
-                        for k in range(4):
-                            banks.add((b0 + k) % 32)
-                    self.assertEqual(len(banks), 32)
-
-        # 2. FP32 swizzles for widths 64 (T_inv) and 128 (H_tile)
-        for width in (64, 128):
-            for r in range(64):
-                mapped = [_swz_col_f32(r, c) for c in range(width)]
-                self.assertEqual(sorted(mapped), list(range(width)))
-                for c0 in range(0, width, 4):
-                    base = _swz_col_f32(r, c0)
-                    self.assertEqual(base % 4, 0)
-                    for k in range(4):
-                        self.assertEqual(_swz_col_f32(r, c0 + k), base + k)
-            # 2-phase float2 (LDS.64 / STS.64) on H[32, 128]
-            for r0 in range(0, 32, 8):
-                for c0 in range(0, width, 8):
-                    for phase in range(2):
-                        banks = set()
-                        for sub in range(16):
-                            lane = phase * 16 + sub
-                            r = r0 + (lane >> 2)
-                            c = c0 + (lane & 3) * 2
-                            sc = _swz_col_f32(r, c)
-                            self.assertEqual(_swz_col_f32(r, c + 1), sc + 1)
-                            b0 = (r * width + sc) % 32
-                            banks.add(b0)
-                            banks.add((b0 + 1) % 32)
-                        self.assertEqual(len(banks), 32)
 
     def test_chunk64_wy_bf16_math_parity_offline(self):
         rng = np.random.default_rng(2026)
@@ -490,92 +381,6 @@ class GdnChunkCudaPackTest(unittest.TestCase):
                 self.assertLessEqual(h_max, test_gdn_chunk_cuda.MAX_ABS_HT_TOL)
                 self.assertGreaterEqual(o_cos, test_gdn_chunk_cuda.MIN_COS_SIM_O)
                 self.assertGreaterEqual(h_cos, test_gdn_chunk_cuda.MIN_COS_SIM_HT)
-
-    def test_conv_prepare_ba_prefill_tile_and_state_math_offline(self):
-        """Verify warp-tiled (WARP_T=16, CTA_T=64) conv1d+final_state+prepare logic offline."""
-        rng = np.random.default_rng(20261128)
-        C = 64  # representative channel slice (subset of 10240)
-        for label, seq_lens, has_init in (
-            ("t1_chunk0", [1], False),
-            ("t1_chunk1_short", [1], True),
-            ("t2_chunk1_short", [2], True),
-            ("t3_chunk1", [3], True),
-            ("t17_cross_warp", [17], True),
-            ("t65_cross_tile", [65], True),
-            ("varlen_multi", [1, 2, 0, 16, 65], True),
-        ):
-            with self.subTest(case=label):
-                total = sum(seq_lens)
-                x = _to_bf16((rng.standard_normal((max(total, 1), C)) * 0.5).astype(np.float32))
-                w = _to_bf16((rng.standard_normal((C, 4)) * 0.5).astype(np.float32))
-                init_states = (
-                    _to_bf16((rng.standard_normal((len(seq_lens), C, 3)) * 0.5).astype(np.float32))
-                    if has_init
-                    else np.zeros((len(seq_lens), C, 3), dtype=np.float32)
-                )
-
-                # Reference: sequential gdn_conv_prefill + gdn_conv_final_state
-                ref_out = np.zeros((max(total, 1), C), dtype=np.float32)
-                ref_state = init_states.copy()
-                # Kernel model: warp-tiled (tile_idx * 64 + warp_id * 16), only local_start == 0
-                # reads/writes conv_state.
-                got_out = np.zeros((max(total, 1), C), dtype=np.float32)
-                got_state = init_states.copy()
-
-                bos = 0
-                for s_idx, L in enumerate(seq_lens):
-                    if L == 0:
-                        continue
-                    eos = bos + L
-                    # Reference
-                    padded = np.concatenate([init_states[s_idx].T, x[bos:eos]], axis=0)
-                    acc = (
-                        padded[0:L] * w[:, 0]
-                        + padded[1 : L + 1] * w[:, 1]
-                        + padded[2 : L + 2] * w[:, 2]
-                        + padded[3 : L + 3] * w[:, 3]
-                    )
-                    ref_out[bos:eos] = _to_bf16(acc / (1.0 + np.exp(-acc)))
-                    for c_col in range(3):
-                        pos = L - 3 + c_col
-                        if pos >= 0:
-                            ref_state[s_idx, :, c_col] = x[bos + pos]
-                        else:
-                            ref_state[s_idx, :, c_col] = init_states[s_idx, :, pos + 3]
-
-                    # Kernel warp-tiled model (order reversed across tiles to verify race-freedom!)
-                    n_tiles = (L + 63) // 64
-                    for tile_idx in reversed(range(n_tiles)):
-                        for warp_id in reversed(range(4)):
-                            local_start = tile_idx * 64 + warp_id * 16
-                            if local_start >= L:
-                                continue
-                            L_warp = min(16, L - local_start)
-                            t_warp = bos + local_start
-                            if local_start == 0:
-                                c0 = got_state[s_idx, :, 0].copy()
-                                c1 = got_state[s_idx, :, 1].copy()
-                                c2 = got_state[s_idx, :, 2].copy()
-                                pos0, pos1, pos2 = L - 3, L - 2, L - 1
-                                got_state[s_idx, :, 0] = (
-                                    x[bos + pos0] if pos0 >= 0 else (c1 if pos0 == -2 else c2)
-                                )
-                                got_state[s_idx, :, 1] = x[bos + pos1] if pos1 >= 0 else c2
-                                got_state[s_idx, :, 2] = x[bos + pos2]
-                            else:
-                                assert local_start >= 16 >= 3
-                                c0 = x[t_warp - 3].copy()
-                                c1 = x[t_warp - 2].copy()
-                                c2 = x[t_warp - 1].copy()
-                            for i in range(L_warp):
-                                c3 = x[t_warp + i]
-                                s = c0 * w[:, 0] + c1 * w[:, 1] + c2 * w[:, 2] + c3 * w[:, 3]
-                                c0, c1, c2 = c1, c2, c3
-                                got_out[t_warp + i] = _to_bf16(s / (1.0 + np.exp(-s)))
-                    bos = eos
-
-                np.testing.assert_array_equal(got_state, ref_state)
-                np.testing.assert_allclose(got_out, ref_out, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

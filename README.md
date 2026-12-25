@@ -8,7 +8,7 @@ A native **Rust + raw CUDA (SM80)** LLM inference engine and OpenAI-compatible H
 
 - **Zero Python on the GPU hot path:** `sm80-serve` (Rust) loads self-contained execution packages (`.qep`), drives CUDA Graphs + cuBLASLt + custom zero-spill SM80 CUDA kernels directly through the CUDA driver API, and manages continuous batching, prefix caching, pipeline parallelism (`PP=2`), data parallelism (`DP=2`), and speculative decoding.
 - **OpenAI-compatible Chat Completions API:** Exposes `POST /v1/chat/completions` (streaming SSE with `stream_options.include_usage` and non-streaming JSON), `GET /v1/models`, `GET /health`, and `POST /tokenize`, including tool calling (`tools`, `tool_choice: "auto" | "none"`), reasoning/thinking (`reasoning_content`, `reasoning_effort`, `reasoning_tokens`), and explicit `400` validation for unsupported parameters. See [docs/native-serve.md](docs/native-serve.md).
-- **100% mathematically lossless SM80 optimization stack:** Custom SM80 CUDA kernels compiled with `0 B` stack frames and `0 B` local spills across Marlin NVFP4/MXFP8 MoE, W8A16 dense projections, Gated DeltaNet (GDN) rank-1 delta replay + chunked prefill, QSA sparse attention, Hyper-Connections (HC), adaptive `M <= 8` MTP tree speculation (`Fork5` / single-graph linear), and DSpark speculative decoding.
+- **100% mathematically lossless SM80 optimization stack:** Custom SM80 CUDA kernels compiled with `0 B` stack frames and `0 B` local spills across Marlin NVFP4 MoE, W8A16 dense projections, Gated DeltaNet (GDN) rank-1 delta replay + chunked prefill, QSA sparse attention, Hyper-Connections (HC), adaptive `M <= 8` MTP tree speculation (`Fork5` / single-graph linear), and DSpark speculative decoding.
 
 ---
 
@@ -77,8 +77,8 @@ The numbers below come from interleaved or flanked hardware qualification runs. 
 
 ## Architecture & Repository Layout
 
-- `runtime/` — Native Rust engine (`sm80-serve`, `bend-policy-bench`), CUDA driver & cuBLASLt wrappers, continuous batching scheduler, fine-cut prefix cache, in-process BPE tokenizer & `ByteLevel` detokenizer, `PP=2`/`DP=2` coordination, and OpenAI HTTP server (`0` compiler warnings; archived offline tools such as `sm80-generate`, `sm80-frontend`, and `layer0-run` are preserved at commit `660fd5d7`).
-- `kernels/` — Raw SM80 CUDA (`.cu`/`.h`) and Triton kernels for Marlin NVFP4/MXFP8 MoE (`marlin_common/`), W8A16 dense GEMM, GDN recurrent/delta-replay/chunked prefill, QSA sparse attention, HC/PLE fusions, and router/top-k (Inkling-2-Mini / DSpark kernels are archived at `660fd5d7`).
+- `runtime/` — Native Rust engine (`sm80-serve`), CUDA driver & cuBLASLt wrappers, continuous batching scheduler, fine-cut prefix cache, in-process BPE tokenizer & `ByteLevel` detokenizer, `PP=2`/`DP=2` coordination, and OpenAI HTTP server (`0` compiler warnings; archived offline tools such as `sm80-generate`, `sm80-frontend`, and `layer0-run` are preserved at commit `660fd5d7`).
+- `kernels/` — Raw SM80 CUDA (`.cu`/`.h`) and Triton kernels for Marlin NVFP4 MoE (`marlin_common/`), W8A16 dense GEMM, GDN recurrent/delta-replay/chunked prefill, QSA sparse attention, HC/PLE fusions, and router/top-k (Inkling-2-Mini / DSpark kernels are archived at `660fd5d7`).
 - `tools/` — Execution-package exporter, SM80 kernel pack builders (`tools/build_kernels.py`), live GPU `--execute` parity harnesses, persistent tokenizer helper (`tools/tokenize_prompt.py`), and benchmarking scripts.
 - `experiments/bend/` — Formally verified admission & request-lifecycle policies in Bend/Lean.
 - `docs/` — [Architecture](docs/architecture.md), [Serving guide](docs/serving-best.md), [Native HTTP API](docs/native-serve.md), [MTP Tree Speculation RFC](docs/rfc-mtp-tree-spec.md), [Worker contract](docs/worker-contract.md), [Bend feasibility](docs/bend-feasibility.md), and [STATUS.md](STATUS.md) / [NEXT.md](NEXT.md).

@@ -3,17 +3,25 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
-
 from _cuda_pack_fixtures import assert_build_dispatch, dry_run, ptxas_output, assert_rejects_tampered_entry, write_fake_nvcc
 
-from tools import build_kernels, small_gemm_cuda, test_small_gemm_cuda
+from tools import build_kernels, small_gemm_cuda
 
 ROOT = Path(__file__).resolve().parents[1]
 
+KERNEL_NAMES = [
+    "bf16_gemm_tc_m8_n8_cuda",
+    "bf16_silu_mul_gemm_tc_m8_n8_cuda",
+    "bf16_silu_mul_gemm_tc_m8_n16_cuda",
+    "bf16_repack_b_tc_m8_cuda",
+    "bf16_gemm_tc_m8_n8_prepacked_cuda",
+    "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
+    "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
+    "bf16_gemm_tc_m8_small_n_sk_cuda",
+]
+
 SAMPLE_PTXAS_CLEAN = ptxas_output([
     ("bf16_gemm_tc_m8_n8_cuda", 44, 1152, 392),
-    ("bf16_gemm_tc_m8_n16_cuda", 56, 2560, 392),
     ("bf16_silu_mul_gemm_tc_m8_n8_cuda", 52, 1152, 400),
     ("bf16_silu_mul_gemm_tc_m8_n16_cuda", 60, 2560, 400),
     ("bf16_repack_b_tc_m8_cuda", 28, 0, 376),
@@ -22,55 +30,6 @@ SAMPLE_PTXAS_CLEAN = ptxas_output([
     ("bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda", 58, 2560, 400),
     ("bf16_gemm_tc_m8_small_n_sk_cuda", 54, 1156, 412),
 ])
-
-
-def _simulate_tc_m8_kernel(
-    a_bf16_f32: np.ndarray,
-    b_bf16_f32: np.ndarray,
-    *,
-    n_tile: int,
-    ldc: int,
-    sentinel: float = -7.5,
-) -> np.ndarray:
-    """Exact CPU simulation of `bf16_gemm_tc_m8_{n8,n16}_cuda` including
-    4 K-warp interleaved K=32 stepping, m16n8k16 fragment layout,
-    ((w0+w1)+(w2+w3)) FP32 reduction, and N-tail / strided ldc guards."""
-    m, k = a_bf16_f32.shape
-    n, k_b = b_bf16_f32.shape
-    assert k == k_b and 1 <= m <= 8 and n >= 8 and n % 8 == 0 and k >= 64 and k % 64 == 0
-    assert ldc >= n
-
-    a_q = test_small_gemm_cuda.f32_to_bf16_rn_np(a_bf16_f32)
-    b_q = test_small_gemm_cuda.f32_to_bf16_rn_np(b_bf16_f32)
-    out = np.full((m, ldc), np.float32(sentinel), dtype=np.float32)
-
-    chunks = k // 8
-    num_ctas = (n + n_tile - 1) // n_tile
-    for cta in range(num_ctas):
-        n0 = cta * n_tile
-        # 4 K-warps each accumulate their interleaved K=32 slices into s_reduce[w][r][c].
-        s_reduce = np.zeros((4, 8, n_tile), dtype=np.float32)
-        for warp in range(4):
-            warp_chunk_base = warp * 4
-            num_steps = (chunks - warp_chunk_base + 15) // 16 if chunks > warp_chunk_base else 0
-            for s in range(num_steps):
-                k0 = (warp_chunk_base + s * 16) * 8
-                # Two k=16 MMAs per K=32 step (k0..k0+16, then k0+16..k0+32).
-                for half in (0, 16):
-                    a_sub = a_q[:, k0 + half : k0 + half + 16]
-                    cols = min(n_tile, n - n0)
-                    b_sub = b_q[n0 : n0 + cols, k0 + half : k0 + half + 16]
-                    prod = (a_sub @ b_sub.T).astype(np.float32)
-                    s_reduce[warp, :m, :cols] = (s_reduce[warp, :m, :cols] + prod).astype(np.float32)
-
-        for r in range(m):
-            for c_local in range(n_tile):
-                col = n0 + c_local
-                if col < n:
-                    s01 = np.float32(s_reduce[0, r, c_local] + s_reduce[1, r, c_local])
-                    s23 = np.float32(s_reduce[2, r, c_local] + s_reduce[3, r, c_local])
-                    out[r, col] = test_small_gemm_cuda.f32_to_bf16_rn_np(np.float32(s01 + s23))
-    return out
 
 
 class SmallGemmCudaPackTest(unittest.TestCase):
@@ -90,21 +49,8 @@ class SmallGemmCudaPackTest(unittest.TestCase):
             )
             cubin_bytes = (out_dir / small_gemm_cuda.CUBIN_NAME).read_bytes()
             expected_sha = hashlib.sha256(cubin_bytes).hexdigest()
-            self.assertEqual(len(manifest["kernels"]), 9)
-            self.assertEqual(
-                [k["name"] for k in manifest["kernels"]],
-                [
-                    "bf16_gemm_tc_m8_n8_cuda",
-                    "bf16_gemm_tc_m8_n16_cuda",
-                    "bf16_silu_mul_gemm_tc_m8_n8_cuda",
-                    "bf16_silu_mul_gemm_tc_m8_n16_cuda",
-                    "bf16_repack_b_tc_m8_cuda",
-                    "bf16_gemm_tc_m8_n8_prepacked_cuda",
-                    "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
-                    "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
-                    "bf16_gemm_tc_m8_small_n_sk_cuda",
-                ],
-            )
+            self.assertEqual(len(manifest["kernels"]), 8)
+            self.assertEqual([k["name"] for k in manifest["kernels"]], KERNEL_NAMES)
             for kernel, (_name, expected_ntile, expected_grid, expected_stages, expected_args) in zip(
                 manifest["kernels"],
                 small_gemm_cuda.KERNEL_CONFIGS,
@@ -134,7 +80,7 @@ class SmallGemmCudaPackTest(unittest.TestCase):
 
             # Verify tools/build_kernels.py --set small_gemm_cuda dispatches cleanly.
             self.assertIn("small_gemm_cuda", build_kernels.KERNEL_SETS)
-            assert_build_dispatch(self, "small_gemm_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 9)
+            assert_build_dispatch(self, "small_gemm_cuda", tmp_path / "via_build_kernels", fake_nvcc, manifest, 8)
 
     def test_ptxas_verifier_rejects_spills_stack_and_oversized_smem(self):
         parsed = small_gemm_cuda.parse_ptxas_v(SAMPLE_PTXAS_CLEAN)
@@ -164,72 +110,13 @@ class SmallGemmCudaPackTest(unittest.TestCase):
 
     def test_default_dry_run_writes_no_files_and_covers_matrix(self):
         plan = dry_run(self, "test_small_gemm_cuda.py", "--bench")
-        self.assertEqual(
-            plan["kernels"],
-            [
-                "bf16_gemm_tc_m8_n8_cuda",
-                "bf16_gemm_tc_m8_n16_cuda",
-                "bf16_silu_mul_gemm_tc_m8_n8_cuda",
-                "bf16_silu_mul_gemm_tc_m8_n16_cuda",
-                "bf16_repack_b_tc_m8_cuda",
-                "bf16_gemm_tc_m8_n8_prepacked_cuda",
-                "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda",
-                "bf16_silu_mul_gemm_tc_m8_n16_prepacked_cuda",
-                "bf16_gemm_tc_m8_small_n_sk_cuda",
-            ],
-        )
+        self.assertEqual(plan["kernels"], KERNEL_NAMES)
         self.assertEqual(plan["m_values"], [1, 2, 3, 4, 5, 6, 7, 8])
         self.assertIn([1800, 2560], plan["shapes_nk"])
         self.assertIn([2560, 640, 1800], plan["silu_mul_shapes_nklda"])
         self.assertIn([1800, 2560], plan["bench_shapes_nk"])
         self.assertIn([2560, 640, 1800], plan["bench_silu_mul_shapes_nklda"])
         self.assertEqual(plan["bench_m_values"], [1, 5, 7, 8])
-
-    def test_cpu_simulation_matches_reference_across_n8_n16_tail_and_strided_ldc(self):
-        rng = np.random.default_rng(47)
-        for m, n, k, ldc in (
-            (1, 24, 64, 24),
-            (5, 24, 192, 32),
-            (7, 40, 256, 48),
-            (8, 24, 640, 24),
-        ):
-            a = rng.standard_normal((m, k)).astype(np.float32) * 0.5
-            b = rng.standard_normal((n, k)).astype(np.float32) * (k**-0.5)
-            ref = test_small_gemm_cuda.reference_bf16_gemm_np(a, b)
-            for n_tile in (8, 16):
-                sim = _simulate_tc_m8_kernel(a, b, n_tile=n_tile, ldc=ldc)
-                np.testing.assert_allclose(sim[:, :n], ref, atol=2e-2, rtol=1e-2)
-                if ldc > n:
-                    self.assertTrue(np.all(sim[:, n:] == np.float32(-7.5)))
-            sim_n8 = _simulate_tc_m8_kernel(a, b, n_tile=8, ldc=ldc)
-            sim_n16 = _simulate_tc_m8_kernel(a, b, n_tile=16, ldc=ldc)
-            np.testing.assert_array_equal(sim_n8, sim_n16)
-
-    def test_silu_mul_and_repack_b_cpu_references(self):
-        rng = np.random.default_rng(20261130)
-        # Fused silu_mul + shared_down reference matches 2-stage reference identically.
-        m, n, k = 5, 32, 64
-        gu = rng.standard_normal((m, 2 * k)).astype(np.float32) * 0.5
-        b = rng.standard_normal((n, k)).astype(np.float32) * (k**-0.5)
-        ref = test_small_gemm_cuda.reference_bf16_silu_mul_gemm_np(gu, b, k)
-        gu_q = test_small_gemm_cuda.f32_to_bf16_rn_np(gu)
-        hidden = test_small_gemm_cuda.f32_to_bf16_rn_np(
-            (gu_q[:, :k] / (np.float32(1.0) + np.exp(-gu_q[:, :k]).astype(np.float32)))
-            * gu_q[:, k:]
-        )
-        sim = _simulate_tc_m8_kernel(hidden, b, n_tile=8, ldc=n)
-        np.testing.assert_allclose(sim, ref, atol=2e-2, rtol=1e-2)
-
-        # Repack B is an exact size-preserving bijection across every [8, 32] tile.
-        probe = np.arange(16 * 64, dtype=np.uint16).reshape(16, 64)
-        repacked = test_small_gemm_cuda.reference_bf16_repack_b_tc_m8_np(probe)
-        self.assertEqual(repacked.shape, probe.shape)
-        self.assertEqual(repacked.nbytes, probe.nbytes)
-        np.testing.assert_array_equal(np.sort(repacked.ravel()), np.sort(probe.ravel()))
-        # Lane (g=0, t=0) of tile 0, kb 0 holds k={0,1, 8,9, 16,17, 24,25} of row 0.
-        self.assertEqual(repacked[0, :8].tolist(), [0, 1, 8, 9, 16, 17, 24, 25])
-        # Lane (g=0, t=1) holds k={2,3, 10,11, 18,19, 26,27} of row 0.
-        self.assertEqual(repacked[0, 8:16].tolist(), [2, 3, 10, 11, 18, 19, 26, 27])
 
     def test_source_file_uses_mma_m16n8k16_and_zero_global_locks(self):
         source = small_gemm_cuda.SOURCE_FILE.read_text(encoding="utf-8")

@@ -14,11 +14,8 @@ from reference_layer0 import (
     PLEReference,
     RangeRequestState,
     RequestState,
-    commit_range_state,
     dequantize_nvfp4,
-    run_decode_step,
     run_decode_step_range,
-    run_prefill_chunks,
 )
 
 
@@ -178,6 +175,33 @@ def make_range_state(layers, rng, ple):
     )
 
 
+def run_layer_step(layer, inputs, states):
+    """A step of one GDN layer alone, which reads no token ids and no n-gram context."""
+    return run_decode_step_range(
+        [DecoderLayer(0, layer)],
+        inputs,
+        [np.zeros(len(tokens), np.int64) for tokens in inputs],
+        [RangeRequestState([state], np.zeros(2, np.int64)) for state in states],
+    )[0]
+
+
+def state_after(outputs, tokens, state):
+    """One request's state after a step over `tokens`."""
+    return RangeRequestState(
+        layers=[
+            RequestState(
+                None if output.conv_states is None else output.conv_states[-1],
+                None if output.recurrent_states is None else output.recurrent_states[-1],
+                int(output.positions[-1]),
+                qsa_cache=output.qsa_cache,
+            )
+            for output in outputs
+        ],
+        ngram_context=np.concatenate([state.ngram_context, tokens])[-len(state.ngram_context) :],
+        ple_history=next(output.ple_conv_states[-1] for output in outputs if output.ple_conv_states is not None),
+    )
+
+
 class ReferenceRangeTests(unittest.TestCase):
     def setUp(self):
         self.ple = make_tiny_ple()
@@ -201,18 +225,6 @@ class ReferenceRangeTests(unittest.TestCase):
         ids = self.ple.ngram_ids(np.array([3, 7, 5, 9]), np.array([1, 2]))
         np.testing.assert_array_equal(ids, GOLDEN_NGRAM_IDS)
 
-    def test_single_layer_range_matches_layer0_step(self):
-        rng = np.random.default_rng(21)
-        state = make_state(self.layers[0].layer, rng)
-        tokens = rng.standard_normal((3, 4, 16), dtype=np.float32) * 0.3
-        expected = run_decode_step(self.layers[0].layer, [tokens], [state])[0]
-        actual = run_decode_step_range(
-            self.layers[:1], [tokens], [np.array([1, 2, 3])],
-            [RangeRequestState([state], np.array([0, 0]))],
-        )[0][0]
-        for name in vars(expected):
-            np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
-
     def test_speculative_tokens_match_sequential_decode_with_commit(self):
         rng = np.random.default_rng(22)
         initial = make_range_state(self.layers, rng, self.ple)
@@ -228,30 +240,9 @@ class ReferenceRangeTests(unittest.TestCase):
                 for name, value in vars(single[layer][0]).items():
                     if value is not None:
                         np.testing.assert_array_equal(getattr(together[layer][0], name)[position], value[0], name)
-            state = commit_range_state(self.layers, [output[0] for output in single], tokens[position:], state, 0)
+            state = state_after([output[0] for output in single], tokens[position : position + 1], state)
             state.layers[0].pending_block = initial.layers[0].pending_block
             state.layers[0].pending_injection = initial.layers[0].pending_injection
-
-    def test_rollback_matches_prefix_only_run(self):
-        rng = np.random.default_rng(23)
-        initial = make_range_state(self.layers, rng, self.ple)
-        streams = rng.standard_normal((5, 4, 16), dtype=np.float32) * 0.3
-        tokens = np.array([2, 4, 6, 8, 10], dtype=np.int64)
-        full = run_decode_step_range(self.layers, [streams], [tokens], [initial])
-        for accepted in range(5):
-            prefix = run_decode_step_range(
-                self.layers, [streams[: accepted + 1]], [tokens[: accepted + 1]], [initial]
-            )
-            committed = commit_range_state(self.layers, [layer[0] for layer in full], tokens, initial, accepted)
-            expected = commit_range_state(self.layers, [layer[0] for layer in prefix], tokens, initial, accepted)
-            np.testing.assert_array_equal(committed.ple_history, expected.ple_history)
-            np.testing.assert_array_equal(
-                committed.ngram_context, np.concatenate([initial.ngram_context, tokens[: accepted + 1]])[-2:]
-            )
-            for actual, wanted in zip(committed.layers, expected.layers):
-                np.testing.assert_array_equal(actual.conv_history, wanted.conv_history)
-                np.testing.assert_array_equal(actual.recurrent, wanted.recurrent)
-                self.assertEqual(actual.position, wanted.position)
 
     def test_ple_changes_only_the_ple_layer_inputs(self):
         rng = np.random.default_rng(24)
@@ -315,24 +306,9 @@ class ReferenceRangeQSATests(unittest.TestCase):
                 for name, value in vars(single[layer][0]).items():
                     if isinstance(value, np.ndarray):
                         np.testing.assert_array_equal(getattr(together[layer][0], name)[position], value[0], name)
-            state = commit_range_state(self.layers, [output[0] for output in single], self.tokens[position:], state, 0)
+            state = state_after([output[0] for output in single], self.tokens[position : position + 1], state)
             state.layers[0].pending_block = self.initial.layers[0].pending_block
             state.layers[0].pending_injection = self.initial.layers[0].pending_injection
-
-    def test_rollback_then_next_token_matches_prefix_only_run(self):
-        full = run_decode_step_range(self.layers, [self.streams], [self.tokens], [self.initial])
-        following = self.streams[:1] * 0.5
-        for accepted in range(4):
-            prefix = run_decode_step_range(
-                self.layers, [self.streams[: accepted + 1]], [self.tokens[: accepted + 1]], [self.initial]
-            )
-            after = []
-            for outputs in (full, prefix):
-                state = commit_range_state(self.layers, [layer[0] for layer in outputs], self.tokens, self.initial, accepted)
-                next_step = run_decode_step_range(self.layers, [following], [self.tokens[:1]], [state])
-                after.append(next_step[3][0])
-            for name in ("streams", "attn_gated", "selected", "positions"):
-                np.testing.assert_array_equal(getattr(after[0], name), getattr(after[1], name), name)
 
 
 class ReferenceLayer0Tests(unittest.TestCase):
@@ -356,92 +332,19 @@ class ReferenceLayer0Tests(unittest.TestCase):
         self.assertEqual(logits[0], 1.0)
         self.assertEqual(logits[1], 1.0)
 
-    def test_router_teacher_force_uses_an_allowed_captured_tie_set(self):
-        layer = make_tiny_layer()
-        layer.tensors["router"].fill(0.0)
-        rng = np.random.default_rng(10)
-        state = make_state(layer, rng)
-        tokens = rng.standard_normal(
-            (1, layer.config.hc_count, layer.config.hidden_size), dtype=np.float32
-        )
-        natural = run_decode_step(layer, [tokens], [state])[0]
-        forced_ids = np.array([[2, 1]], dtype=np.int32)
-        forced = run_decode_step(
-            layer, [tokens], [state], [forced_ids], [np.zeros((1, 6), dtype=np.float32)]
-        )[0]
-        self.assert_array_equal(natural.router_indices[0], [0, 1])
-        self.assert_array_equal(forced.router_indices, forced_ids)
-        self.assertFalse(np.array_equal(natural.pending_block, forced.pending_block))
-        rejected = run_decode_step(
-            layer,
-            [tokens],
-            [state],
-            [forced_ids],
-            [np.array([[3.0, 3.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)],
-        )[0]
-        self.assert_array_equal(rejected.router_indices, natural.router_indices)
-
-    def test_speculative_tokens_match_sequential_decode(self):
-        layer = make_tiny_layer()
-        rng = np.random.default_rng(11)
-        initial = make_state(layer, rng)
-        tokens = rng.standard_normal((5, layer.config.hc_count, layer.config.hidden_size), dtype=np.float32) * 0.3
-        together = run_decode_step(layer, [tokens], [initial])[0]
-        state = initial
-        separate = []
-        for token in tokens:
-            output = run_decode_step(layer, [token[None]], [state])[0]
-            separate.append(output)
-            final = output.final_state()
-            state = RequestState(
-                final.conv_history,
-                final.recurrent,
-                final.position,
-                initial.pending_block,
-                initial.pending_injection,
-            )
-        for name in vars(together):
-            self.assert_array_equal(getattr(together, name), np.concatenate([getattr(item, name) for item in separate]))
-
     def test_rollback_matches_prefix_only_run(self):
         layer = make_tiny_layer()
         rng = np.random.default_rng(12)
         initial = make_state(layer, rng)
         tokens = rng.standard_normal((5, layer.config.hc_count, layer.config.hidden_size), dtype=np.float32) * 0.3
-        full = run_decode_step(layer, [tokens], [initial])[0]
+        full = run_layer_step(layer, [tokens], [initial])[0]
         for accepted in range(5):
             with self.subTest(accepted=accepted):
-                prefix = run_decode_step(layer, [tokens[: accepted + 1]], [initial])[0]
+                prefix = run_layer_step(layer, [tokens[: accepted + 1]], [initial])[0]
                 for name in ("streams", "pending_block", "pending_injection", "router_indices", "router_weights"):
                     self.assert_array_equal(getattr(full, name)[: accepted + 1], getattr(prefix, name))
                 self.assert_array_equal(full.conv_states[accepted], prefix.conv_states[-1])
                 self.assert_array_equal(full.recurrent_states[accepted], prefix.recurrent_states[-1])
-                rollback = full.rollback_state(accepted)
-                final = prefix.final_state()
-                for name in vars(rollback):
-                    self.assert_array_equal(getattr(rollback, name), getattr(final, name))
-
-    def test_prefill_chunks_thread_state_like_sequential_decode(self):
-        layer = make_tiny_layer()
-        rng = np.random.default_rng(14)
-        initial = make_state(layer, rng)
-        tokens = rng.standard_normal((9, layer.config.hc_count, layer.config.hidden_size), dtype=np.float32) * 0.3
-        chunks = run_prefill_chunks(layer, [tokens[:4], tokens[4:]], initial)
-        self.assertEqual([len(chunk.positions) for chunk in chunks], [4, 5])
-        self.assertEqual(int(chunks[1].positions[0]), int(chunks[0].positions[-1]) + 1)
-        state, separate = initial, []
-        for token in tokens:
-            output = run_decode_step(layer, [token[None]], [state])[0]
-            separate.append(output)
-            final = output.final_state()
-            state = RequestState(final.conv_history, final.recurrent, final.position,
-                                 initial.pending_block, initial.pending_injection)
-        joined = [chunks[0]] + [chunks[1]]
-        for name in vars(separate[0]):
-            self.assert_array_equal(
-                np.concatenate([getattr(chunk, name) for chunk in joined]),
-                np.concatenate([getattr(item, name) for item in separate]),
-            )
 
     def test_batch_independence(self):
         layer = make_tiny_layer()
@@ -451,9 +354,9 @@ class ReferenceLayer0Tests(unittest.TestCase):
             rng.standard_normal((length, layer.config.hc_count, layer.config.hidden_size), dtype=np.float32) * 0.3
             for length in (1, 3, 5)
         ]
-        batch = run_decode_step(layer, inputs, states)
+        batch = run_layer_step(layer, inputs, states)
         for index in range(3):
-            single = run_decode_step(layer, [inputs[index]], [states[index]])[0]
+            single = run_layer_step(layer, [inputs[index]], [states[index]])[0]
             self.assert_output_equal(batch[index], single)
 
     def test_nvfp4_hand_computed_example(self):

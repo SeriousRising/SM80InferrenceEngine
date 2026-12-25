@@ -3,67 +3,19 @@ use std::path::Path;
 
 use crate::cuda::{Context, DeviceBuffer, Function, KernelArg, LaunchConfig, Stream};
 
-use super::manifest::{KernelManifest, KernelSpec};
+use super::cuda_pack::{
+    has_arguments, launch_with, load_function, load_functions, read_manifest, require_kernels,
+};
+use super::manifest::{KernelManifest, KernelSpec, verify_cubins};
+use super::marlin_fast::{
+    MarlinFastBackend, PROCESS_SCALES_INTERLEAVED_KERNEL, REPACK_INTERLEAVED_KERNEL,
+};
 use super::{ExecutorError, MoeAlign, QwenModelSpec, TensorBuffer};
 
-#[cfg(test)]
-pub(crate) const EXPERTS: usize = 512;
 pub(crate) const MAX_PAIRS: usize = 800;
-#[cfg(test)]
-pub(crate) const MAX_TOKENS_PADDED: usize = MAX_PAIRS + EXPERTS * 7;
-#[cfg(test)]
-pub(crate) const MAX_M_BLOCKS: usize = MAX_TOKENS_PADDED / 8;
 pub(crate) const ALIGN_CHUNK256_KERNEL: &str = "marlin_moe_align8_chunk256";
 pub(crate) use super::manifest::DUAL_W13_GLOBAL_SCALE_KEY;
-#[cfg(test)]
-pub(crate) const REPACK_PEAK_BYTES: usize = 1_415_577_600;
 
-#[cfg(test)]
-pub(crate) const fn max_pairs_for(max_flat_rows: usize) -> usize {
-    max_flat_rows * 10
-}
-
-#[cfg(test)]
-pub(crate) const fn max_tokens_padded_for_block(max_flat_rows: usize, block_size: usize) -> usize {
-    max_pairs_for(max_flat_rows) + EXPERTS * (block_size - 1)
-}
-
-#[cfg(test)]
-pub(crate) const fn max_m_blocks_for_block(max_flat_rows: usize, block_size: usize) -> usize {
-    max_tokens_padded_for_block(max_flat_rows, block_size) / block_size
-}
-
-#[cfg(test)]
-pub(crate) const fn max_tokens_padded_for(max_flat_rows: usize) -> usize {
-    max_tokens_padded_for_block(max_flat_rows, 8)
-}
-
-#[cfg(test)]
-pub(crate) const fn max_m_blocks_for(max_flat_rows: usize) -> usize {
-    max_m_blocks_for_block(max_flat_rows, 8)
-}
-/// Extra resident bytes per layer when the hybrid backend keeps the
-/// ModelOpt originals next to the repacked copies: repacked weights and
-/// scales are byte-identical in size to the originals (together
-/// `REPACK_PEAK_BYTES`), plus one FP32 global-scale vector per projection
-/// (`2 * EXPERTS * 4` on legacy single-scale packs, `4 * EXPERTS * 4` on
-/// dual-scale `[E, 2]` packs).
-#[cfg(test)]
-pub(crate) const HYBRID_LAYER_EXTRA_BYTES: usize = REPACK_PEAK_BYTES + 2 * EXPERTS * 4;
-
-#[cfg(test)]
-pub(crate) const fn hybrid_layer_extra_bytes(dual_w13_global_scale: bool) -> usize {
-    HYBRID_LAYER_EXTRA_BYTES
-        + if dual_w13_global_scale {
-            2 * EXPERTS * 4
-        } else {
-            0
-        }
-}
-
-pub(crate) fn parse_dual_w13_global_scale(spec: &KernelSpec) -> Result<bool, ExecutorError> {
-    spec.dual_w13_global_scale()
-}
 /// Suffix of the repacked tensor names in hybrid mode, where the bare
 /// package names keep the ModelOpt originals for the Triton path.
 pub(crate) const HYBRID_SUFFIX: &str = ".marlin";
@@ -84,6 +36,49 @@ const PREPROCESS_NAMES: [&str; 6] = [
     "marlin_moe_align8",
 ];
 
+/// Arguments of every NVFP4 MoE GEMM: the engine passes the same list to a [`MarlinLaunch`]
+/// of this backend and of `marlin_fast`.
+pub(super) const GEMM_ARGS: &[(&str, &str)] = &[
+    ("A", "*bf16"),
+    ("B", "*u8"),
+    ("C", "*bf16"),
+    ("C_tmp", "*fp32"),
+    ("b_bias", "*bf16"),
+    ("a_scales", "*fp32"),
+    ("scales", "*u8"),
+    ("global_scale", "*fp32"),
+    ("zp", "*u8"),
+    ("sorted_token_ids", "*i32"),
+    ("expert_ids", "*i32"),
+    ("num_tokens_past_padded", "*i32"),
+    ("topk_weights", "*fp32"),
+    ("top_k", "i32"),
+    ("mul_topk_weights", "i32"),
+    ("prob_m", "i32"),
+    ("prob_n", "i32"),
+    ("prob_k", "i32"),
+    ("locks", "*i32"),
+    ("has_bias", "i32"),
+    ("use_atomic_add", "i32"),
+    ("use_fp32_reduce", "i32"),
+];
+/// `marlin_fast` has an interleaved version of the next two kernels with the same arguments.
+pub(super) const REPACK_ARGS: &[(&str, &str)] = &[
+    ("input", "*u8"),
+    ("output", "*u8"),
+    ("size_k", "i32"),
+    ("size_n", "i32"),
+    ("input_expert_stride", "i32"),
+    ("output_expert_stride", "i32"),
+];
+pub(super) const PROCESS_SCALES_ARGS: &[(&str, &str)] = &[
+    ("input", "*u8"),
+    ("output", "*u8"),
+    ("max_scaled", "*u32"),
+    ("groups", "i32"),
+    ("size_n", "i32"),
+];
+
 struct GemmConfig {
     spec: KernelSpec,
     registers: i32,
@@ -91,17 +86,10 @@ struct GemmConfig {
 
 pub(crate) struct MarlinBackend<'ctx> {
     model: QwenModelSpec,
-    context: &'ctx Context,
     gemms: Vec<GemmConfig>,
-    preprocess_specs: HashMap<String, KernelSpec>,
-    functions: HashMap<String, Function<'ctx>>,
-    sms: i32,
     max_shared: i32,
     max_flat_rows: usize,
-    dual_w13_global_scale: bool,
-    locks: DeviceBuffer<'ctx, i32>,
-    c_tmp: DeviceBuffer<'ctx, f32>,
-    scale_max: DeviceBuffer<'ctx, u32>,
+    repacker: MarlinNvfp4Repacker<'ctx>,
     gate_up: Option<DeviceBuffer<'ctx, u16>>,
 }
 
@@ -112,28 +100,24 @@ pub(crate) struct MarlinLaunch<'a, 'ctx> {
     pub shared_memory: u32,
 }
 
+impl<'a, 'ctx> MarlinLaunch<'a, 'ctx> {
+    /// Launches with exactly the shared memory `spec` was validated for, which leaves the rest of
+    /// the SM to L1 cache and to further resident CTAs.
+    pub(super) fn exact(
+        functions: &'a HashMap<String, Function<'ctx>>,
+        spec: &'a KernelSpec,
+        grid: u32,
+    ) -> Self {
+        Self {
+            spec,
+            function: &functions[&spec.name],
+            grid,
+            shared_memory: spec.shared_memory_bytes,
+        }
+    }
+}
+
 impl<'ctx> MarlinBackend<'ctx> {
-    #[cfg(test)]
-    pub fn device_bytes(sms: i32, max_flat_rows: usize, max_block_size: u32) -> usize {
-        Self::device_bytes_for(sms, max_flat_rows, max_block_size, false)
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn device_bytes_for(
-        sms: i32,
-        max_flat_rows: usize,
-        max_block_size: u32,
-        fused_swiglu: bool,
-    ) -> usize {
-        Self::device_bytes_for_model(
-            QwenModelSpec::QWEN38_FLASH_NEXT,
-            sms,
-            max_flat_rows,
-            max_block_size,
-            fused_swiglu,
-        )
-    }
-
     pub fn device_bytes_for_model(
         model: QwenModelSpec,
         sms: i32,
@@ -142,7 +126,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         fused_swiglu: bool,
     ) -> usize {
         let locks = sms as usize * 4 * 4;
-        let c_tmp = c_tmp_elements_for(
+        let c_tmp = c_tmp_elements(
             model,
             sms,
             model.marlin_max_tokens_padded(max_flat_rows, max_block_size as usize),
@@ -167,41 +151,23 @@ impl<'ctx> MarlinBackend<'ctx> {
         fused_swiglu: bool,
         model: QwenModelSpec,
     ) -> Result<Self, ExecutorError> {
-        let path = directory.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let manifest = KernelManifest::parse_any(&text)?;
-        manifest.validate_device(&ctx.device_info())?;
+        let manifest = read_manifest(ctx, directory)?;
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
             validate_abi(&spec, &model)?;
             specs.insert(spec.name.clone(), spec);
         }
-        for name in GEMM_NAMES.iter().chain(&PREPROCESS_NAMES) {
-            if !specs.contains_key(*name) {
-                return Err(ExecutorError::Manifest(format!(
-                    "Marlin kernel set is missing {name}"
-                )));
-            }
-        }
+        require_kernels(&specs, "Marlin", &GEMM_NAMES)?;
+        require_kernels(&specs, "Marlin", &PREPROCESS_NAMES)?;
         if align == MoeAlign::Warp && !specs.contains_key(align.kernel()) {
             return Err(ExecutorError::Manifest(
                 "--moe-align warp needs a rebuilt marlin_moe kernel set".to_owned(),
             ));
         }
-        let optional = usize::from(specs.contains_key("marlin_moe_align8_warp"))
-            + usize::from(specs.contains_key(ALIGN_CHUNK256_KERNEL));
-        if specs.len() != GEMM_NAMES.len() + PREPROCESS_NAMES.len() + optional {
-            return Err(ExecutorError::Manifest(
-                "Marlin kernel set has unexpected entries".to_owned(),
-            ));
-        }
         let dual_w13_global_scale =
-            parse_dual_w13_global_scale(&specs["marlin_nvfp4_process_global_scales"])?;
+            specs["marlin_nvfp4_process_global_scales"].dual_w13_global_scale()?;
         for name in GEMM_NAMES {
-            if parse_dual_w13_global_scale(&specs[name])? != dual_w13_global_scale {
+            if specs[name].dual_w13_global_scale()? != dual_w13_global_scale {
                 return Err(ExecutorError::Manifest(format!(
                     "Marlin kernel {name} disagrees with marlin_nvfp4_process_global_scales on {DUAL_W13_GLOBAL_SCALE_KEY}"
                 )));
@@ -216,13 +182,10 @@ impl<'ctx> MarlinBackend<'ctx> {
             ));
         }
         let mut functions = HashMap::new();
-        let images = super::manifest::verify_cubins(directory, specs.values())?;
+        let images = verify_cubins(directory, specs.values())?;
         let mut modules = HashMap::new();
         for spec in specs.values() {
-            if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
-            }
-            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
+            let function = load_function(ctx, &images, &mut modules, spec)?;
             if GEMM_NAMES.contains(&spec.name.as_str()) {
                 function.set_max_dynamic_shared_memory(max_shared as u32)?;
             }
@@ -246,30 +209,33 @@ impl<'ctx> MarlinBackend<'ctx> {
             .collect();
         let backend = Self {
             model,
-            context: ctx,
             gemms,
-            preprocess_specs,
-            functions,
-            sms,
             max_shared,
             max_flat_rows,
-            dual_w13_global_scale,
-            locks: ctx.allocate(sms as usize * 4)?,
-            c_tmp: ctx.allocate(c_tmp_elements_for(
-                model,
+            repacker: MarlinNvfp4Repacker {
+                context: ctx,
+                preprocess_specs,
+                functions,
                 sms,
-                model.marlin_max_tokens_padded(max_flat_rows, max_block_size as usize),
-                max_block_size,
-            ))?,
-            scale_max: ctx.allocate(1)?,
+                dual_w13_global_scale,
+                locks: ctx.allocate(sms as usize * 4)?,
+                c_tmp: ctx.allocate(c_tmp_elements(
+                    model,
+                    sms,
+                    model.marlin_max_tokens_padded(max_flat_rows, max_block_size as usize),
+                    max_block_size,
+                ))?,
+                scale_max: ctx.allocate(1)?,
+            },
             gate_up: if fused_swiglu {
                 None
             } else {
                 Some(ctx.allocate(model.marlin_max_pairs(max_flat_rows) * model.moe_gate_up_n())?)
             },
         };
-        backend.launch_zero(stream, &backend.locks)?;
-        backend.launch_zero(stream, &backend.scale_max)?;
+        let repacker = &backend.repacker;
+        repacker.launch_zero(stream, &repacker.locks)?;
+        repacker.launch_zero(stream, &repacker.scale_max)?;
         stream.synchronize()?;
         Ok(backend)
     }
@@ -281,6 +247,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         prob_k: u32,
         top_k: u32,
     ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        let sms = self.repacker.sms as u32;
         let mut best: Option<MarlinLaunch<'_, 'ctx>> = None;
         let mut best_count = 0;
         for config in &self.gemms {
@@ -296,8 +263,8 @@ impl<'ctx> MarlinBackend<'ctx> {
                 .min(self.max_shared as u32 / (cache + 1536))
                 .clamp(1, 4);
             let work = prob_n / thread_n * prob_m * top_k * 4;
-            if work < self.sms as u32 * allow {
-                allow = (work / self.sms as u32).max(1);
+            if work < sms * allow {
+                allow = (work / sms).max(1);
             }
             if allow > best_count {
                 let shared = if allow > 1 {
@@ -311,8 +278,8 @@ impl<'ctx> MarlinBackend<'ctx> {
                 best_count = allow;
                 best = Some(MarlinLaunch {
                     spec: &config.spec,
-                    function: &self.functions[&config.spec.name],
-                    grid: self.sms as u32 * allow,
+                    function: &self.repacker.functions[&config.spec.name],
+                    grid: sms * allow,
                     shared_memory: shared,
                 });
             }
@@ -333,11 +300,13 @@ impl<'ctx> MarlinBackend<'ctx> {
     }
 
     pub fn has_align_chunk256(&self) -> bool {
-        self.preprocess_specs.contains_key(ALIGN_CHUNK256_KERNEL)
+        self.repacker
+            .preprocess_specs
+            .contains_key(ALIGN_CHUNK256_KERNEL)
     }
 
     pub fn has_dual_w13_global_scale(&self) -> bool {
-        self.dual_w13_global_scale
+        self.repacker.dual_w13_global_scale
     }
 
     pub fn peek_dual_w13_global_scale(directory: &Path) -> bool {
@@ -351,7 +320,7 @@ impl<'ctx> MarlinBackend<'ctx> {
             .kernels
             .iter()
             .find(|spec| spec.name == "marlin_nvfp4_process_global_scales")
-            .and_then(|spec| parse_dual_w13_global_scale(spec).ok())
+            .and_then(|spec| spec.dual_w13_global_scale().ok())
             .unwrap_or(false)
     }
 
@@ -366,7 +335,7 @@ impl<'ctx> MarlinBackend<'ctx> {
                 && super::MAX_FLAT_ROWS * 10 <= MAX_PAIRS
                 && MAX_PAIRS <= 800
         );
-        self.launch_preprocess(
+        self.repacker.launch_preprocess(
             stream,
             align.kernel(),
             LaunchConfig::one_dimensional(1, 256),
@@ -384,7 +353,7 @@ impl<'ctx> MarlinBackend<'ctx> {
                 "Marlin kernel set is missing {ALIGN_CHUNK256_KERNEL}; rebuild marlin_moe or router_cuda for max_step_tokens > 80"
             )));
         }
-        self.launch_preprocess(
+        self.repacker.launch_preprocess(
             stream,
             ALIGN_CHUNK256_KERNEL,
             LaunchConfig::one_dimensional(1, 256),
@@ -397,11 +366,11 @@ impl<'ctx> MarlinBackend<'ctx> {
     }
 
     pub fn c_tmp_buffer(&self) -> &DeviceBuffer<'ctx, f32> {
-        &self.c_tmp
+        &self.repacker.c_tmp
     }
 
     pub fn locks_buffer(&self) -> &DeviceBuffer<'ctx, i32> {
-        &self.locks
+        &self.repacker.locks
     }
 
     /// Repacks one layer's expert projections. With `keep_original` the
@@ -417,7 +386,7 @@ impl<'ctx> MarlinBackend<'ctx> {
         tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
         layer: u32,
         keep_original: bool,
-        interleaved_w13: Option<&super::marlin_fast::MarlinFastBackend<'ctx>>,
+        interleaved_w13: Option<&MarlinFastBackend<'ctx>>,
     ) -> Result<(), ExecutorError> {
         for projection in [Projection::GateUp, Projection::Down] {
             let prefix = format!("layers.{layer}.mlp.experts.{}", projection.name());
@@ -428,100 +397,26 @@ impl<'ctx> MarlinBackend<'ctx> {
             let scales = share_u8(tensors, &scale_name)?;
             let globals = share_f32(tensors, &global_name)?;
             let (size_n, size_k) = projection.shape(self.model);
-            let groups = size_k / 16;
-            let weight_out = self.context.allocate(weight.len())?;
-            let scales_out = self.context.allocate(scales.len())?;
+            let context = self.repacker.context;
+            let weight_out = context.allocate(weight.len())?;
+            let scales_out = context.allocate(scales.len())?;
             let experts = self.model.experts;
-            let global_elements = if self.dual_w13_global_scale {
-                2 * experts
-            } else {
-                experts
-            };
-            let globals_out = self.context.allocate(global_elements)?;
-            let weight_words = size_n * size_k / 8;
-            let fast_interleaved = match projection {
+            let globals_out = context.allocate(experts * self.repacker.globals_per_expert())?;
+            let interleaved = match projection {
                 Projection::GateUp => interleaved_w13,
                 Projection::Down => None,
             };
 
-            if let Some(fast) = fast_interleaved {
-                fast.launch_repack_nvfp4_interleaved(
-                    stream,
-                    self.sms,
-                    experts,
-                    &weight,
-                    &weight_out,
-                    size_k,
-                    size_n,
-                    weight_words,
-                )?;
-            } else {
-                self.launch_preprocess(
-                    stream,
-                    "marlin_repack_nvfp4",
-                    LaunchConfig::new([self.sms as u32, experts as u32, 1], [256, 1, 1], 4096),
-                    &[
-                        weight.as_arg(),
-                        weight_out.as_arg(),
-                        (size_k as i32).into(),
-                        (size_n as i32).into(),
-                        (weight_words as i32).into(),
-                        (weight_words as i32).into(),
-                    ],
-                )?;
-            }
-            self.launch_zero(stream, &self.scale_max)?;
-            self.launch_preprocess(
+            self.repacker.repack(
                 stream,
-                "marlin_nvfp4_scale_reduce",
-                LaunchConfig::one_dimensional(scales.len().div_ceil(256) as u32, 256),
-                &[
-                    scales.as_arg(),
-                    self.scale_max.as_arg(),
-                    (scales.len() as i32).into(),
-                ],
+                interleaved,
+                experts,
+                (size_n, size_k),
+                (&weight, &weight_out),
+                (&scales, &scales_out),
+                (&globals, &globals_out),
+                projection.global_stride(),
             )?;
-            if let Some(fast) = fast_interleaved {
-                fast.launch_process_scales_interleaved(
-                    stream,
-                    experts,
-                    &scales,
-                    &scales_out,
-                    &self.scale_max,
-                    groups,
-                    size_n,
-                )?;
-            } else {
-                self.launch_preprocess(
-                    stream,
-                    "marlin_nvfp4_process_scales",
-                    LaunchConfig::new(
-                        [(groups * size_n).div_ceil(256) as u32, experts as u32, 1],
-                        [256, 1, 1],
-                        0,
-                    ),
-                    &[
-                        scales.as_arg(),
-                        scales_out.as_arg(),
-                        self.scale_max.as_arg(),
-                        (groups as i32).into(),
-                        (size_n as i32).into(),
-                    ],
-                )?;
-            }
-            self.launch_preprocess(
-                stream,
-                "marlin_nvfp4_process_global_scales",
-                LaunchConfig::one_dimensional(experts.div_ceil(256) as u32, 256),
-                &[
-                    globals.as_arg(),
-                    globals_out.as_arg(),
-                    self.scale_max.as_arg(),
-                    (experts as i32).into(),
-                    (projection.global_stride() as i32).into(),
-                ],
-            )?;
-            stream.synchronize()?;
             let stored = |name: String| {
                 if keep_original {
                     format!("{name}{HYBRID_SUFFIX}")
@@ -535,34 +430,6 @@ impl<'ctx> MarlinBackend<'ctx> {
         }
         Ok(())
     }
-
-    fn launch_zero<T: crate::cuda::Element>(
-        &self,
-        stream: &Stream<'ctx>,
-        buffer: &DeviceBuffer<'ctx, T>,
-    ) -> Result<(), ExecutorError> {
-        self.launch_preprocess(
-            stream,
-            "marlin_zero_i32",
-            LaunchConfig::one_dimensional(buffer.len().div_ceil(256) as u32, 256),
-            &[buffer.as_arg(), (buffer.len() as i32).into()],
-        )
-    }
-
-    fn launch_preprocess(
-        &self,
-        stream: &Stream<'ctx>,
-        name: &str,
-        config: LaunchConfig,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        let spec = &self.preprocess_specs[name];
-        if arguments.len() != spec.arguments.len() {
-            return Err(ExecutorError::KernelArgumentMismatch(name.to_owned()));
-        }
-        stream.launch(&self.functions[name], config, arguments)?;
-        Ok(())
-    }
 }
 
 const NVFP4_REPACK_PREPROCESS_NAMES: [&str; 5] = [
@@ -573,11 +440,9 @@ const NVFP4_REPACK_PREPROCESS_NAMES: [&str; 5] = [
     "marlin_nvfp4_process_global_scales",
 ];
 
-/// Lightweight model-agnostic NVFP4 repacker + `m8` Stream-K workspace (`locks`, `c_tmp`)
-/// loaded from a `marlin_moe` kernel pack for dense 1-expert NVFP4 MLPs (`Qwen3.8-27B`).
-///
-/// Ignores MoE alignment kernels (`marlin_moe_align8*`) so it works identically with any
-/// `marlin_moe` pack regardless of whether it was compiled for 256 or 512 experts.
+/// The NVFP4 repack kernels of a `marlin_moe` pack with the Stream-K workspace (`locks`, `c_tmp`).
+/// [`MarlinBackend`] uses it for its expert layers, and [`Self::load`] serves dense 1-expert
+/// NVFP4 MLPs (`Qwen3.8-27B`).
 pub(crate) struct MarlinNvfp4Repacker<'ctx> {
     context: &'ctx Context,
     preprocess_specs: HashMap<String, KernelSpec>,
@@ -590,18 +455,15 @@ pub(crate) struct MarlinNvfp4Repacker<'ctx> {
 }
 
 impl<'ctx> MarlinNvfp4Repacker<'ctx> {
+    /// Ignores MoE alignment kernels (`marlin_moe_align8*`) so it works identically with any
+    /// `marlin_moe` pack regardless of whether it was compiled for 256 or 512 experts.
+    /// The workspace is sized for `m8` calls.
     pub fn load(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
         directory: &Path,
     ) -> Result<Self, ExecutorError> {
-        let path = directory.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let manifest = KernelManifest::parse_any(&text)?;
-        manifest.validate_device(&ctx.device_info())?;
+        let manifest = read_manifest(ctx, directory)?;
 
         let mut preprocess_specs = HashMap::new();
         for spec in manifest.kernels {
@@ -609,21 +471,15 @@ impl<'ctx> MarlinNvfp4Repacker<'ctx> {
                 continue;
             }
             validate_abi(&spec, &QwenModelSpec::QWEN38_FLASH_NEXT)?;
-            if preprocess_specs.insert(spec.name.clone(), spec).is_some() {
-                return Err(ExecutorError::Manifest(
-                    "Marlin NVFP4 repack kernel set has duplicate entries".to_owned(),
-                ));
-            }
+            preprocess_specs.insert(spec.name.clone(), spec);
         }
-        for name in NVFP4_REPACK_PREPROCESS_NAMES {
-            if !preprocess_specs.contains_key(name) {
-                return Err(ExecutorError::Manifest(format!(
-                    "Marlin NVFP4 repack kernel set is missing {name}"
-                )));
-            }
-        }
+        require_kernels(
+            &preprocess_specs,
+            "Marlin NVFP4 repack",
+            &NVFP4_REPACK_PREPROCESS_NAMES,
+        )?;
         let dual_w13_global_scale =
-            parse_dual_w13_global_scale(&preprocess_specs["marlin_nvfp4_process_global_scales"])?;
+            preprocess_specs["marlin_nvfp4_process_global_scales"].dual_w13_global_scale()?;
 
         let sms = ctx.multi_processor_count()?;
         if sms <= 0 {
@@ -632,16 +488,8 @@ impl<'ctx> MarlinNvfp4Repacker<'ctx> {
             ));
         }
 
-        let images = super::manifest::verify_cubins(directory, preprocess_specs.values())?;
-        let mut modules = HashMap::new();
-        let mut functions = HashMap::new();
-        for spec in preprocess_specs.values() {
-            if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
-            }
-            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-            functions.insert(spec.name.clone(), function);
-        }
+        let images = verify_cubins(directory, preprocess_specs.values())?;
+        let functions = load_functions(ctx, &images, preprocess_specs.values())?;
 
         // `m8` Stream-K workspace: up to `sms * 4` CTAs, each needing `16 * 256` FP32 partials.
         let lock_slots = sms as usize * 4;
@@ -699,65 +547,14 @@ impl<'ctx> MarlinNvfp4Repacker<'ctx> {
                 scales.len()
             )));
         }
-        let groups = size_k / 16;
-        let weight_words = size_n * size_k / 8;
-        let weight_out = self.context.allocate::<u8>(weight.len())?;
-        let scales_out = self.context.allocate::<u8>(scales.len())?;
-        let globals_in = self.context.allocate::<f32>(1)?;
-        stream.copy_from_host_slice_at_async(&[dequant_global_scale], &globals_in, 0)?;
-        let global_elems = if self.dual_w13_global_scale { 2 } else { 1 };
-        let globals_out = self.context.allocate::<f32>(global_elems)?;
-
-        self.launch_preprocess(
+        self.repack_matrix(
             stream,
-            "marlin_repack_nvfp4",
-            LaunchConfig::new([self.sms as u32, 1, 1], [256, 1, 1], 4096),
-            &[
-                weight.as_arg(),
-                weight_out.as_arg(),
-                (size_k as i32).into(),
-                (size_n as i32).into(),
-                (weight_words as i32).into(),
-                (weight_words as i32).into(),
-            ],
-        )?;
-        self.launch_zero(stream, &self.scale_max)?;
-        self.launch_preprocess(
-            stream,
-            "marlin_nvfp4_scale_reduce",
-            LaunchConfig::one_dimensional(scales.len().div_ceil(256) as u32, 256),
-            &[
-                scales.as_arg(),
-                self.scale_max.as_arg(),
-                (scales.len() as i32).into(),
-            ],
-        )?;
-        self.launch_preprocess(
-            stream,
-            "marlin_nvfp4_process_scales",
-            LaunchConfig::new([(groups * size_n).div_ceil(256) as u32, 1, 1], [256, 1, 1], 0),
-            &[
-                scales.as_arg(),
-                scales_out.as_arg(),
-                self.scale_max.as_arg(),
-                (groups as i32).into(),
-                (size_n as i32).into(),
-            ],
-        )?;
-        self.launch_preprocess(
-            stream,
-            "marlin_nvfp4_process_global_scales",
-            LaunchConfig::one_dimensional(1, 256),
-            &[
-                globals_in.as_arg(),
-                globals_out.as_arg(),
-                self.scale_max.as_arg(),
-                1i32.into(),
-                1i32.into(),
-            ],
-        )?;
-        stream.synchronize()?;
-        Ok((weight_out, scales_out, globals_out))
+            None,
+            weight,
+            scales,
+            &[dequant_global_scale],
+            (size_n, size_k),
+        )
     }
 
     /// Concatenates `gate_proj` and `up_proj` (`[inter, hidden]` each) and repacks them into
@@ -766,7 +563,7 @@ impl<'ctx> MarlinNvfp4Repacker<'ctx> {
     pub fn repack_gate_up_interleaved(
         &self,
         stream: &Stream<'ctx>,
-        fast: &super::marlin_fast::MarlinFastBackend<'ctx>,
+        fast: &MarlinFastBackend<'ctx>,
         gate_w: &DeviceBuffer<'ctx, u8>,
         gate_s: &DeviceBuffer<'ctx, u8>,
         gate_gs: f32,
@@ -798,8 +595,6 @@ impl<'ctx> MarlinNvfp4Repacker<'ctx> {
                 "fused NVFP4 W13 requires dual_w13_global_scale=1 when gate_gs ({gate_gs}) != up_gs ({up_gs})"
             )));
         }
-        let groups = hidden / 16;
-        let weight_words = size_n * hidden / 8;
 
         let w13_in = self.context.allocate::<u8>(2 * w_half)?;
         stream.copy_device_range(gate_w, 0, &w13_in, 0, w_half)?;
@@ -809,58 +604,139 @@ impl<'ctx> MarlinNvfp4Repacker<'ctx> {
         stream.copy_device_range(gate_s, 0, &s13_in, 0, s_half)?;
         stream.copy_device_range(up_s, 0, &s13_in, s_half, s_half)?;
 
-        let weight_out = self.context.allocate::<u8>(2 * w_half)?;
-        let scales_out = self.context.allocate::<u8>(2 * s_half)?;
-        let globals_in = self.context.allocate::<f32>(2)?;
-        stream.copy_from_host_slice_at_async(&[gate_gs, up_gs], &globals_in, 0)?;
-        let global_elems = if self.dual_w13_global_scale { 2 } else { 1 };
-        let globals_out = self.context.allocate::<f32>(global_elems)?;
-
-        fast.launch_repack_nvfp4_interleaved(
+        self.repack_matrix(
             stream,
-            self.sms,
-            1,
+            Some(fast),
             &w13_in,
-            &weight_out,
-            hidden,
-            size_n,
-            weight_words,
+            &s13_in,
+            &[gate_gs, up_gs],
+            (size_n, hidden),
+        )
+    }
+
+    /// Repacks one matrix with the global scales `globals` into new buffers.
+    #[allow(clippy::type_complexity)]
+    fn repack_matrix(
+        &self,
+        stream: &Stream<'ctx>,
+        interleaved: Option<&MarlinFastBackend<'ctx>>,
+        weight: &DeviceBuffer<'ctx, u8>,
+        scales: &DeviceBuffer<'ctx, u8>,
+        globals: &[f32],
+        size: (usize, usize),
+    ) -> Result<
+        (
+            DeviceBuffer<'ctx, u8>,
+            DeviceBuffer<'ctx, u8>,
+            DeviceBuffer<'ctx, f32>,
+        ),
+        ExecutorError,
+    > {
+        let weight_out = self.context.allocate::<u8>(weight.len())?;
+        let scales_out = self.context.allocate::<u8>(scales.len())?;
+        let globals_in = self.context.allocate::<f32>(globals.len())?;
+        stream.copy_from_host_slice_at_async(globals, &globals_in, 0)?;
+        let globals_out = self.context.allocate::<f32>(self.globals_per_expert())?;
+        self.repack(
+            stream,
+            interleaved,
+            1,
+            size,
+            (weight, &weight_out),
+            (scales, &scales_out),
+            (&globals_in, &globals_out),
+            // Without dual scales the pack reads one scale, which gate and up then share.
+            if self.dual_w13_global_scale {
+                globals.len()
+            } else {
+                1
+            },
         )?;
+        Ok((weight_out, scales_out, globals_out))
+    }
+
+    fn globals_per_expert(&self) -> usize {
+        if self.dual_w13_global_scale { 2 } else { 1 }
+    }
+
+    /// Repacks `experts` matrices of `(size_n, size_k)` from the first buffer of each pair into
+    /// the second and waits for the result. `interleaved` writes the half-interleaved column
+    /// order; `global_stride` counts the input global scales per expert.
+    #[allow(clippy::too_many_arguments)]
+    fn repack(
+        &self,
+        stream: &Stream<'ctx>,
+        interleaved: Option<&MarlinFastBackend<'ctx>>,
+        experts: usize,
+        (size_n, size_k): (usize, usize),
+        (weight, weight_out): (&DeviceBuffer<'ctx, u8>, &DeviceBuffer<'ctx, u8>),
+        (scales, scales_out): (&DeviceBuffer<'ctx, u8>, &DeviceBuffer<'ctx, u8>),
+        (globals, globals_out): (&DeviceBuffer<'ctx, f32>, &DeviceBuffer<'ctx, f32>),
+        global_stride: usize,
+    ) -> Result<(), ExecutorError> {
+        let groups = size_k / 16;
+        let weight_words = size_n * size_k / 8;
+        let config = LaunchConfig::new([self.sms as u32, experts as u32, 1], [256, 1, 1], 4096);
+        let arguments = [
+            weight.as_arg(),
+            weight_out.as_arg(),
+            (size_k as i32).into(),
+            (size_n as i32).into(),
+            (weight_words as i32).into(),
+            (weight_words as i32).into(),
+        ];
+        if let Some(fast) = interleaved {
+            fast.launch_repack(stream, REPACK_INTERLEAVED_KERNEL, config, &arguments)?;
+        } else {
+            self.launch_preprocess(stream, "marlin_repack_nvfp4", config, &arguments)?;
+        }
         self.launch_zero(stream, &self.scale_max)?;
         self.launch_preprocess(
             stream,
             "marlin_nvfp4_scale_reduce",
-            LaunchConfig::one_dimensional(s13_in.len().div_ceil(256) as u32, 256),
+            LaunchConfig::one_dimensional(scales.len().div_ceil(256) as u32, 256),
             &[
-                s13_in.as_arg(),
+                scales.as_arg(),
                 self.scale_max.as_arg(),
-                (s13_in.len() as i32).into(),
+                (scales.len() as i32).into(),
             ],
         )?;
-        fast.launch_process_scales_interleaved(
-            stream,
-            1,
-            &s13_in,
-            &scales_out,
-            &self.scale_max,
-            groups,
-            size_n,
-        )?;
-        let input_stride = if self.dual_w13_global_scale { 2i32 } else { 1i32 };
+        let config = LaunchConfig::new(
+            [(groups * size_n).div_ceil(256) as u32, experts as u32, 1],
+            [256, 1, 1],
+            0,
+        );
+        let arguments = [
+            scales.as_arg(),
+            scales_out.as_arg(),
+            self.scale_max.as_arg(),
+            (groups as i32).into(),
+            (size_n as i32).into(),
+        ];
+        if let Some(fast) = interleaved {
+            fast.launch_repack(
+                stream,
+                PROCESS_SCALES_INTERLEAVED_KERNEL,
+                config,
+                &arguments,
+            )?;
+        } else {
+            self.launch_preprocess(stream, "marlin_nvfp4_process_scales", config, &arguments)?;
+        }
         self.launch_preprocess(
             stream,
             "marlin_nvfp4_process_global_scales",
-            LaunchConfig::one_dimensional(1, 256),
+            LaunchConfig::one_dimensional(experts.div_ceil(256) as u32, 256),
             &[
-                globals_in.as_arg(),
+                globals.as_arg(),
                 globals_out.as_arg(),
                 self.scale_max.as_arg(),
-                1i32.into(),
-                input_stride.into(),
+                (experts as i32).into(),
+                (global_stride as i32).into(),
             ],
         )?;
         stream.synchronize()?;
-        Ok((weight_out, scales_out, globals_out))
+        Ok(())
     }
 
     fn launch_zero<T: crate::cuda::Element>(
@@ -884,11 +760,7 @@ impl<'ctx> MarlinNvfp4Repacker<'ctx> {
         arguments: &[KernelArg<'ctx, '_>],
     ) -> Result<(), ExecutorError> {
         let spec = &self.preprocess_specs[name];
-        if arguments.len() != spec.arguments.len() {
-            return Err(ExecutorError::KernelArgumentMismatch(name.to_owned()));
-        }
-        stream.launch(&self.functions[name], config, arguments)?;
-        Ok(())
+        launch_with(stream, spec, &self.functions[name], config, arguments)
     }
 }
 
@@ -921,17 +793,7 @@ impl Projection {
     }
 }
 
-#[cfg(test)]
-fn c_tmp_elements(sms: i32, max_tokens_padded: usize, max_block_size: u32) -> usize {
-    c_tmp_elements_for(
-        QwenModelSpec::QWEN38_FLASH_NEXT,
-        sms,
-        max_tokens_padded,
-        max_block_size,
-    )
-}
-
-fn c_tmp_elements_for(
+fn c_tmp_elements(
     model: QwenModelSpec,
     sms: i32,
     max_tokens_padded: usize,
@@ -954,7 +816,7 @@ fn share_u8<'ctx>(
     }
 }
 
-fn share_f32<'ctx>(
+pub(super) fn share_f32<'ctx>(
     tensors: &HashMap<String, TensorBuffer<'ctx>>,
     name: &str,
 ) -> Result<DeviceBuffer<'ctx, f32>, ExecutorError> {
@@ -981,7 +843,7 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
             spec.name
         )));
     }
-    let cache = kernel_cache_size(thread_k, thread_n, threads);
+    let cache = kernel_cache_size(thread_k, thread_n);
     if cache != spec.shared_memory_bytes || cache as i32 > max_shared {
         return Err(ExecutorError::Manifest(format!(
             "wrong Marlin shared-memory size for {}",
@@ -991,7 +853,7 @@ fn validate_gemm_config(spec: &KernelSpec, max_shared: i32) -> Result<(), Execut
     Ok(())
 }
 
-fn kernel_cache_size(thread_k: u32, thread_n: u32, _threads: u32) -> u32 {
+fn kernel_cache_size(thread_k: u32, thread_n: u32) -> u32 {
     let tb_groups = thread_k.div_ceil(GROUP_SIZE);
     let sh_b = STAGES * (thread_k * thread_n / 8) * 4;
     let sh_a = STAGES * 16 * thread_k * 2;
@@ -1005,51 +867,15 @@ fn kernel_cache_size(thread_k: u32, thread_n: u32, _threads: u32) -> u32 {
 
 fn validate_abi(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), ExecutorError> {
     let expected: &[(&str, &str)] = if GEMM_NAMES.contains(&spec.name.as_str()) {
-        &[
-            ("A", "*bf16"),
-            ("B", "*u8"),
-            ("C", "*bf16"),
-            ("C_tmp", "*fp32"),
-            ("b_bias", "*bf16"),
-            ("a_scales", "*fp32"),
-            ("scales", "*u8"),
-            ("global_scale", "*fp32"),
-            ("zp", "*u8"),
-            ("sorted_token_ids", "*i32"),
-            ("expert_ids", "*i32"),
-            ("num_tokens_past_padded", "*i32"),
-            ("topk_weights", "*fp32"),
-            ("top_k", "i32"),
-            ("mul_topk_weights", "i32"),
-            ("prob_m", "i32"),
-            ("prob_n", "i32"),
-            ("prob_k", "i32"),
-            ("locks", "*i32"),
-            ("has_bias", "i32"),
-            ("use_atomic_add", "i32"),
-            ("use_fp32_reduce", "i32"),
-        ]
+        GEMM_ARGS
     } else {
         match spec.name.as_str() {
-            "marlin_repack_nvfp4" => &[
-                ("input", "*u8"),
-                ("output", "*u8"),
-                ("size_k", "i32"),
-                ("size_n", "i32"),
-                ("input_expert_stride", "i32"),
-                ("output_expert_stride", "i32"),
-            ],
+            "marlin_repack_nvfp4" => REPACK_ARGS,
             "marlin_zero_i32" => &[("values", "*i32"), ("count", "i32")],
             "marlin_nvfp4_scale_reduce" => {
                 &[("scales", "*u8"), ("max_scaled", "*u32"), ("count", "i32")]
             }
-            "marlin_nvfp4_process_scales" => &[
-                ("input", "*u8"),
-                ("output", "*u8"),
-                ("max_scaled", "*u32"),
-                ("groups", "i32"),
-                ("size_n", "i32"),
-            ],
+            "marlin_nvfp4_process_scales" => PROCESS_SCALES_ARGS,
             "marlin_nvfp4_process_global_scales" => &[
                 ("input", "*fp32"),
                 ("output", "*fp32"),
@@ -1074,12 +900,7 @@ fn validate_abi(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executor
             }
         }
     };
-    let actual: Vec<_> = spec
-        .arguments
-        .iter()
-        .map(|argument| (argument.name.as_str(), argument.argument_type.as_str()))
-        .collect();
-    if actual != expected {
+    if !has_arguments(spec, expected) {
         return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
     }
     if matches!(
@@ -1110,83 +931,95 @@ fn validate_abi(spec: &KernelSpec, model: &QwenModelSpec) -> Result<(), Executor
 mod tests {
     use super::*;
 
+    const MODEL: QwenModelSpec = QwenModelSpec::QWEN38_FLASH_NEXT;
+
+    fn device_bytes(max_flat_rows: usize, max_block_size: u32, fused_swiglu: bool) -> usize {
+        MarlinBackend::device_bytes_for_model(
+            MODEL,
+            74,
+            max_flat_rows,
+            max_block_size,
+            fused_swiglu,
+        )
+    }
+
     #[test]
     fn cache_sizes_match_vllm_formula() {
-        assert_eq!(kernel_cache_size(128, 128, 256), 57_600);
-        assert_eq!(kernel_cache_size(64, 128, 128), 28_928);
-        assert_eq!(kernel_cache_size(128, 64, 128), 37_120);
+        assert_eq!(kernel_cache_size(128, 128), 57_600);
+        assert_eq!(kernel_cache_size(64, 128), 28_928);
+        assert_eq!(kernel_cache_size(128, 64), 37_120);
     }
 
     #[test]
     fn maximum_workspace_shapes_cover_all_80_rows() {
-        assert_eq!(MAX_TOKENS_PADDED, 4_384);
-        assert_eq!(MAX_M_BLOCKS, 548);
-        assert_eq!(max_tokens_padded_for(80), MAX_TOKENS_PADDED);
-        assert_eq!(max_m_blocks_for(80), MAX_M_BLOCKS);
-        assert_eq!(c_tmp_elements(74, MAX_TOKENS_PADDED, 8), 1_212_416);
-        assert_eq!(c_tmp_elements(74, MAX_TOKENS_PADDED, 16), 1_212_416);
-        assert_eq!(c_tmp_elements(74, MAX_TOKENS_PADDED, 32), 74 * 4 * 32 * 256);
-        assert_eq!(c_tmp_elements(74, MAX_TOKENS_PADDED, 64), 74 * 4 * 64 * 256);
-        assert_eq!(REPACK_PEAK_BYTES, 1_415_577_600);
+        assert_eq!(MODEL.marlin_max_tokens_padded(80, 8), 4_384);
+        assert_eq!(MODEL.marlin_max_m_blocks(80, 8), 548);
+        assert_eq!(c_tmp_elements(MODEL, 74, 4_384, 8), 1_212_416);
+        assert_eq!(c_tmp_elements(MODEL, 74, 4_384, 16), 1_212_416);
+        assert_eq!(c_tmp_elements(MODEL, 74, 4_384, 32), 74 * 4 * 32 * 256);
+        assert_eq!(c_tmp_elements(MODEL, 74, 4_384, 64), 74 * 4 * 64 * 256);
     }
 
     #[test]
     fn workspace_scales_for_large_prefill_chunks_with_zero_default_delta() {
-        assert_eq!(max_pairs_for(80), 800);
-        assert_eq!(max_pairs_for(160), 1_600);
-        assert_eq!(max_pairs_for(256), 2_560);
-        assert_eq!(max_pairs_for(2048), 20_480);
-        assert_eq!(max_pairs_for(3072), 30_720);
-        assert_eq!(max_pairs_for(4096), 40_960);
-        assert_eq!(max_tokens_padded_for(160), 5_184);
-        assert_eq!(max_m_blocks_for(160), 648);
-        assert_eq!(max_tokens_padded_for(256), 6_144);
-        assert_eq!(max_m_blocks_for(256), 768);
-        assert_eq!(max_tokens_padded_for_block(512, 16), 5_120 + 512 * 15);
-        assert_eq!(max_tokens_padded_for_block(1024, 32), 10_240 + 512 * 31);
-        assert_eq!(max_tokens_padded_for_block(2048, 64), 20_480 + 512 * 63);
-        assert_eq!(max_m_blocks_for_block(2048, 64), (20_480 + 512 * 63) / 64);
-        assert_eq!(max_tokens_padded_for_block(3072, 32), 30_720 + 512 * 31);
-        assert_eq!(max_m_blocks_for_block(3072, 32), (30_720 + 512 * 31) / 32);
-        assert_eq!(max_tokens_padded_for_block(4096, 64), 40_960 + 512 * 63);
-        assert_eq!(max_m_blocks_for_block(4096, 64), (40_960 + 512 * 63) / 64);
-        let default_bytes = MarlinBackend::device_bytes(74, 80, 8);
+        assert_eq!(MODEL.marlin_max_pairs(80), 800);
+        assert_eq!(MODEL.marlin_max_pairs(160), 1_600);
+        assert_eq!(MODEL.marlin_max_pairs(256), 2_560);
+        assert_eq!(MODEL.marlin_max_pairs(2048), 20_480);
+        assert_eq!(MODEL.marlin_max_pairs(3072), 30_720);
+        assert_eq!(MODEL.marlin_max_pairs(4096), 40_960);
+        assert_eq!(MODEL.marlin_max_tokens_padded(160, 8), 5_184);
+        assert_eq!(MODEL.marlin_max_m_blocks(160, 8), 648);
+        assert_eq!(MODEL.marlin_max_tokens_padded(256, 8), 6_144);
+        assert_eq!(MODEL.marlin_max_m_blocks(256, 8), 768);
+        assert_eq!(MODEL.marlin_max_tokens_padded(512, 16), 5_120 + 512 * 15);
+        assert_eq!(MODEL.marlin_max_tokens_padded(1024, 32), 10_240 + 512 * 31);
+        assert_eq!(MODEL.marlin_max_tokens_padded(2048, 64), 20_480 + 512 * 63);
+        assert_eq!(
+            MODEL.marlin_max_m_blocks(2048, 64),
+            (20_480 + 512 * 63) / 64
+        );
+        assert_eq!(MODEL.marlin_max_tokens_padded(3072, 32), 30_720 + 512 * 31);
+        assert_eq!(
+            MODEL.marlin_max_m_blocks(3072, 32),
+            (30_720 + 512 * 31) / 32
+        );
+        assert_eq!(MODEL.marlin_max_tokens_padded(4096, 64), 40_960 + 512 * 63);
+        assert_eq!(
+            MODEL.marlin_max_m_blocks(4096, 64),
+            (40_960 + 512 * 63) / 64
+        );
+        let default_bytes = device_bytes(80, 8, false);
         let expected_default = 74 * 4 * 4 + 1_212_416 * 4 + 4 + 800 * 1280 * 2;
         assert_eq!(default_bytes, expected_default);
         assert_eq!(
-            MarlinBackend::device_bytes(74, 2048, 64),
+            device_bytes(2048, 64, false),
             74 * 4 * 4 + (74 * 4 * 64 * 256) * 4 + 4 + 20_480 * 1280 * 2
         );
         assert_eq!(
-            MarlinBackend::device_bytes(74, 3072, 32),
+            device_bytes(3072, 32, false),
             74 * 4 * 4 + (74 * 4 * 32 * 256) * 4 + 4 + 30_720 * 1280 * 2
         );
         assert_eq!(
-            MarlinBackend::device_bytes(74, 4096, 64),
+            device_bytes(4096, 64, false),
             74 * 4 * 4 + (74 * 4 * 64 * 256) * 4 + 4 + 40_960 * 1280 * 2
         );
         assert_eq!(
-            MarlinBackend::device_bytes(74, 160, 8) - default_bytes,
+            device_bytes(160, 8, false) - default_bytes,
             (1_600 - 800) * 1280 * 2
         );
         assert_eq!(
-            MarlinBackend::device_bytes(74, 256, 8) - default_bytes,
+            device_bytes(256, 8, false) - default_bytes,
             (2_560 - 800) * 1280 * 2
         );
         // Wave Q13: fused SwiGLU omits gate_up buffer (0 B delta when OFF; exact 50 MiB at 2048, 100 MiB at 4096).
         assert_eq!(
-            MarlinBackend::device_bytes_for(74, 80, 8, false),
-            default_bytes
-        );
-        assert_eq!(
-            MarlinBackend::device_bytes(74, 2048, 64)
-                - MarlinBackend::device_bytes_for(74, 2048, 64, true),
+            device_bytes(2048, 64, false) - device_bytes(2048, 64, true),
             20_480 * 1280 * 2
         );
         assert_eq!(20_480 * 1280 * 2, 50 * 1024 * 1024);
         assert_eq!(
-            MarlinBackend::device_bytes(74, 4096, 64)
-                - MarlinBackend::device_bytes_for(74, 4096, 64, true),
+            device_bytes(4096, 64, false) - device_bytes(4096, 64, true),
             40_960 * 1280 * 2
         );
         assert_eq!(40_960 * 1280 * 2, 100 * 1024 * 1024);
@@ -1194,10 +1027,11 @@ mod tests {
 
     #[test]
     fn hybrid_extra_bytes_accounts_for_dual_global_scales() {
-        assert_eq!(hybrid_layer_extra_bytes(false), HYBRID_LAYER_EXTRA_BYTES);
+        let single = MODEL.marlin_hybrid_layer_extra_bytes(false);
+        assert_eq!(single, 1_415_577_600 + 2 * 512 * 4);
         assert_eq!(
-            hybrid_layer_extra_bytes(true) - hybrid_layer_extra_bytes(false),
-            2 * EXPERTS * 4
+            MODEL.marlin_hybrid_layer_extra_bytes(true) - single,
+            2 * 512 * 4
         );
     }
 
@@ -1235,28 +1069,53 @@ mod tests {
     #[test]
     fn dense_nvfp4_repacker_loads_independently_of_moe_expert_count() {
         use crate::cuda::ffi::mock;
-        use crate::execution_package::sha256;
+        use crate::executor::cuda_pack_test::{TempDir, entry, write_pack};
+        use serde_json::json;
 
         mock::reset();
-        let dir = crate::executor::cuda_pack_test::TempDir::new("marlin_dense_repacker");
-        let cubin = b"mock repack cubin";
-        std::fs::write(dir.0.join("repack.cubin"), cubin).unwrap();
-        let digest = sha256(cubin).hex();
-        let manifest = format!(
-            r#"{{
-  "format": "sm80-cuda-kernels/v1",
-  "target": {{"backend": "cuda", "architecture": 80, "warp_size": 32}},
-  "kernels": [
-    {{"name": "marlin_repack_nvfp4", "entry_symbol": "marlin_repack_nvfp4", "arguments": [{{"name": "input", "type": "*u8"}}, {{"name": "output", "type": "*u8"}}, {{"name": "size_k", "type": "i32"}}, {{"name": "size_n", "type": "i32"}}, {{"name": "input_expert_stride", "type": "i32"}}, {{"name": "output_expert_stride", "type": "i32"}}], "hidden_arguments": [], "constexprs": {{}}, "num_warps": 8, "num_stages": 4, "shared_memory_bytes": 4096, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": "{digest}"}},
-    {{"name": "marlin_zero_i32", "entry_symbol": "marlin_zero_i32", "arguments": [{{"name": "values", "type": "*i32"}}, {{"name": "count", "type": "i32"}}], "hidden_arguments": [], "constexprs": {{}}, "num_warps": 8, "num_stages": 1, "shared_memory_bytes": 0, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": "{digest}"}},
-    {{"name": "marlin_nvfp4_scale_reduce", "entry_symbol": "marlin_nvfp4_scale_reduce", "arguments": [{{"name": "scales", "type": "*u8"}}, {{"name": "max_scaled", "type": "*u32"}}, {{"name": "count", "type": "i32"}}], "hidden_arguments": [], "constexprs": {{}}, "num_warps": 8, "num_stages": 1, "shared_memory_bytes": 0, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": "{digest}"}},
-    {{"name": "marlin_nvfp4_process_scales", "entry_symbol": "marlin_nvfp4_process_scales", "arguments": [{{"name": "input", "type": "*u8"}}, {{"name": "output", "type": "*u8"}}, {{"name": "max_scaled", "type": "*u32"}}, {{"name": "groups", "type": "i32"}}, {{"name": "size_n", "type": "i32"}}], "hidden_arguments": [], "constexprs": {{}}, "num_warps": 8, "num_stages": 1, "shared_memory_bytes": 0, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": "{digest}"}},
-    {{"name": "marlin_nvfp4_process_global_scales", "entry_symbol": "marlin_nvfp4_process_global_scales", "arguments": [{{"name": "input", "type": "*fp32"}}, {{"name": "output", "type": "*fp32"}}, {{"name": "max_scaled", "type": "*u32"}}, {{"name": "experts", "type": "i32"}}, {{"name": "input_stride", "type": "i32"}}], "hidden_arguments": [], "constexprs": {{"dual_w13_global_scale": 1}}, "num_warps": 8, "num_stages": 1, "shared_memory_bytes": 0, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": "{digest}"}},
-    {{"name": "marlin_moe_align8", "entry_symbol": "marlin_moe_align8", "arguments": [{{"name": "topk_ids", "type": "*i32"}}, {{"name": "sorted_token_ids", "type": "*i32"}}, {{"name": "expert_ids", "type": "*i32"}}, {{"name": "total_tokens_post_pad", "type": "*i32"}}, {{"name": "tokens", "type": "i32"}}, {{"name": "max_num_tokens_padded", "type": "i32"}}, {{"name": "max_num_m_blocks", "type": "i32"}}], "hidden_arguments": [], "constexprs": {{"EXPERTS": 256, "TOPK": 8}}, "num_warps": 8, "num_stages": 1, "shared_memory_bytes": 0, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": "{digest}"}}
-  ]
-}}"#
+        let dir = TempDir::new("marlin_dense_repacker");
+        let kernel = |name, arguments| entry(name, arguments, "(1, 1, 1)", 8, json!({}));
+        let mut repack = kernel("marlin_repack_nvfp4", REPACK_ARGS);
+        repack["shared_memory_bytes"] = json!(4096);
+        let mut global_scales = kernel(
+            "marlin_nvfp4_process_global_scales",
+            &[
+                ("input", "*fp32"),
+                ("output", "*fp32"),
+                ("max_scaled", "*u32"),
+                ("experts", "i32"),
+                ("input_stride", "i32"),
+            ],
         );
-        std::fs::write(dir.0.join("manifest.json"), manifest).unwrap();
+        global_scales["constexprs"][DUAL_W13_GLOBAL_SCALE_KEY] = json!(1);
+        let mut align = kernel(
+            "marlin_moe_align8",
+            &[
+                ("topk_ids", "*i32"),
+                ("sorted_token_ids", "*i32"),
+                ("expert_ids", "*i32"),
+                ("total_tokens_post_pad", "*i32"),
+                ("tokens", "i32"),
+                ("max_num_tokens_padded", "i32"),
+                ("max_num_m_blocks", "i32"),
+            ],
+        );
+        align["constexprs"] = json!({"EXPERTS": 256, "TOPK": 8});
+        write_pack(
+            &dir.0,
+            "repack.cubin",
+            [
+                repack,
+                kernel("marlin_zero_i32", &[("values", "*i32"), ("count", "i32")]),
+                kernel(
+                    "marlin_nvfp4_scale_reduce",
+                    &[("scales", "*u8"), ("max_scaled", "*u32"), ("count", "i32")],
+                ),
+                kernel("marlin_nvfp4_process_scales", PROCESS_SCALES_ARGS),
+                global_scales,
+                align,
+            ],
+        );
 
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let stream = ctx.stream().unwrap();

@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use tokenizers::Tokenizer as HfTokenizer;
 
 use crate::serve::thinking::{Part, ReplyStream};
-use crate::serve::tokenizer::{ESCAPE, MARK};
+use crate::serve::tokenizer::push_escaped_marked_text;
 use crate::serve::tool_calls::ToolCall;
 
 const QWEN_TAG_PAIRS: [(&str, &str); 4] = [
@@ -85,12 +85,8 @@ pub struct ParsedAssistantReply {
 pub struct Qwen38Tokenizer {
     inner: HfTokenizer,
     chat_template: String,
-    pub im_start_id: Option<i32>,
-    pub im_end_id: Option<i32>,
     pub think_open_id: Option<i32>,
     pub think_close_id: Option<i32>,
-    pub tool_call_open_id: Option<i32>,
-    pub tool_call_close_id: Option<i32>,
     pub eos_ids: Vec<i32>,
     reply_tags: Vec<(i32, &'static str)>,
 }
@@ -138,13 +134,10 @@ impl Qwen38Tokenizer {
     ) -> Result<Self, String> {
         let lookup = |s: &str| inner.token_to_id(s).and_then(|id| i32::try_from(id).ok());
 
-        let im_start_id = lookup("<|im_start|>");
         let im_end_id = lookup("<|im_end|>");
         let endoftext_id = lookup("<|endoftext|>");
         let think_open_id = lookup("<think>");
         let think_close_id = lookup("</think>");
-        let tool_call_open_id = lookup("<tool_call>");
-        let tool_call_close_id = lookup("</tool_call>");
 
         let mut eos_set = HashSet::new();
         let mut eos_ids = Vec::new();
@@ -180,12 +173,8 @@ impl Qwen38Tokenizer {
         Ok(Self {
             inner,
             chat_template,
-            im_start_id,
-            im_end_id,
             think_open_id,
             think_close_id,
-            tool_call_open_id,
-            tool_call_close_id,
             eos_ids,
             reply_tags,
         })
@@ -193,12 +182,6 @@ impl Qwen38Tokenizer {
 
     pub fn is_eos(&self, token_id: i32) -> bool {
         self.eos_ids.contains(&token_id)
-    }
-
-    pub fn token_to_id(&self, token: &str) -> Option<i32> {
-        self.inner
-            .token_to_id(token)
-            .and_then(|id| i32::try_from(id).ok())
     }
 
     pub fn encode_text(&self, text: &str) -> Result<Vec<i32>, String> {
@@ -316,14 +299,6 @@ impl Qwen38Tokenizer {
         Ok(out)
     }
 
-    /// Plain text decode (skipping special tokens).
-    pub fn decode_plain(&self, ids: &[i32]) -> Result<String, String> {
-        let u32_ids: Vec<u32> = ids.iter().copied().filter(|&x| x >= 0).map(|x| x as u32).collect();
-        self.inner
-            .decode(&u32_ids, true)
-            .map_err(|e| format!("tokenizer decode error: {e}"))
-    }
-
     /// Counts reasoning tokens in `ids`. If `prompt_opens_think` is true, tokens start
     /// inside `<think>` until `</think>` is seen.
     pub fn count_reasoning_tokens(&self, ids: &[i32], prompt_opens_think: bool) -> usize {
@@ -379,71 +354,6 @@ impl Qwen38Tokenizer {
             }
         }
         Ok(reply)
-    }
-}
-
-/// Incremental UTF-8-safe streaming parser wrapping `crate::serve::thinking::ReplyStream`.
-pub struct StreamingReplyParser {
-    token_ids: Vec<i32>,
-    prev_marked_len: usize,
-    reply_stream: ReplyStream,
-}
-
-impl StreamingReplyParser {
-    pub fn new(prompt_opens_think: bool, tools: Vec<Value>) -> Self {
-        Self {
-            token_ids: Vec::new(),
-            prev_marked_len: 0,
-            reply_stream: ReplyStream::new(prompt_opens_think, tools),
-        }
-    }
-
-    /// Appends one generated token ID and emits any newly complete reasoning/content/tool parts.
-    pub fn push_token(&mut self, tokenizer: &Qwen38Tokenizer, id: i32) -> Result<Vec<Part>, String> {
-        self.token_ids.push(id);
-        let full = tokenizer.decode_marked(&self.token_ids)?;
-        // Hold trailing UTF-8 replacement char until multi-byte sequence completes.
-        let safe_end = if full.ends_with('\u{FFFD}') {
-            full.len() - '\u{FFFD}'.len_utf8()
-        } else {
-            full.len()
-        };
-        if safe_end <= self.prev_marked_len {
-            return Ok(Vec::new());
-        }
-        if !full.is_char_boundary(self.prev_marked_len) {
-            return Ok(Vec::new());
-        }
-        let delta = &full[self.prev_marked_len..safe_end];
-        self.prev_marked_len = safe_end;
-        Ok(self.reply_stream.push(delta))
-    }
-
-    pub fn finish(&mut self, tokenizer: &Qwen38Tokenizer) -> Result<Vec<Part>, String> {
-        let mut parts = Vec::new();
-        let full = tokenizer.decode_marked(&self.token_ids)?;
-        if full.len() > self.prev_marked_len && full.is_char_boundary(self.prev_marked_len) {
-            parts.extend(self.reply_stream.push(&full[self.prev_marked_len..]));
-            self.prev_marked_len = full.len();
-        }
-        parts.extend(self.reply_stream.finish());
-        Ok(parts)
-    }
-}
-
-fn push_escaped_marked_text(out: &mut String, text: &str) {
-    if !text.contains([MARK, ESCAPE]) {
-        out.push_str(text);
-        return;
-    }
-    for ch in text.chars() {
-        if ch == MARK {
-            out.push_str("\u{fdd2}1");
-        } else if ch == ESCAPE {
-            out.push_str("\u{fdd2}2");
-        } else {
-            out.push(ch);
-        }
     }
 }
 
@@ -597,7 +507,7 @@ mod tests {
         ];
         let (ids_on, opens_on) = tok.encode_chat(&msgs, &[], true, None).unwrap();
         assert!(opens_on);
-        assert!(ids_on.contains(&tok.im_start_id.unwrap()));
+        assert!(ids_on.contains(&(tok.inner.token_to_id("<|im_start|>").unwrap() as i32)));
         assert!(ids_on.contains(&tok.think_open_id.unwrap()));
 
         let (ids_off, opens_off) = tok.encode_chat(&msgs, &[], false, None).unwrap();
@@ -626,13 +536,13 @@ mod tests {
         gen_ids.extend(tok.encode_text("Check Zurich weather.\n").unwrap());
         gen_ids.push(tok.think_close_id.unwrap());
         gen_ids.extend(tok.encode_text("\n\n").unwrap());
-        gen_ids.push(tok.tool_call_open_id.unwrap());
+        gen_ids.push(tok.inner.token_to_id("<tool_call>").unwrap() as i32);
         gen_ids.extend(
             tok.encode_text("\n<function=get_weather>\n<parameter=city>\nZurich\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n")
                 .unwrap(),
         );
-        gen_ids.push(tok.tool_call_close_id.unwrap());
-        gen_ids.push(tok.im_end_id.unwrap());
+        gen_ids.push(tok.inner.token_to_id("</tool_call>").unwrap() as i32);
+        gen_ids.push(tok.inner.token_to_id("<|im_end|>").unwrap() as i32);
 
         let parsed = tok.parse_assistant_output(&gen_ids, true, &tools).unwrap();
         assert_eq!(parsed.reasoning_content, "Check Zurich weather.");
@@ -644,37 +554,6 @@ mod tests {
             json!({"city": "Zurich", "days": 3})
         );
         assert!(parsed.reasoning_tokens > 0);
-    }
-
-    #[test]
-    fn streaming_parser_matches_oneshot_parse() {
-        let tok = synthetic_qwen_tokenizer();
-        let mut gen_ids = Vec::new();
-        gen_ids.extend(tok.encode_text("step 1\n").unwrap());
-        gen_ids.push(tok.think_close_id.unwrap());
-        gen_ids.extend(tok.encode_text("\n\n42").unwrap());
-
-        let mut streamer = StreamingReplyParser::new(true, Vec::new());
-        let mut r = String::new();
-        let mut c = String::new();
-        for &id in &gen_ids {
-            for part in streamer.push_token(&tok, id).unwrap() {
-                match part {
-                    Part::Reasoning(s) => r.push_str(&s),
-                    Part::Content(s) => c.push_str(&s),
-                    Part::Call(_) => panic!("unexpected call"),
-                }
-            }
-        }
-        for part in streamer.finish(&tok).unwrap() {
-            match part {
-                Part::Reasoning(s) => r.push_str(&s),
-                Part::Content(s) => c.push_str(&s),
-                Part::Call(_) => panic!("unexpected call"),
-            }
-        }
-        assert_eq!(r, "step 1");
-        assert_eq!(c, "42");
     }
 
     #[test]

@@ -47,10 +47,9 @@ impl Sampling {
 
     /// True when candidate generation needs at most `max_k` raw top-k
     /// candidates without altering the sampled distribution: `top_k` fits in
-    /// `1..=max_k` and either penalties are ignored (MTP drafter) or no
-    /// history-based penalty is active.
-    pub fn fits_topk_fast(&self, max_k: u32, ignore_penalties: bool) -> bool {
-        (1..=max_k).contains(&self.top_k) && (ignore_penalties || !self.uses_history())
+    /// `1..=max_k` and no history-based penalty is active.
+    pub fn fits_topk_fast(&self, max_k: u32) -> bool {
+        (1..=max_k).contains(&self.top_k) && !self.uses_history()
     }
 
     /// True when `presence_penalty` is the sole active history penalty and
@@ -96,10 +95,6 @@ pub enum Stream {
     Accept,
     /// The token that replaces a rejected draft.
     Residual,
-    /// Tree draft draw for sibling rank `j` (`0` matches `Stream::Draft`).
-    TreeDraft(u8),
-    /// Tree accept test for sibling rank `j` (`0` matches `Stream::Accept`).
-    TreeAccept(u8),
 }
 
 /// The uniform draw in `[0, 1)` for the token at absolute `position` of a
@@ -110,15 +105,9 @@ pub fn uniform(seed: u64, position: u64, stream: Stream) -> f64 {
     // Plain is salt 0: the values requests drew before streams existed.
     let salt = match stream {
         Stream::Plain => 0,
-        Stream::Draft | Stream::TreeDraft(0) => 0xD1B5_4A32_D192_ED03,
-        Stream::Accept | Stream::TreeAccept(0) => 0x8CB9_2BA7_2F3D_8DD7,
+        Stream::Draft => 0xD1B5_4A32_D192_ED03,
+        Stream::Accept => 0x8CB9_2BA7_2F3D_8DD7,
         Stream::Residual => 0xABC9_8388_FB8F_AC03,
-        Stream::TreeDraft(j) => {
-            0xD1B5_4A32_D192_ED03u64 ^ u64::from(j).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        }
-        Stream::TreeAccept(j) => {
-            0x8CB9_2BA7_2F3D_8DD7u64 ^ u64::from(j).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        }
     };
     let state =
         mix(seed ^ salt).wrapping_add(position.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -147,7 +136,7 @@ fn nucleus(
         .zip(ids)
         .map(|(&logit, &id)| (penalized(logit, id, sampling, &count), id))
         .collect();
-    Some(ranked_nucleus(scored, sampling, false))
+    Some(ranked_nucleus(scored, sampling))
 }
 
 fn penalized(logit: f32, id: i32, sampling: &Sampling, count: &impl Fn(i32) -> u32) -> f64 {
@@ -170,11 +159,7 @@ fn penalized(logit: f32, id: i32, sampling: &Sampling, count: &impl Fn(i32) -> u
             + f64::from(sampling.frequency_penalty) * f64::from(seen))
 }
 
-fn ranked_nucleus(
-    mut scored: Vec<(f64, i32)>,
-    sampling: &Sampling,
-    dense: bool,
-) -> (Vec<(i32, f64)>, f64) {
+fn ranked_nucleus(mut scored: Vec<(f64, i32)>, sampling: &Sampling) -> (Vec<(i32, f64)>, f64) {
     let order = |a: &(f64, i32), b: &(f64, i32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
     let kept = (sampling.top_k as usize).clamp(1, scored.len());
     if !scored.windows(2).all(|w| order(&w[0], &w[1]).is_le()) {
@@ -193,12 +178,9 @@ fn ranked_nucleus(
     let total: f64 = weights.iter().sum();
     let (mut nucleus, mut mass) = (0, 0.0);
     for weight in &weights {
-        if dense && *weight == 0. {
-            break;
-        }
         mass += weight;
         nucleus += 1;
-        if (!dense || sampling.top_p < 1.) && mass >= f64::from(sampling.top_p) * total {
+        if mass >= f64::from(sampling.top_p) * total {
             break;
         }
     }
@@ -223,27 +205,8 @@ fn pick(weights: &[(i32, f64)], mass: f64, uniform: f64) -> i32 {
     weights[weights.len() - 1].0
 }
 
-/// The token at absolute `position`, drawn from one head row. `logits`
-/// and `ids` are the row's candidates in `lm_topk` order, `argmax` is the
-/// device argmax of the row, and `count(id)` is how often the reply so
-/// far contains `id`.
-///
-/// The draw is inverse-CDF over the row's `nucleus`. A greedy request,
-/// and a row whose largest logit is not finite, takes `argmax`, which is
-/// what greedy decoding emits for it.
-pub fn sample(
-    logits: &[f32],
-    ids: &[i32],
-    argmax: i32,
-    sampling: &Sampling,
-    position: u64,
-    count: impl Fn(i32) -> u32,
-) -> i32 {
-    verify(logits, ids, argmax, sampling, position, count, None)
-}
-
 /// A draft token for one position and the distribution it was drawn from
-/// (`--draft-sampling`, docs/sampling.md).
+/// (docs/sampling.md).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Proposal {
     /// Absolute index of the token the draft stands for.
@@ -253,54 +216,9 @@ pub struct Proposal {
     pub q: Vec<(i32, f64)>,
 }
 
-impl Proposal {
-    /// Probability `q(token)` of the drawn draft token under its proposal
-    /// distribution (`--adaptive-mtp`).
-    pub fn drawn_prob(&self) -> f32 {
-        self.q
-            .iter()
-            .find(|(id, _)| *id == self.token)
-            .map_or(0.0, |(_, prob)| {
-                if prob.is_finite() {
-                    (*prob as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
-    }
-}
-
-/// Top-1 softmax probability over `lm_topk`'s descending candidate logits
-/// (`--adaptive-mtp` greedy confidence). Computed in f64; returns `0.0` for
-/// empty or non-finite top-logit rows.
-pub fn top1_softmax_prob(logits: &[f32]) -> f32 {
-    let Some(&top) = logits.first() else {
-        return 0.0;
-    };
-    if !top.is_finite() {
-        return 0.0;
-    }
-    let top = f64::from(top);
-    let sum: f64 = logits
-        .iter()
-        .map(|&logit| {
-            if logit.is_finite() {
-                (f64::from(logit) - top).exp()
-            } else {
-                0.0
-            }
-        })
-        .sum();
-    if sum > 0.0 && sum.is_finite() {
-        (1.0 / sum).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    }
-}
-
 /// Draws the draft for the token at absolute `position` from one drafter
 /// head row: the request's temperature, top-k and top-p, no penalties.
-/// None where [`sample`] would take the argmax.
+/// None where [`verify`] would take the argmax.
 pub fn draft(logits: &[f32], ids: &[i32], sampling: &Sampling, position: u64) -> Option<Proposal> {
     let (weights, mass) = nucleus(logits, ids, sampling, |_| 0)?;
     // The rule reads q(d) by the first match, so an id listed twice would understate it.
@@ -325,10 +243,19 @@ pub fn draft(logits: &[f32], ids: &[i32], sampling: &Sampling, position: u64) ->
     })
 }
 
-/// [`sample`] for a verify row. With the `proposal` its draft came from,
-/// this is the speculative-sampling rule: keep the draft `d` with
-/// probability `min(1, p(d) / q(d))`, otherwise return a draw from the
-/// normalised `max(p - q, 0)`, which is never `d`. The returned token is
+/// The token at absolute `position`, drawn from one head row. `logits`
+/// and `ids` are the row's candidates in `lm_topk` order, `argmax` is the
+/// device argmax of the row, and `count(id)` is how often the reply so
+/// far contains `id`.
+///
+/// The draw is inverse-CDF over the row's `nucleus`. A greedy request,
+/// and a row whose largest logit is not finite, takes `argmax`, which is
+/// what greedy decoding emits for it.
+///
+/// With the `proposal` a verify row's draft came from, this is the
+/// speculative-sampling rule: keep the draft `d` with probability
+/// `min(1, p(d) / q(d))`, otherwise return a draw from the normalised
+/// `max(p - q, 0)`, which is never `d`. The returned token is
 /// distributed as `p`, the row's own distribution, for any `q`.
 pub fn verify(
     logits: &[f32],
@@ -386,214 +313,6 @@ pub fn verify(
     )
 }
 
-/// Top-1 probability of a draft head row under `sampling` (temperature-scaled nucleus if sampled,
-/// or temperature-1 softmax over the returned top-k logits if greedy). Used for confidence-adaptive
-/// MTP tree branching.
-pub fn top1_probability(logits: &[f32], ids: &[i32], sampling: &Sampling) -> f32 {
-    if sampling.is_greedy() {
-        return top1_softmax_prob(logits);
-    }
-    let Some((weights, mass)) = nucleus(logits, ids, sampling, |_| 0) else {
-        return 0.0;
-    };
-    if mass > 0.0 && mass.is_finite() {
-        (weights[0].1 / mass).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    }
-}
-
-/// Draft `fanout` distinct candidate children from one drafter head row:
-/// - Greedy (`temperature == 0`): deterministic top-`fanout` distinct tokens by descending logit /
-///   ascending token ID (`q = [(tok, 1.0)]`).
-/// - Sampled (`temperature > 0`): Without-Replacement sequential draws using stateless
-///   `Stream::TreeDraft(j)` (`j == 0` matches `Stream::Draft` bit-for-bit). If `top_p` truncation
-///   exhausts the nucleus before `fanout` distinct children are drawn, falls back to un-truncated
-///   temperature softmax over remaining finite candidates so every sibling stays distinct and
-///   carries its exact conditional distribution `q^{(j)}` for 100% lossless tree verification.
-pub fn draft_tree_children(
-    logits: &[f32],
-    ids: &[i32],
-    sampling: &Sampling,
-    position: u64,
-    fanout: usize,
-) -> Vec<Proposal> {
-    if fanout == 0 || !logits.first().is_some_and(|top| top.is_finite()) {
-        return Vec::new();
-    }
-    if sampling.is_greedy() {
-        let mut order: Vec<(f32, i32)> = logits
-            .iter()
-            .zip(ids)
-            .filter(|(l, _)| l.is_finite())
-            .map(|(&l, &id)| (l, id))
-            .collect();
-        order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut out = Vec::with_capacity(fanout);
-        for &(_, id) in &order {
-            if out.iter().any(|p: &Proposal| p.token == id) {
-                continue;
-            }
-            out.push(Proposal {
-                position,
-                token: id,
-                q: vec![(id, 1.0)],
-            });
-            if out.len() == fanout {
-                break;
-            }
-        }
-        return out;
-    }
-
-    let Some((base_weights, _base_mass)) = nucleus(logits, ids, sampling, |_| 0) else {
-        return Vec::new();
-    };
-    // Full un-truncated temperature softmax over all finite top-k candidates for fallback when
-    // top_p truncates to fewer than `fanout` tokens.
-    let mut full_scored: Vec<(f64, i32)> = logits
-        .iter()
-        .zip(ids)
-        .filter(|(l, _)| l.is_finite())
-        .map(|(&l, &id)| (f64::from(l), id))
-        .collect();
-    full_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut dedup_full: Vec<(f64, i32)> = Vec::with_capacity(full_scored.len());
-    for (l, id) in full_scored {
-        if !dedup_full.iter().any(|(_, seen)| *seen == id) {
-            dedup_full.push((l, id));
-        }
-    }
-    let temp = f64::from(sampling.temperature);
-    let full_top = dedup_full.first().map_or(0.0, |(l, _)| *l);
-    let full_weights: Vec<(i32, f64)> = dedup_full
-        .iter()
-        .filter_map(|&(l, id)| {
-            let w = ((l - full_top) / temp).exp();
-            (w > 0.0 && w.is_finite()).then_some((id, w))
-        })
-        .collect();
-
-    let mut chosen_ids: Vec<i32> = Vec::with_capacity(fanout);
-    let mut out = Vec::with_capacity(fanout);
-    for j in 0..fanout {
-        let mut rem: Vec<(i32, f64)> = base_weights
-            .iter()
-            .copied()
-            .filter(|(id, _)| !chosen_ids.contains(id))
-            .collect();
-        if rem.is_empty() {
-            rem = full_weights
-                .iter()
-                .copied()
-                .filter(|(id, _)| !chosen_ids.contains(id))
-                .collect();
-        }
-        let mass: f64 = rem.iter().map(|(_, w)| *w).sum();
-        if rem.is_empty() || !(mass > 0.0 && mass.is_finite()) {
-            break;
-        }
-        let u = uniform(sampling.seed, position, Stream::TreeDraft(j as u8));
-        let token = pick(&rem, mass, u);
-        let q: Vec<(i32, f64)> = rem.iter().map(|&(id, w)| (id, w / mass)).collect();
-        chosen_ids.push(token);
-        out.push(Proposal { position, token, q });
-    }
-    out
-}
-
-/// Exact 100% lossless Without-Replacement Sequential Residual Tree Rejection Sampling at one
-/// parent node. Returns `(Some(accepted_child_node), token)` if one of `children` is accepted,
-/// or `(None, bonus_token)` drawn from the exact residual distribution if all children reject
-/// (or if `children` is empty, a plain draw via `Stream::Plain`).
-///
-/// For `children.len() == 1`, matches [`verify`] bit-for-bit.
-pub fn verify_tree_step(
-    logits: &[f32],
-    ids: &[i32],
-    argmax: i32,
-    sampling: &Sampling,
-    position: u64,
-    count: impl Fn(i32) -> u32,
-    children: &[(usize, &Proposal)],
-) -> (Option<usize>, i32) {
-    let Some((weights, mass)) = nucleus(logits, ids, sampling, count) else {
-        let matched = children
-            .iter()
-            .find(|(_, p)| p.token == argmax)
-            .map(|&(node, _)| node);
-        return (matched, argmax);
-    };
-    if children.is_empty() {
-        let tok = pick(
-            &weights,
-            mass,
-            uniform(sampling.seed, position, Stream::Plain),
-        );
-        return (None, tok);
-    }
-
-    let of = |candidates: &[(i32, f64)], id: i32| {
-        candidates
-            .iter()
-            .find(|(candidate, _)| *candidate == id)
-            .map_or(0.0, |(_, weight)| *weight)
-    };
-
-    // Maintain normalized residual target distribution `r` (starts as exact target `p`).
-    let mut r: Vec<(i32, f64)> = weights.iter().map(|&(id, w)| (id, w / mass)).collect();
-
-    for (j, &(child_node, proposal)) in children.iter().enumerate() {
-        let draft = proposal.token;
-        let r_draft = of(&r, draft);
-        let q_draft = of(&proposal.q, draft);
-        let others: Vec<(i32, f64)> = r.iter().copied().filter(|(id, _)| *id != draft).collect();
-
-        if q_draft > 0.0
-            && (others.is_empty()
-                || uniform(sampling.seed, position, Stream::TreeAccept(j as u8)) * q_draft
-                    < r_draft)
-        {
-            return (Some(child_node), draft);
-        }
-
-        // Reject sibling j: update residual r <- max(r - q^{(j)}, 0).
-        // Skip renormalizing on the final sibling so B = 1 matches `sample::verify`
-        // down to the last ULP (same `(residual, total)` passed to `pick`).
-        let mut next_r: Vec<(i32, f64)> = others
-            .iter()
-            .map(|&(id, w)| (id, w - of(&proposal.q, id)))
-            .filter(|(_, w)| *w > 0.0)
-            .collect();
-        if next_r.is_empty() {
-            next_r = others;
-        }
-        let total: f64 = next_r.iter().map(|(_, w)| *w).sum();
-        if total > 0.0 && total.is_finite() {
-            if j + 1 < children.len() {
-                for (_, w) in &mut next_r {
-                    *w /= total;
-                }
-            }
-            r = next_r;
-        } else {
-            break;
-        }
-    }
-
-    let total: f64 = r.iter().map(|(_, w)| *w).sum();
-    let bonus = if total > 0.0 && total.is_finite() {
-        pick(
-            &r,
-            total,
-            uniform(sampling.seed, position, Stream::Residual),
-        )
-    } else {
-        argmax
-    };
-    (None, bonus)
-}
-
 /// Whether `logits` and `ids` are what `lm_topk` must write for the row
 /// `values` (`--check-topk`): its largest values in descending order,
 /// lowest id first among equal ones, or for a row with a NaN the first
@@ -631,8 +350,8 @@ pub struct SlotSampler {
     presence_mask: Option<Vec<u32>>,
     /// Monotonic version counter incremented when `presence_mask` is enabled or a new bit is set.
     presence_mask_version: u64,
-    /// The proposals behind the drafts of the slot's next verify step
-    /// (`--draft-sampling`); empty otherwise.
+    /// The proposals behind the drafts of the slot's next verify step;
+    /// empty when its drafts are greedy.
     proposals: Vec<Proposal>,
 }
 
@@ -685,36 +404,6 @@ impl SlotSampler {
         self.reply_start
     }
 
-    /// Committed reply-token count for `id` (0 when penalties do not use history).
-    pub fn committed_count(&self, id: i32) -> u32 {
-        self.counts
-            .as_ref()
-            .and_then(|counts| counts.get(&id).copied())
-            .unwrap_or(0)
-    }
-
-    /// Committed reply-token count for `id` plus occurrences among a branch's ancestor
-    /// `ancestor_tokens` (starting at absolute index `base_position`), isolating siblings.
-    pub fn count_with_ancestor_prefix(
-        &self,
-        id: i32,
-        base_position: u64,
-        ancestor_tokens: &[i32],
-    ) -> u32 {
-        let Some(counts) = &self.counts else {
-            return 0;
-        };
-        let prompt = self
-            .reply_start
-            .saturating_sub(base_position)
-            .min(ancestor_tokens.len() as u64) as usize;
-        let in_branch = ancestor_tokens[prompt..]
-            .iter()
-            .filter(|&&tok| tok == id)
-            .count() as u32;
-        counts.get(&id).copied().unwrap_or(0) + in_branch
-    }
-
     /// Hands over the proposals the slot's next verify step's drafts were
     /// drawn from, in draft order. They are used by that step only.
     pub fn set_proposals(&mut self, proposals: Vec<Proposal>) {
@@ -737,22 +426,11 @@ impl SlotSampler {
     /// speculative-sampling rule ([`verify`]). Otherwise every row is a
     /// plain draw, which is exact for any draft once the caller accepts
     /// only equal tokens.
-    pub fn rows(
-        &self,
-        logits: &[f32],
-        ids: &[i32],
-        argmax: &[i32],
-        inputs: &[i64],
-        at: u64,
-        first: usize,
-    ) -> Vec<i32> {
-        self.rows_with_presence_applied(logits, ids, argmax, inputs, at, first, false)
-    }
-
-    /// Like [`Self::rows`], but when `presence_already_applied` is true the
-    /// candidate `logits` already had `presence_penalty` subtracted on the GPU
-    /// across the full vocabulary (`--fast-presence-topk20`), so host sampling
-    /// skips re-applying penalties while keeping proposals and streams exact.
+    ///
+    /// When `presence_already_applied` is true the candidate `logits`
+    /// already had `presence_penalty` subtracted on the GPU across the full
+    /// vocabulary (`--fast-presence-topk20`), so host sampling skips
+    /// re-applying penalties while keeping proposals and streams exact.
     pub fn rows_with_presence_applied(
         &self,
         logits: &[f32],
@@ -863,13 +541,13 @@ mod tests {
                 ..Sampling::GREEDY
             };
             // Greedy returns the device argmax even when it is not candidate 0.
-            assert_eq!(sample(&logits, &ids, 99, &greedy, seed, |_| 5), 99);
+            assert_eq!(verify(&logits, &ids, 99, &greedy, seed, |_| 5, None), 99);
             let top1 = Sampling {
                 seed,
                 top_k: 1,
                 ..warm(1.0)
             };
-            assert_eq!(sample(&logits, &ids, 99, &top1, seed, |_| 0), 40);
+            assert_eq!(verify(&logits, &ids, 99, &top1, seed, |_| 0, None), 40);
         }
     }
 
@@ -883,29 +561,6 @@ mod tests {
             ids[index] = *id;
         }
         (logits, ids)
-    }
-
-    #[test]
-    fn draft_tree_children_filters_zero_underflow_weights_in_fallback() {
-        let sampling = Sampling {
-            temperature: 0.01,
-            top_p: 0.1,
-            top_k: 20,
-            seed: 42,
-            ..Sampling::GREEDY
-        };
-        // Token 10 has logit 100.0; token 11 has logit 0.0 -> (0-100)/0.01 = -10000 -> exp() == 0.0.
-        let logits = [100.0f32, 0.0, -50.0];
-        let ids = [10i32, 11, 12];
-        let props = draft_tree_children(&logits, &ids, &sampling, 5, 2);
-        assert_eq!(props.len(), 1);
-        assert_eq!(props[0].token, 10);
-        for p in &props {
-            assert!(
-                p.q.iter().all(|&(_, prob)| prob > 0.0 && prob.is_finite()),
-                "fallback must never emit zero-weight proposal tokens"
-            );
-        }
     }
 
     #[test]
@@ -939,13 +594,14 @@ mod tests {
                 let token = proposal.token;
                 let mut sampler = SlotSampler::new(sampling, 0);
                 sampler.set_proposals(vec![proposal]);
-                let emitted = sampler.rows(
+                let emitted = sampler.rows_with_presence_applied(
                     &target_logits,
                     &ids,
                     &[ids[0]],
                     &[50, i64::from(token)],
                     99,
                     0,
+                    false,
                 )[0];
                 branches[usize::from(emitted != token)][emitted as usize] += 1;
             }

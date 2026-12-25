@@ -39,10 +39,11 @@ use super::engine::{
     BatchEvent, BatchedEngine, Engine, EngineContexts, GenerateOutcome, GroupMember,
 };
 use super::openai::{
-    ApiError, ChatRequest, SamplingPolicy, Usage, chunk_json, completion_json, models_json, parse_chat_request_with_format, sse_done, sse_event, tokenize_json,
-    tool_call_json, usage_chunk_json, with_reasoning,
+    ApiError, ChatRequest, SamplingPolicy, Usage, chunk_json, completion_json, models_json,
+    parse_chat_request, sse_done, sse_event, tokenize_json, tool_call_json, usage_chunk_json,
+    with_reasoning,
 };
-use super::thinking::{self, Part, ReplyFormat, ReplyStream};
+use super::thinking::{self, Part, ReplyStream};
 use super::tokenizer::{MAX_BATCH_IDS, MAX_DECODE_ROWS, Tokenizer, TokenizerError, unmark};
 use super::tool_calls::ToolCall;
 use crate::executor::DEFAULT_MAX_CONTEXT;
@@ -65,10 +66,6 @@ pub struct ServeConfig {
     pub allow_nongreedy_as_greedy: bool,
     /// Defaults for omitted request fields on workers that support sampling.
     pub sampling: Sampling,
-    /// The worker uses the sampled batch interface even with a single available slot.
-    pub single_slot_sampling: bool,
-    /// Separate live KV banks from decode batch width on resident workers.
-    pub resident_slots: Option<usize>,
     /// `--model-card-sampling` uses checkpoint defaults for omitted fields.
     pub model_card_sampling: bool,
     /// Requests waiting behind the running one; beyond this, 429.
@@ -79,23 +76,17 @@ pub struct ServeConfig {
     /// Whether a request that sends neither `enable_thinking` nor
     /// `reasoning_effort` thinks (`--thinking`).
     pub thinking: bool,
-    /// Opt-in fast tokenizer/IPC path (`--fast-tokenizer-ipc`):
-    /// tokenizer prefix+exact cache, pipelined prompt encoder, fast stream/non-stream
-    /// detokenization, and `TCP_NODELAY`.
-    pub fast_tokenizer_ipc: bool,
-    /// Reply wire format.
-    pub reply_format: ReplyFormat,
 }
 
 impl ServeConfig {
     pub(super) fn admission_slots(&self) -> usize {
-        self.resident_slots.unwrap_or(self.max_batch).max(1)
+        self.max_batch.max(1)
     }
     /// How requests' sampling fields are treated (docs/sampling.md).
     pub fn sampling_policy(&self) -> SamplingPolicy {
         if self.allow_nongreedy_as_greedy {
             SamplingPolicy::Ignore
-        } else if self.max_batch > 1 || self.single_slot_sampling {
+        } else if self.max_batch > 1 {
             if self.model_card_sampling {
                 SamplingPolicy::MODEL_CARD
             } else {
@@ -115,14 +106,10 @@ impl Default for ServeConfig {
             max_context: DEFAULT_MAX_CONTEXT,
             allow_nongreedy_as_greedy: false,
             sampling: Sampling::GREEDY,
-            single_slot_sampling: false,
-            resident_slots: None,
             model_card_sampling: false,
             max_queued: 16,
             max_batch: 1,
             thinking: false,
-            fast_tokenizer_ipc: false,
-            reply_format: ReplyFormat::Qwen,
         }
     }
 }
@@ -130,7 +117,6 @@ impl Default for ServeConfig {
 /// Events from the worker thread to one HTTP request.
 pub(super) enum Event {
     Started {
-        worker_id: u64,
         prompt_tokens: usize,
     },
     Delta(String),
@@ -141,7 +127,6 @@ pub(super) enum Event {
     /// `text` is the whole reply, or with thinking or tools its content
     /// outside `reasoning` and the returned `tool_calls`.
     Finished {
-        token_ids: Vec<i32>,
         finish_reason: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
@@ -228,7 +213,6 @@ pub(super) struct Job {
     pub(super) _inflight: InFlight,
     /// `POST /tokenize` (batched worker only): reply with the prompt ids.
     pub(super) tokenize_only: bool,
-    pub(super) reply_format: ReplyFormat,
 }
 
 /// One coalescing wake channel for job arrival, tokenizer replies and disconnects.
@@ -263,7 +247,10 @@ impl<T> WakingSender<T> {
     }
 }
 
-/// Handle to the worker thread; submit through the HTTP server.
+/// Handle to the worker thread; submit through the HTTP server. The thread
+/// is never joined: the server state may still hold a job sender, and a long
+/// generation must not block teardown. It ends when every sender drops, or
+/// with the process.
 pub struct WorkerHandle {
     pub(super) jobs: Arc<WakingSender<Job>>,
     pub(super) inflight: Arc<AtomicUsize>,
@@ -273,18 +260,9 @@ pub struct WorkerHandle {
     /// worker stops, `/health` reports 503, and the operator/supervisor
     /// restarts the process (docs/native-serve.md).
     pub(super) dead: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WorkerHandle {
-    pub fn inflight(&self) -> usize {
-        self.inflight.load(Ordering::Relaxed)
-    }
-
-    pub fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Relaxed)
-    }
-
     #[cfg(test)]
     pub(super) fn test_channel() -> (Self, mpsc::UnboundedReceiver<Job>) {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -293,24 +271,9 @@ impl WorkerHandle {
                 jobs: Arc::new(WakingSender { tx, wake: None }),
                 inflight: Arc::new(AtomicUsize::new(0)),
                 dead: Arc::new(AtomicBool::new(false)),
-                thread: None,
             },
             rx,
         )
-    }
-}
-
-impl Drop for WorkerHandle {
-    fn drop(&mut self) {
-        // Closing the job channel ends the worker loop between requests.
-        // The handle is the only sender owner via job_sender() clones held
-        // by the server state; see Server::start.
-        if let Some(thread) = self.thread.take() {
-            // Do not join: the server state may still hold a sender clone,
-            // and a long generation must not block test teardown. The
-            // thread exits with the process / when all senders drop.
-            drop(thread);
-        }
     }
 }
 
@@ -325,21 +288,6 @@ impl Drop for WorkerHandle {
 /// waits on it between generation rounds. Each is its own helper
 /// process.
 pub fn spawn_worker<F>(eos_ids: Vec<i64>, factory: F) -> Result<WorkerHandle, String>
-where
-    F: FnOnce() -> Result<
-            (
-                Box<dyn Engine>,
-                Box<dyn Tokenizer>,
-                Box<dyn Tokenizer + Send>,
-            ),
-            String,
-        > + Send
-        + 'static,
-{
-    spawn_worker_with_contexts(eos_ids, move |_| factory())
-}
-
-pub fn spawn_worker_with_contexts<F>(eos_ids: Vec<i64>, factory: F) -> Result<WorkerHandle, String>
 where
     F: for<'ctx> FnOnce(
             &'ctx mut EngineContexts,
@@ -357,7 +305,7 @@ where
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
     let inflight = Arc::new(AtomicUsize::new(0));
     let dead = Arc::new(AtomicBool::new(false));
-    let thread = {
+    {
         let dead = Arc::clone(&dead);
         std::thread::spawn(move || {
             let mut contexts = EngineContexts::default();
@@ -371,7 +319,8 @@ where
                     return;
                 }
             };
-            let (detok_tx, mut notice_rx, detok_thread) = spawn_detok_thread(detok_tokenizer, None);
+            let (detok_tx, mut notice_rx, detok_thread) =
+                spawn_detok_thread(detok_tokenizer, None, false);
             let mut next_id: u64 = 1;
             let mut fatal = false;
             while let Some(job) = rx.blocking_recv() {
@@ -419,14 +368,13 @@ where
                 eprintln!("sm80-serve: detokenization thread panicked; marking engine dead");
                 dead.store(true, Ordering::Relaxed);
             }
-        })
-    };
+        });
+    }
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(WorkerHandle {
             jobs: Arc::new(WakingSender { tx, wake: None }),
             inflight,
             dead,
-            thread: Some(thread),
         }),
         Ok(Err(error)) => Err(error),
         Err(_) => Err("engine worker thread died during startup".to_owned()),
@@ -629,7 +577,6 @@ fn run_job(
         events,
         cancel,
         _inflight,
-        reply_format,
         tokenize_only,
         ..
     } = job;
@@ -680,10 +627,7 @@ fn run_job(
         }
     };
     let prompt_tokens = prompt_ids.len();
-    if !send(Event::Started {
-        worker_id: id,
-        prompt_tokens,
-    }) {
+    if !send(Event::Started { prompt_tokens }) {
         return false;
     }
     // Hand text delivery to the detokenization thread. This thread is
@@ -694,25 +638,24 @@ fn run_job(
         id,
         events: events.clone(),
         stream: request.stream,
-        return_token_ids: request.return_token_ids,
         thinking: request.thinking,
-        reply_format,
         tools: request.tools,
         prompt_tokens,
         cached_tokens: 0,
         started,
         inflight: _inflight,
     });
-    if registered.is_err() {
+    let fail_detok_gone = || {
         dead.store(true, Ordering::Release);
-        let _ = send(Event::Failed(ApiError::internal(
-            "detokenization thread is not running",
-        )));
-        return true;
+        let _ = send(Event::Failed(detok_gone()));
+        true
+    };
+    if registered.is_err() {
+        return fail_detok_gone();
     }
     let mut abort: Option<SerialAbort> = None;
     let cancel_prefill = Arc::clone(&cancel);
-    let outcome = engine.generate_with_cancel(
+    let outcome = engine.generate(
         &prompt_ids,
         max_tokens,
         eos_ids,
@@ -752,11 +695,7 @@ fn run_job(
             // state, Finish is a no-op there and the client already
             // has its Failed event.
             if detok.send(DetokMsg::Finish { id, stop }).is_err() {
-                dead.store(true, Ordering::Release);
-                let _ = send(Event::Failed(ApiError::internal(
-                    "detokenization thread is not running",
-                )));
-                return true;
+                return fail_detok_gone();
             }
             false
         }
@@ -768,13 +707,7 @@ fn run_job(
                 let _ = detok.send(DetokMsg::Abort { id });
                 false
             }
-            Some(SerialAbort::DetokGone) => {
-                dead.store(true, Ordering::Release);
-                let _ = send(Event::Failed(ApiError::internal(
-                    "detokenization thread is not running",
-                )));
-                true
-            }
+            Some(SerialAbort::DetokGone) => fail_detok_gone(),
             // Client disconnect (or an engine abort with no recorded
             // cause): the detok state still needs its terminal.
             Some(SerialAbort::Cancel) | None => {
@@ -823,11 +756,8 @@ enum DetokMsg {
         events: mpsc::UnboundedSender<Event>,
         /// Whether the client requested SSE streaming (`stream: true`).
         stream: bool,
-        return_token_ids: bool,
         /// The reply starts with reasoning, up to `</think>`.
         thinking: bool,
-        /// Wire format of generated replies.
-        reply_format: ReplyFormat,
         /// The request's declared tools; any make the answer go through
         /// the tool-call parser.
         tools: Vec<Value>,
@@ -879,8 +809,6 @@ struct Reply {
 struct DetokState {
     events: mpsc::UnboundedSender<Event>,
     stream: bool,
-    return_token_ids: bool,
-    reply_format: ReplyFormat,
     ids: Vec<i32>,
     detokenizer: WindowDetokenizer,
     /// `Some` for a request that thinks or declared tools.
@@ -905,6 +833,11 @@ impl DetokState {
         } = self;
         drop(_inflight);
         let _ = events.send(event);
+    }
+
+    fn fail_decode(self, error: TokenizerError) {
+        self.log("detokenize_failed");
+        self.finish_with(Event::Failed(tokenizer_api_error("detokenization", error)));
     }
 
     fn append_tokens(&mut self, tokens: &[i32]) -> usize {
@@ -967,7 +900,7 @@ impl DetokState {
         let was_reasoning = reasoning(self);
         let delivered = self.deliver(text, false);
         let is_reasoning = reasoning(self);
-        if was_reasoning && !is_reasoning && self.reply_format == ReplyFormat::Qwen {
+        if was_reasoning && !is_reasoning {
             let closed = if let Some(close_id) = qwen_think_close_id
                 && let Some(rel) = self.ids[from..].iter().position(|&tok| tok == close_id)
             {
@@ -1054,36 +987,25 @@ impl DetokState {
     fn log(&self, status: &str) {
         let log_full_ids = std::env::var_os("SM80_LOG_GENERATED_IDS")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if log_full_ids || self.ids.len() <= 16 {
-            eprintln!(
-                "sm80-serve request: status={status} prompt_tokens={} \
-                 completion_tokens={} generated_ids={:?} \
-                 detokenize_ms={:.3} decode_calls={} total_ms={:.3} cached_tokens={}",
-                self.prompt_tokens,
-                self.completion_tokens,
-                self.ids,
-                self.detokenizer.decode_time.as_secs_f64() * 1e3,
-                self.detokenizer.decode_calls,
-                self.started.elapsed().as_secs_f64() * 1e3,
-                self.cached_tokens,
-            );
+        let ids = if log_full_ids || self.ids.len() <= 16 {
+            format!("generated_ids={:?}", self.ids)
         } else {
-            let head = &self.ids[..8];
-            let tail = &self.ids[self.ids.len() - 4..];
-            eprintln!(
-                "sm80-serve request: status={status} prompt_tokens={} \
-                 completion_tokens={} generated_ids_head={:?} generated_ids_tail={:?} \
-                 detokenize_ms={:.3} decode_calls={} total_ms={:.3} cached_tokens={}",
-                self.prompt_tokens,
-                self.completion_tokens,
-                head,
-                tail,
-                self.detokenizer.decode_time.as_secs_f64() * 1e3,
-                self.detokenizer.decode_calls,
-                self.started.elapsed().as_secs_f64() * 1e3,
-                self.cached_tokens,
-            );
-        }
+            format!(
+                "generated_ids_head={:?} generated_ids_tail={:?}",
+                &self.ids[..8],
+                &self.ids[self.ids.len() - 4..],
+            )
+        };
+        eprintln!(
+            "sm80-serve request: status={status} prompt_tokens={} completion_tokens={} {ids} \
+             detokenize_ms={:.3} decode_calls={} total_ms={:.3} cached_tokens={}",
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.detokenizer.decode_time.as_secs_f64() * 1e3,
+            self.detokenizer.decode_calls,
+            self.started.elapsed().as_secs_f64() * 1e3,
+            self.cached_tokens,
+        );
     }
 }
 
@@ -1113,16 +1035,14 @@ fn run_detok_loop(
                 id,
                 events,
                 stream,
-                return_token_ids,
                 thinking,
-                reply_format,
                 tools,
                 prompt_tokens,
                 cached_tokens,
                 started,
                 inflight,
             } => {
-                if reply_format == ReplyFormat::Qwen && thinking && qwen_think_close_id.is_none() {
+                if thinking && qwen_think_close_id.is_none() {
                     qwen_think_close_id = Some(thinking::close_id(tokenizer).ok());
                 }
                 let needs_reply = thinking || !tools.is_empty();
@@ -1131,12 +1051,10 @@ fn run_detok_loop(
                     DetokState {
                         events,
                         stream,
-                        return_token_ids,
-                        reply_format,
                         ids: Vec::new(),
                         detokenizer: WindowDetokenizer::new(),
                         reply: needs_reply.then(|| Reply {
-                            stream: ReplyStream::with_format(reply_format, thinking, tools),
+                            stream: ReplyStream::new(thinking, tools),
                             thinking,
                             reasoning: String::new(),
                             reasoning_tokens: None,
@@ -1236,11 +1154,7 @@ fn run_detok_loop(
                     }
                     let state = states.remove(&id).expect("active decode slot");
                     if let Err(error) = delivered {
-                        state.log("detokenize_failed");
-                        state.finish_with(Event::Failed(tokenizer_api_error(
-                            "detokenization",
-                            error,
-                        )));
+                        state.fail_decode(error);
                     } else {
                         state.log("aborted");
                         drop(state);
@@ -1272,11 +1186,7 @@ fn run_detok_loop(
                             if let Err(error) =
                                 state.count_buffered_reasoning_tokens(tokenizer, qwen_close)
                             {
-                                state.log("detokenize_failed");
-                                state.finish_with(Event::Failed(tokenizer_api_error(
-                                    "detokenization",
-                                    error,
-                                )));
+                                state.fail_decode(error);
                                 continue;
                             }
                             state.log(if stop { "stop" } else { "length" });
@@ -1303,13 +1213,7 @@ fn run_detok_loop(
                                 ),
                                 None => (unmark(text), None, None, Vec::new()),
                             };
-                        let token_ids = if state.return_token_ids {
-                            std::mem::take(&mut state.ids)
-                        } else {
-                            Vec::new()
-                        };
                         state.finish_with(Event::Finished {
-                            token_ids,
                             finish_reason: if !tool_calls.is_empty() {
                                 "tool_calls"
                             } else if stop {
@@ -1326,13 +1230,7 @@ fn run_detok_loop(
                             tool_calls,
                         });
                     }
-                    Err(error) => {
-                        state.log("detokenize_failed");
-                        state.finish_with(Event::Failed(tokenizer_api_error(
-                            "detokenization",
-                            error,
-                        )));
-                    }
+                    Err(error) => state.fail_decode(error),
                 }
             }
             DetokMsg::Abort { id } => {
@@ -1366,17 +1264,6 @@ fn run_detok_loop(
 
 /// Spawns the detokenization thread and its two channels.
 fn spawn_detok_thread(
-    tokenizer: Box<dyn Tokenizer + Send>,
-    wake: Option<WakeOnDrop>,
-) -> (
-    std_mpsc::Sender<DetokMsg>,
-    mpsc::UnboundedReceiver<DetokNotice>,
-    std::thread::JoinHandle<()>,
-) {
-    spawn_detok_thread_with_options(tokenizer, wake, false)
-}
-
-fn spawn_detok_thread_with_options(
     mut tokenizer: Box<dyn Tokenizer + Send>,
     wake: Option<WakeOnDrop>,
     fast_detok: bool,
@@ -1426,7 +1313,6 @@ fn admit_job(
         events,
         cancel,
         _inflight,
-        reply_format,
         ..
     } = job;
     let send = |event: Event| events.send(event).is_ok();
@@ -1461,9 +1347,7 @@ fn admit_job(
                 id,
                 events: events.clone(),
                 stream: request.stream,
-                return_token_ids: request.return_token_ids,
                 thinking: request.thinking,
-                reply_format,
                 tools: request.tools,
                 prompt_tokens,
                 cached_tokens,
@@ -1472,15 +1356,12 @@ fn admit_job(
             });
             if registered.is_err() {
                 dead.store(true, Ordering::Release);
-                let error = ApiError::internal("detokenization thread is not running");
+                let error = detok_gone();
                 let _ = engine.cancel(id);
                 let _ = send(Event::Failed(error.clone()));
                 return AdmitOutcome::Fatal(error);
             }
-            let _ = send(Event::Started {
-                worker_id: id,
-                prompt_tokens,
-            });
+            let _ = send(Event::Started { prompt_tokens });
             AdmitOutcome::Active(Box::new(ActiveJob { id, cancel }))
         }
         Err(error) if error.status == 400 => {
@@ -1502,16 +1383,6 @@ const MEMBER_GONE: &str = "a start group member disconnected before the group st
 /// Jobs taken off the channel between two scheduler steps, so a client
 /// looping on `/tokenize` cannot keep the engine from stepping.
 const JOBS_PER_STEP: usize = 16;
-const RESIDENT_PROMPT_FILL_WAIT: Duration = Duration::from_millis(10);
-// A cheap size hint before we know the actual token count. Only affects coalescing.
-const SHORT_CHAT_BYTES_PER_TOKEN: usize = 4;
-
-/// All tokenizer wakes and replacements before a GPU step share one deadline.
-fn remaining_fill_wait(deadline: &mut Option<Instant>, now: Instant) -> Option<Duration> {
-    let end = *deadline.get_or_insert(now + RESIDENT_PROMPT_FILL_WAIT);
-    end.checked_duration_since(now)
-        .filter(|wait| !wait.is_zero())
-}
 
 struct PromptInput {
     messages: Vec<super::openai::Message>,
@@ -1611,6 +1482,10 @@ fn encoder_gone() -> ApiError {
     ApiError::unavailable("prompt encoding thread is not running")
 }
 
+fn detok_gone() -> ApiError {
+    ApiError::internal("detokenization thread is not running")
+}
+
 enum PromptState {
     Unencoded,
     Encoding,
@@ -1622,8 +1497,6 @@ struct WaitingJob {
     ticket: u64,
     started: Instant,
     prompt: PromptState,
-    // The encoder takes ownership of messages before the admission loop sees them.
-    single_text_bytes: Option<usize>,
 }
 
 struct EncodedJob {
@@ -1729,18 +1602,11 @@ fn fail_waiting(entry: &Queued, error: &ApiError) {
 fn enqueue_job(job: Job, ticket: u64, queue: &mut VecDeque<Queued>, group_wait: Duration) {
     let started = Instant::now();
     let start = job.request.start_group.clone();
-    let single_text_bytes = match job.request.messages.as_slice() {
-        [m] if !m.native_fallback && m.extra.is_empty() && job.request.tools.is_empty() => {
-            Some(m.content.len())
-        }
-        _ => None,
-    };
     let waiting = WaitingJob {
         job,
         ticket,
         started,
         prompt: PromptState::Unencoded,
-        single_text_bytes,
     };
     let Some(start) = start else {
         queue.push_back(if waiting.job.tokenize_only {
@@ -1934,7 +1800,7 @@ fn admit_group(
             thinking_answer_reserve: member.job.request.thinking_answer_reserve,
         })
         .collect();
-    let cached_tokens = match engine.submit_group_cached(submitted, &hints) {
+    let cached_tokens = match engine.submit_group(submitted, &hints) {
         Ok(cached_tokens) => cached_tokens,
         Err(error) => {
             if error.status != 400 {
@@ -1957,30 +1823,24 @@ fn admit_group(
             events,
             cancel,
             _inflight,
-            reply_format,
             ..
         } = member.job;
         // A member whose client is already gone trips its cancel flag;
         // the sweep then fails the group through the scheduler.
-        let _ = events.send(Event::Started {
-            worker_id: id,
-            prompt_tokens,
-        });
+        let _ = events.send(Event::Started { prompt_tokens });
         detok
             .send(DetokMsg::Register {
                 id,
                 events,
                 stream: request.stream,
-                return_token_ids: request.return_token_ids,
                 thinking: request.thinking,
-                reply_format,
                 tools: request.tools,
                 prompt_tokens,
                 cached_tokens,
                 started: member.started,
                 inflight: _inflight,
             })
-            .map_err(|_| ApiError::internal("detokenization thread is not running"))?;
+            .map_err(|_| detok_gone())?;
         actives.push(ActiveJob { id, cancel });
     }
     Ok(actives)
@@ -2019,7 +1879,6 @@ fn run_batched_loop(
     let mut ticket = 0;
     let mut channel_closed = false;
     let mut events: Vec<BatchEvent> = Vec::new();
-    let mut fill_deadline = None;
     let fail_fatal = |actives: Vec<ActiveJob>,
                       queue: &mut VecDeque<Queued>,
                       mut rx: mpsc::UnboundedReceiver<Job>,
@@ -2051,12 +1910,7 @@ fn run_batched_loop(
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return fail_fatal(
-                        actives,
-                        &mut queue,
-                        rx,
-                        ApiError::internal("detokenization thread is not running"),
-                    );
+                    return fail_fatal(actives, &mut queue, rx, detok_gone());
                 }
             }
         }
@@ -2082,7 +1936,6 @@ fn run_batched_loop(
         if let Err(error) = encode_progress {
             return fail_fatal(actives, &mut queue, rx, error);
         }
-        let mut pending_fill = false;
         while let Some((position, need)) = queue
             .iter()
             .enumerate()
@@ -2097,14 +1950,6 @@ fn run_batched_loop(
                 .iter()
                 .any(|waiting| !matches!(waiting.prompt, PromptState::Ready(_)))
             {
-                if let Queued::Single(waiting) = entry
-                    && let Some(chunk) = engine.initial_resident_chunk()
-                    && waiting
-                        .single_text_bytes
-                        .is_some_and(|len| len <= chunk.saturating_mul(SHORT_CHAT_BYTES_PER_TOKEN))
-                {
-                    pending_fill = true;
-                }
                 break;
             }
             match queue.remove(position).expect("position just found") {
@@ -2132,9 +1977,6 @@ fn run_batched_loop(
         if actives.is_empty() {
             if channel_closed {
                 return false;
-            }
-            if queue.is_empty() && taken == 0 {
-                fill_deadline = None;
             }
             // A coalesced wake may stand for more than one batch of jobs.
             if taken < JOBS_PER_STEP {
@@ -2170,19 +2012,10 @@ fn run_batched_loop(
         if actives.is_empty() {
             continue;
         }
-        // Coalesce simple short arrivals during initial prefill. Replacing a cancelled
-        // queue head cannot renew this budget, and an established decoder never waits.
-        if pending_fill && let Some(wait) = remaining_fill_wait(&mut fill_deadline, Instant::now())
-        {
-            let _ = wakes.recv_timeout(wait);
-            continue;
-        }
         events.clear();
         if let Err(error) = engine.step(&mut events) {
             return fail_fatal(actives, &mut queue, rx, error);
         }
-        // Prefill can outlast the wait while other prompts are still arriving.
-        fill_deadline = None;
         // Forward the whole step before stepping again: one Tokens
         // batch per request (first-seen order), then every Finish, so
         // a request's terminal always follows its last token batch.
@@ -2217,14 +2050,8 @@ fn run_batched_loop(
             let _ = detok.send(DetokMsg::Fail { id, error });
         }
         for (id, tokens) in batches {
-            let sent = detok.send(DetokMsg::Tokens { id, tokens });
-            if sent.is_err() {
-                return fail_fatal(
-                    actives,
-                    &mut queue,
-                    rx,
-                    ApiError::internal("detokenization thread is not running"),
-                );
+            if detok.send(DetokMsg::Tokens { id, tokens }).is_err() {
+                return fail_fatal(actives, &mut queue, rx, detok_gone());
             }
         }
         for (id, stop) in finishes {
@@ -2233,68 +2060,28 @@ fn run_batched_loop(
             };
             actives.remove(position);
             if detok.send(DetokMsg::Finish { id, stop }).is_err() {
-                return fail_fatal(
-                    actives,
-                    &mut queue,
-                    rx,
-                    ApiError::internal("detokenization thread is not running"),
-                );
+                return fail_fatal(actives, &mut queue, rx, detok_gone());
             }
         }
     }
 }
 
+/// The engine, the prompt encoder's tokenizer and the detokenizer's.
+pub type BatchedWorker<'ctx> = (
+    Box<dyn BatchedEngine + 'ctx>,
+    Box<dyn Tokenizer + Send>,
+    Box<dyn Tokenizer + Send>,
+);
+
 /// Batched counterpart of [`spawn_worker`]. The factory still loads the
 /// engine and both helpers on the scheduler thread for the startup handshake.
 /// Each helper moves to its own thread before serving requests.
-pub fn spawn_worker_batched<F>(factory: F) -> Result<WorkerHandle, String>
+/// `fast_tokenizer_ipc` (`--fast-tokenizer-ipc`) turns on the pipelined prompt
+/// encoder and fast stream/non-stream detokenization.
+pub fn spawn_worker_batched<F>(fast_tokenizer_ipc: bool, factory: F) -> Result<WorkerHandle, String>
 where
-    F: FnOnce() -> Result<
-            (
-                Box<dyn BatchedEngine>,
-                Box<dyn Tokenizer + Send>,
-                Box<dyn Tokenizer + Send>,
-            ),
-            String,
-        > + Send
-        + 'static,
-{
-    spawn_worker_batched_with_fast_ipc(false, factory)
-}
-
-pub fn spawn_worker_batched_with_fast_ipc<F>(
-    fast_tokenizer_ipc: bool,
-    factory: F,
-) -> Result<WorkerHandle, String>
-where
-    F: FnOnce() -> Result<
-            (
-                Box<dyn BatchedEngine>,
-                Box<dyn Tokenizer + Send>,
-                Box<dyn Tokenizer + Send>,
-            ),
-            String,
-        > + Send
-        + 'static,
-{
-    spawn_worker_batched_with_contexts(fast_tokenizer_ipc, move |_| factory())
-}
-
-pub fn spawn_worker_batched_with_contexts<F>(
-    fast_tokenizer_ipc: bool,
-    factory: F,
-) -> Result<WorkerHandle, String>
-where
-    F: for<'ctx> FnOnce(
-            &'ctx mut EngineContexts,
-        ) -> Result<
-            (
-                Box<dyn BatchedEngine + 'ctx>,
-                Box<dyn Tokenizer + Send>,
-                Box<dyn Tokenizer + Send>,
-            ),
-            String,
-        > + Send
+    F: for<'ctx> FnOnce(&'ctx mut EngineContexts) -> Result<BatchedWorker<'ctx>, String>
+        + Send
         + 'static,
 {
     let (tx, rx) = mpsc::unbounded_channel::<Job>();
@@ -2303,7 +2090,7 @@ where
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
     let inflight = Arc::new(AtomicUsize::new(0));
     let dead = Arc::new(AtomicBool::new(false));
-    let thread = {
+    {
         let dead = Arc::clone(&dead);
         let wake = wake.clone();
         std::thread::spawn(move || {
@@ -2318,12 +2105,10 @@ where
             let encoder = PromptEncoder::spawn_with_capacity(
                 tokenizer,
                 wake.clone(),
-                engine
-                    .resident_slot_limit()
-                    .unwrap_or(if fast_tokenizer_ipc { 16 } else { 1 }),
+                if fast_tokenizer_ipc { 16 } else { 1 },
             );
             let (detok_tx, mut notice_rx, detok_thread) =
-                spawn_detok_thread_with_options(detok_tokenizer, Some(wake), fast_tokenizer_ipc);
+                spawn_detok_thread(detok_tokenizer, Some(wake), fast_tokenizer_ipc);
             let _ = ready_tx.send(Ok(()));
             let fatal = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_batched_loop(
@@ -2360,8 +2145,8 @@ where
                 eprintln!("sm80-serve: detokenization thread panicked; marking engine dead");
                 dead.store(true, Ordering::Relaxed);
             }
-        })
-    };
+        });
+    }
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(WorkerHandle {
             jobs: Arc::new(WakingSender {
@@ -2370,7 +2155,6 @@ where
             }),
             inflight,
             dead,
-            thread: Some(thread),
         }),
         Ok(Err(error)) => Err(error),
         Err(_) => Err("engine worker thread died during startup".to_owned()),
@@ -2396,27 +2180,13 @@ pub struct Server {
 }
 
 impl Server {
-    /// Binds and serves on the current tokio runtime. `worker` is kept
-    /// alive by the server's job sender; dropping the server stops
+    /// Binds and serves on the current tokio runtime. The workers are kept
+    /// alive by the router's job senders; dropping the server stops
     /// accepting but a running generation finishes on its thread.
     pub fn start(
         listen: SocketAddr,
         config: ServeConfig,
-        worker: &WorkerHandle,
-    ) -> Result<Self, BoxError> {
-        let router = Arc::new(DpRouter::single(
-            worker,
-            config.admission_slots(),
-            config.max_queued,
-        ));
-        Self::start_dp(listen, config, router)
-    }
-
-    /// Binds and serves across a multi-replica [`DpRouter`] (`--dp 1` or `--dp 2`).
-    pub fn start_dp(
-        listen: SocketAddr,
-        config: ServeConfig,
-        router: Arc<DpRouter>,
+        router: DpRouter,
     ) -> Result<Self, BoxError> {
         let listener = std::net::TcpListener::bind(listen)?;
         listener.set_nonblocking(true)?;
@@ -2424,7 +2194,7 @@ impl Server {
         let listener = TcpListener::from_std(listener)?;
         let state = AppState {
             config: Arc::new(config),
-            router,
+            router: Arc::new(router),
             next_id: Arc::new(AtomicU64::new(1)),
         };
         let task = tokio::spawn(async move {
@@ -2569,7 +2339,7 @@ async fn chat(
             )));
         }
     };
-    let prepared = match parse_chat_request_with_format(
+    let mut prepared = match parse_chat_request(
         &body,
         &state.config.model,
         state.config.default_max_tokens,
@@ -2582,41 +2352,31 @@ async fn chat(
         },
         state.config.sampling_policy(),
         state.config.thinking,
-        state.config.reply_format,
     ) {
         Ok(prepared) => prepared,
         Err(error) => return api_error_response(&error),
     };
-    let mut prepared = prepared;
     if tokenize_only {
         prepared.start_group = None;
     }
     if let Some(group) = &prepared.start_group
         && group.count > state.config.admission_slots()
     {
-        let limit = state
-            .config
-            .resident_slots
-            .map_or("--max-batch", |_| "resident slots");
         return api_error_response(&ApiError::bad_request(format!(
-            "start_group.count ({}) exceeds {limit} ({})",
+            "start_group.count ({}) exceeds --max-batch ({})",
             group.count,
             state.config.admission_slots()
         )));
     }
     let streaming = prepared.stream;
     let include_usage = prepared.include_usage;
-    let return_token_ids = prepared.return_token_ids;
 
     let cancel = Arc::new(AtomicBool::new(false));
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-    let wake = match state.router.dispatch(
-        prepared,
-        events_tx,
-        Arc::clone(&cancel),
-        tokenize_only,
-        state.config.reply_format,
-    ) {
+    let wake = match state
+        .router
+        .dispatch(prepared, events_tx, Arc::clone(&cancel), tokenize_only)
+    {
         Ok(wake) => wake,
         Err(error) => {
             let mut response = api_error_response(&error);
@@ -2640,11 +2400,8 @@ async fn chat(
 
     // Nothing is sent to the client until the worker has tokenized and
     // validated the request, so those failures stay HTTP errors.
-    let (prompt_tokens, worker_id) = match events_rx.recv().await {
-        Some(Event::Started {
-            prompt_tokens,
-            worker_id,
-        }) => (prompt_tokens, worker_id),
+    let prompt_tokens = match events_rx.recv().await {
+        Some(Event::Started { prompt_tokens }) => prompt_tokens,
         Some(Event::Tokenized(tokens)) => {
             return json_response(
                 StatusCode::OK,
@@ -2663,14 +2420,12 @@ async fn chat(
         }
     };
 
-    let _ = worker_id;
     let id = format!("chatcmpl-{sequence}");
     if !streaming {
         loop {
             match events_rx.recv().await {
                 Some(Event::Delta(_) | Event::Reasoning(_) | Event::ToolCall(_)) => {}
                 Some(Event::Finished {
-                    token_ids,
                     finish_reason,
                     completion_tokens,
                     cached_tokens,
@@ -2680,7 +2435,7 @@ async fn chat(
                     tool_calls,
                     ..
                 }) => {
-                    let mut completion = completion_json(
+                    let completion = completion_json(
                         &id,
                         created,
                         &model,
@@ -2698,9 +2453,6 @@ async fn chat(
                             reasoning_tokens,
                         },
                     );
-                    if return_token_ids {
-                        completion["choices"][0]["token_ids"] = token_ids.into();
-                    }
                     return json_response(
                         StatusCode::OK,
                         match reasoning {
@@ -2723,56 +2475,23 @@ async fn chat(
     let (frames_tx, frames_rx) = mpsc::unbounded_channel::<Bytes>();
     tokio::spawn(async move {
         let send = |text: String| frames_tx.send(Bytes::from(text)).is_ok();
-        if !send(sse_event(&chunk_json(
-            &id,
-            created,
-            &model,
-            json!({"role": "assistant", "content": ""}),
-            None,
-        ))) {
+        let send_delta =
+            |delta: Value| send(sse_event(&chunk_json(&id, created, &model, delta, None)));
+        if !send_delta(json!({"role": "assistant", "content": ""})) {
             return;
         }
         let mut calls = 0;
         loop {
-            match events_rx.recv().await {
-                Some(Event::Delta(text)) => {
-                    if !send(sse_event(&chunk_json(
-                        &id,
-                        created,
-                        &model,
-                        json!({"content": text}),
-                        None,
-                    ))) {
-                        return;
-                    }
-                }
-                Some(Event::Reasoning(text)) => {
-                    if !send(sse_event(&chunk_json(
-                        &id,
-                        created,
-                        &model,
-                        json!({"reasoning_content": text}),
-                        None,
-                    ))) {
-                        return;
-                    }
-                }
+            let delta = match events_rx.recv().await {
+                Some(Event::Delta(text)) => json!({"content": text}),
+                Some(Event::Reasoning(text)) => json!({"reasoning_content": text}),
                 Some(Event::ToolCall(call)) => {
                     let mut entry = tool_call_json(&call_id(calls), &call);
                     entry["index"] = calls.into();
                     calls += 1;
-                    if !send(sse_event(&chunk_json(
-                        &id,
-                        created,
-                        &model,
-                        json!({"tool_calls": [entry]}),
-                        None,
-                    ))) {
-                        return;
-                    }
+                    json!({"tool_calls": [entry]})
                 }
                 Some(Event::Finished {
-                    token_ids,
                     finish_reason,
                     prompt_tokens,
                     completion_tokens,
@@ -2780,11 +2499,7 @@ async fn chat(
                     reasoning_tokens,
                     ..
                 }) => {
-                    let mut finish =
-                        chunk_json(&id, created, &model, json!({}), Some(finish_reason));
-                    if return_token_ids {
-                        finish["choices"][0]["token_ids"] = token_ids.into();
-                    }
+                    let finish = chunk_json(&id, created, &model, json!({}), Some(finish_reason));
                     let _ = send(sse_event(&finish));
                     if include_usage {
                         let _ = send(sse_event(&usage_chunk_json(
@@ -2813,6 +2528,9 @@ async fn chat(
                     ));
                     return;
                 }
+            };
+            if !send_delta(delta) {
+                return;
             }
         }
     });
@@ -2866,20 +2584,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::serve::engine::{BatchedScheduler, FakeBatchBackend, MockEngine, ThinkingBudget};
+    use crate::serve::engine::{BatchedScheduler, FakeBatchBackend, MockEngine};
     use crate::serve::tokenizer::{MOCK_EOS, MOCK_FUNCTION, MockTokenizer, mock_reply_ids};
     use crate::serve::tool_calls::HeaderIds;
-
-    #[test]
-    fn replacing_a_waiting_prompt_cannot_extend_the_resident_fill_budget() {
-        let start = Instant::now();
-        let mut deadline = None;
-        for ms in [0, 1, 5, 9, 10, 11, 500] {
-            let now = start + Duration::from_millis(ms);
-            let wait = remaining_fill_wait(&mut deadline, now);
-            assert_eq!(wait, (ms < 10).then(|| Duration::from_millis(10 - ms)));
-        }
-    }
 
     struct Harness {
         server: Server,
@@ -2893,7 +2600,9 @@ mod tests {
                 max_queued,
                 ..ServeConfig::default()
             };
-            let server = Server::start("127.0.0.1:0".parse().unwrap(), config, &worker).unwrap();
+            let router =
+                DpRouter::new(std::slice::from_ref(&worker), max_batch, max_queued).unwrap();
+            let server = Server::start("127.0.0.1:0".parse().unwrap(), config, router).unwrap();
             Self { server, worker }
         }
 
@@ -2929,7 +2638,7 @@ mod tests {
 
     fn serial(reply: &str) -> Harness {
         let reply = mock_reply_ids(reply);
-        let worker = spawn_worker(vec![i64::from(MOCK_EOS)], move || {
+        let worker = spawn_worker(vec![i64::from(MOCK_EOS)], move |_| {
             Ok((
                 Box::new(MockEngine {
                     reply,
@@ -2951,12 +2660,10 @@ mod tests {
     ) -> Harness {
         let rows: Vec<_> = reply.iter().map(std::slice::from_ref).collect();
         let prompt = (!reply.is_empty()).then(|| FakeBatchBackend::scripted_prompt(&rows));
-        let worker = spawn_worker_batched_with_fast_ipc(true, move || {
+        let worker = spawn_worker_batched(true, move |_| {
             let mut detok = MockTokenizer::default();
             let ids = header.then(|| HeaderIds::read(&mut detok).unwrap());
             let close = thinking::close_id(&mut detok).ok();
-            let budget = budget
-                .map(|max| ThinkingBudget::qwen(max, close.expect("mock tokenizer has </think>")));
             let engine = BatchedScheduler::new(backend, 2, 4, 4096, vec![i64::from(MOCK_EOS)])
                 .with_tool_call_header_newline(ids)
                 .with_think_close_id(close)
@@ -3095,7 +2802,7 @@ mod tests {
             harness.chat(json!({"max_tokens": 1})).await.status(),
             StatusCode::OK
         );
-        assert!(!harness.worker.is_dead());
+        assert!(!harness.worker.dead.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -3219,7 +2926,7 @@ mod tests {
             let response = solo.chat(req).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
-        assert!(!solo.worker.is_dead());
+        assert!(!solo.worker.dead.load(Ordering::Relaxed));
         let ok = solo.chat(json!({})).await;
         assert_eq!(ok.status(), StatusCode::OK);
 
@@ -3227,7 +2934,7 @@ mod tests {
         //    without killing the worker or leaking slots.
         let rows: Vec<_> = reasoning.iter().map(std::slice::from_ref).collect();
         let prompt = FakeBatchBackend::scripted_prompt(&rows);
-        let worker = spawn_worker_batched_with_fast_ipc(true, move || {
+        let worker = spawn_worker_batched(true, move |_| {
             let engine = BatchedScheduler::new(
                 FakeBatchBackend::default(),
                 2,
@@ -3251,7 +2958,7 @@ mod tests {
             .chat(json!({"reasoning_effort": "low", "thinking_budget": 4}))
             .await;
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-        assert!(!no_close.worker.is_dead());
+        assert!(!no_close.worker.dead.load(Ordering::Relaxed));
         let ok = no_close.chat(json!({"reasoning_effort": "none"})).await;
         assert_eq!(ok.status(), StatusCode::OK);
     }

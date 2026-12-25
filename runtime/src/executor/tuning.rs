@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::ExecutorError;
 
@@ -14,21 +14,10 @@ pub struct TuningEntry {
     pub variant: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct TuningMeasurement {
-    pub n: u32,
-    pub k: u32,
-    pub m: u32,
-    pub variant: String,
-    pub median_seconds: f64,
-}
-
-/// W8A16 tile choice per (N, K, M bucket). Measurements are written for the record and ignored
-/// when loading.
+/// W8A16 tile choice per (N, K, M bucket). A table's `measurements` are for the record only.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct W8a16Tuning {
     pub entries: Vec<TuningEntry>,
-    pub measurements: Vec<TuningMeasurement>,
 }
 
 pub const MOE_TUNING_FORMAT: &str = "sm80-moe-tuning/v1";
@@ -40,18 +29,9 @@ pub struct MoeTuningEntry {
     pub variant: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct MoeTuningMeasurement {
-    pub kernel: String,
-    pub m: u32,
-    pub variant: String,
-    pub median_seconds: f64,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MoeTuning {
     pub entries: Vec<MoeTuningEntry>,
-    pub measurements: Vec<MoeTuningMeasurement>,
 }
 
 impl MoeTuning {
@@ -94,28 +74,7 @@ impl MoeTuning {
             }
             entries.push(parsed);
         }
-        Ok(Self {
-            entries,
-            measurements: Vec::new(),
-        })
-    }
-
-    pub fn to_json(&self) -> String {
-        let value = json!({
-            "format": MOE_TUNING_FORMAT,
-            "entries": self.entries.iter().map(|entry| json!({
-                "kernel": entry.kernel,
-                "m_max": entry.m_max,
-                "variant": entry.variant,
-            })).collect::<Vec<_>>(),
-            "measurements": self.measurements.iter().map(|measurement| json!({
-                "kernel": measurement.kernel,
-                "m": measurement.m,
-                "variant": measurement.variant,
-                "median_ms": measurement.median_seconds * 1000.0,
-            })).collect::<Vec<_>>(),
-        });
-        serde_json::to_string_pretty(&value).expect("JSON values serialize") + "\n"
+        Ok(Self { entries })
     }
 
     pub fn select(&self, kernel: &str, m: u32) -> Option<&str> {
@@ -166,30 +125,7 @@ impl W8a16Tuning {
             }
             entries.push(parsed);
         }
-        Ok(Self {
-            entries,
-            measurements: Vec::new(),
-        })
-    }
-
-    pub fn to_json(&self) -> String {
-        let value = json!({
-            "format": TUNING_FORMAT,
-            "entries": self.entries.iter().map(|entry| json!({
-                "n": entry.n,
-                "k": entry.k,
-                "m_max": entry.m_max,
-                "variant": entry.variant,
-            })).collect::<Vec<_>>(),
-            "measurements": self.measurements.iter().map(|measurement| json!({
-                "n": measurement.n,
-                "k": measurement.k,
-                "m": measurement.m,
-                "variant": measurement.variant,
-                "median_ms": measurement.median_seconds * 1000.0,
-            })).collect::<Vec<_>>(),
-        });
-        serde_json::to_string_pretty(&value).expect("JSON values serialize") + "\n"
+        Ok(Self { entries })
     }
 
     /// The variant of the smallest bucket that holds `m`, or None when no bucket does.

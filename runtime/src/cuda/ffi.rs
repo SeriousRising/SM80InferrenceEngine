@@ -12,7 +12,6 @@ pub(crate) type ModuleHandle = *mut c_void;
 pub(crate) type FunctionHandle = *mut c_void;
 pub(crate) type GraphHandle = *mut c_void;
 pub(crate) type GraphExecHandle = *mut c_void;
-pub(crate) type GraphNodeHandle = *mut c_void;
 type DeviceHandle = c_int;
 type DriverResult = c_int;
 
@@ -22,6 +21,7 @@ pub(crate) const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub(crate) const DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 pub(crate) const FUNCTION_ATTRIBUTE_NUM_REGS: c_int = 4;
 pub(crate) const FUNCTION_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
+pub(crate) const STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 
 type Init = unsafe extern "C" fn(c_uint) -> DriverResult;
 type DeviceGetCount = unsafe extern "C" fn(*mut c_int) -> DriverResult;
@@ -31,9 +31,6 @@ type DeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, DeviceHandle) 
 type ContextCreate = unsafe extern "C" fn(*mut ContextHandle, c_uint, DeviceHandle) -> DriverResult;
 type ContextDestroy = unsafe extern "C" fn(ContextHandle) -> DriverResult;
 type ContextSetCurrent = unsafe extern "C" fn(ContextHandle) -> DriverResult;
-type DeviceCanAccessPeer =
-    unsafe extern "C" fn(*mut c_int, DeviceHandle, DeviceHandle) -> DriverResult;
-type ContextEnablePeerAccess = unsafe extern "C" fn(ContextHandle, c_uint) -> DriverResult;
 type StreamCreate = unsafe extern "C" fn(*mut StreamHandle, c_uint) -> DriverResult;
 type StreamDestroy = unsafe extern "C" fn(StreamHandle) -> DriverResult;
 type StreamSynchronize = unsafe extern "C" fn(StreamHandle) -> DriverResult;
@@ -54,15 +51,6 @@ type CopyDeviceToHost =
     unsafe extern "C" fn(*mut c_void, DevicePointer, usize, StreamHandle) -> DriverResult;
 type CopyDeviceToDevice =
     unsafe extern "C" fn(DevicePointer, DevicePointer, usize, StreamHandle) -> DriverResult;
-/// `cuMemcpyPeerAsync(dst, dstCtx, src, srcCtx, bytes, stream)` (CUDA 13.1 `cuda.h`).
-type CopyPeer = unsafe extern "C" fn(
-    DevicePointer,
-    ContextHandle,
-    DevicePointer,
-    ContextHandle,
-    usize,
-    StreamHandle,
-) -> DriverResult;
 type CopyDeviceToDevice2D = unsafe extern "C" fn(*const Memory2D, StreamHandle) -> DriverResult;
 type ModuleLoadData = unsafe extern "C" fn(*mut ModuleHandle, *const c_void) -> DriverResult;
 type ModuleGetFunction =
@@ -87,9 +75,9 @@ type GetErrorString = unsafe extern "C" fn(DriverResult, *mut *const c_char) -> 
 // Graph entry points, checked against the CUDA 13.1 driver header (`cuda.h`, CUDA_VERSION
 // 13010) bundled with Triton 3.7.1 under `.local/triton-venv`. Capture modes
 // (CUstreamCaptureMode): GLOBAL=0, THREAD_LOCAL=1, RELAXED=2. Capture statuses
-// (CUstreamCaptureStatus): NONE=0, ACTIVE=1, INVALIDATED=2. Node types (CUgraphNodeType):
-// KERNEL=0, MEMCPY=1, MEMSET=2, HOST=3. Instantiate flags (CUgraphInstantiate_flags):
-// AUTO_FREE_ON_LAUNCH=1, UPLOAD=2, DEVICE_LAUNCH=4, USE_NODE_PRIORITY=8; we pass 0.
+// (CUstreamCaptureStatus): NONE=0, ACTIVE=1, INVALIDATED=2. Instantiate flags
+// (CUgraphInstantiate_flags): AUTO_FREE_ON_LAUNCH=1, UPLOAD=2, DEVICE_LAUNCH=4,
+// USE_NODE_PRIORITY=8; we pass 0.
 type StreamBeginCapture = unsafe extern "C" fn(StreamHandle, c_int) -> DriverResult;
 type StreamEndCapture = unsafe extern "C" fn(StreamHandle, *mut GraphHandle) -> DriverResult;
 type StreamIsCapturing = unsafe extern "C" fn(StreamHandle, *mut c_int) -> DriverResult;
@@ -98,50 +86,6 @@ type GraphInstantiate =
 type GraphLaunch = unsafe extern "C" fn(GraphExecHandle, StreamHandle) -> DriverResult;
 type GraphExecDestroy = unsafe extern "C" fn(GraphExecHandle) -> DriverResult;
 type GraphDestroy = unsafe extern "C" fn(GraphHandle) -> DriverResult;
-type GraphGetNodes =
-    unsafe extern "C" fn(GraphHandle, *mut GraphNodeHandle, *mut usize) -> DriverResult;
-type GraphNodeGetType = unsafe extern "C" fn(GraphNodeHandle, *mut c_int) -> DriverResult;
-type GraphKernelNodeGetParams =
-    unsafe extern "C" fn(GraphNodeHandle, *mut KernelNodeParams) -> DriverResult;
-type GraphExecKernelNodeSetParams =
-    unsafe extern "C" fn(GraphExecHandle, GraphNodeHandle, *const KernelNodeParams) -> DriverResult;
-type GraphExecUpdate = unsafe extern "C" fn(
-    GraphExecHandle,
-    GraphHandle,
-    *mut GraphExecUpdateResultInfo,
-) -> DriverResult;
-
-/// `CUDA_KERNEL_NODE_PARAMS_v2` (the type `CUDA_KERNEL_NODE_PARAMS` aliases in CUDA 13.1):
-/// pointer, seven u32, two pointer arrays, then the v2 `kern`/`ctx` pair.
-#[repr(C)]
-pub(crate) struct KernelNodeParams {
-    pub func: FunctionHandle,
-    pub grid_dim_x: c_uint,
-    pub grid_dim_y: c_uint,
-    pub grid_dim_z: c_uint,
-    pub block_dim_x: c_uint,
-    pub block_dim_y: c_uint,
-    pub block_dim_z: c_uint,
-    pub shared_mem_bytes: c_uint,
-    pub kernel_params: *mut *mut c_void,
-    pub extra: *mut *mut c_void,
-    pub kern: *mut c_void,
-    pub ctx: ContextHandle,
-}
-
-const _: () = assert!(std::mem::size_of::<KernelNodeParams>() == 72);
-
-/// `CUgraphExecUpdateResultInfo`: a `CUgraphExecUpdateResult` (SUCCESS=0, ERROR=1,
-/// TOPOLOGY_CHANGED=2, NODE_TYPE_CHANGED=3, FUNCTION_CHANGED=4, PARAMETERS_CHANGED=5,
-/// NOT_SUPPORTED=6, UNSUPPORTED_FUNCTION_CHANGE=7, ATTRIBUTES_CHANGED=8) and two nodes.
-#[repr(C)]
-pub(crate) struct GraphExecUpdateResultInfo {
-    pub result: c_int,
-    pub error_node: GraphNodeHandle,
-    pub error_from_node: GraphNodeHandle,
-}
-
-const _: () = assert!(std::mem::size_of::<GraphExecUpdateResultInfo>() == 24);
 
 #[repr(C)]
 struct Memory2D {
@@ -173,8 +117,6 @@ pub(crate) struct DriverApi {
     context_create: ContextCreate,
     context_destroy: ContextDestroy,
     context_set_current: ContextSetCurrent,
-    device_can_access_peer: DeviceCanAccessPeer,
-    context_enable_peer_access: ContextEnablePeerAccess,
     stream_create: StreamCreate,
     stream_destroy: StreamDestroy,
     stream_synchronize: StreamSynchronize,
@@ -193,7 +135,6 @@ pub(crate) struct DriverApi {
     copy_device_to_host: CopyDeviceToHost,
     copy_device_to_device: CopyDeviceToDevice,
     copy_device_to_device_2d: CopyDeviceToDevice2D,
-    copy_peer: CopyPeer,
     module_load_data: ModuleLoadData,
     module_get_function: ModuleGetFunction,
     function_set_attribute: FunctionSetAttribute,
@@ -208,11 +149,6 @@ pub(crate) struct DriverApi {
     graph_launch: GraphLaunch,
     graph_exec_destroy: GraphExecDestroy,
     graph_destroy: GraphDestroy,
-    graph_get_nodes: GraphGetNodes,
-    graph_node_get_type: GraphNodeGetType,
-    graph_kernel_node_get_params: GraphKernelNodeGetParams,
-    graph_exec_kernel_node_set_params: GraphExecKernelNodeSetParams,
-    graph_exec_update: GraphExecUpdate,
 }
 
 pub(crate) struct Driver {
@@ -242,8 +178,6 @@ impl Driver {
             context_create: ContextCreate = "cuCtxCreate" / "cuCtxCreate_v2",
             context_destroy: ContextDestroy = "cuCtxDestroy" / "cuCtxDestroy_v2",
             context_set_current: ContextSetCurrent = "cuCtxSetCurrent" / "cuCtxSetCurrent",
-            device_can_access_peer: DeviceCanAccessPeer = "cuDeviceCanAccessPeer" / "cuDeviceCanAccessPeer",
-            context_enable_peer_access: ContextEnablePeerAccess = "cuCtxEnablePeerAccess" / "cuCtxEnablePeerAccess",
             stream_create: StreamCreate = "cuStreamCreate" / "cuStreamCreate",
             stream_destroy: StreamDestroy = "cuStreamDestroy" / "cuStreamDestroy_v2",
             stream_synchronize: StreamSynchronize = "cuStreamSynchronize" / "cuStreamSynchronize",
@@ -262,7 +196,6 @@ impl Driver {
             copy_device_to_host: CopyDeviceToHost = "cuMemcpyDtoHAsync" / "cuMemcpyDtoHAsync_v2",
             copy_device_to_device: CopyDeviceToDevice = "cuMemcpyDtoDAsync" / "cuMemcpyDtoDAsync_v2",
             copy_device_to_device_2d: CopyDeviceToDevice2D = "cuMemcpy2DAsync" / "cuMemcpy2DAsync_v2",
-            copy_peer: CopyPeer = "cuMemcpyPeerAsync" / "cuMemcpyPeerAsync",
             module_load_data: ModuleLoadData = "cuModuleLoadData" / "cuModuleLoadData",
             module_get_function: ModuleGetFunction = "cuModuleGetFunction" / "cuModuleGetFunction",
             function_set_attribute: FunctionSetAttribute = "cuFuncSetAttribute" / "cuFuncSetAttribute",
@@ -277,11 +210,6 @@ impl Driver {
             graph_launch: GraphLaunch = "cuGraphLaunch" / "cuGraphLaunch",
             graph_exec_destroy: GraphExecDestroy = "cuGraphExecDestroy" / "cuGraphExecDestroy",
             graph_destroy: GraphDestroy = "cuGraphDestroy" / "cuGraphDestroy",
-            graph_get_nodes: GraphGetNodes = "cuGraphGetNodes" / "cuGraphGetNodes",
-            graph_node_get_type: GraphNodeGetType = "cuGraphNodeGetType" / "cuGraphNodeGetType",
-            graph_kernel_node_get_params: GraphKernelNodeGetParams = "cuGraphKernelNodeGetParams_v2" / "cuGraphKernelNodeGetParams_v2",
-            graph_exec_kernel_node_set_params: GraphExecKernelNodeSetParams = "cuGraphExecKernelNodeSetParams_v2" / "cuGraphExecKernelNodeSetParams_v2",
-            graph_exec_update: GraphExecUpdate = "cuGraphExecUpdate_v2" / "cuGraphExecUpdate_v2",
         };
         Ok(Rc::new(Self { api }))
     }
@@ -370,33 +298,6 @@ impl Driver {
             unsafe { (self.api.context_destroy)(context) },
             "cuCtxDestroy",
         )
-    }
-
-    pub(crate) fn device_can_access_peer(
-        &self,
-        device: DeviceHandle,
-        peer: DeviceHandle,
-    ) -> Result<bool> {
-        let mut can_access = 0;
-        // SAFETY: can_access is a valid output pointer and both handles came from cuDeviceGet.
-        self.check(
-            unsafe { (self.api.device_can_access_peer)(&mut can_access, device, peer) },
-            "cuDeviceCanAccessPeer",
-        )?;
-        Ok(can_access != 0)
-    }
-
-    pub(crate) fn context_enable_peer_access(&self, peer: ContextHandle) -> Result<()> {
-        // CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED (704): enabling is idempotent
-        // for callers, so a second enable (or one done by another owner of
-        // this context pair) is success, not an error.
-        const PEER_ACCESS_ALREADY_ENABLED: DriverResult = 704;
-        // SAFETY: the caller made its own context current; peer is a live context handle.
-        let result = unsafe { (self.api.context_enable_peer_access)(peer, 0) };
-        if result == PEER_ACCESS_ALREADY_ENABLED {
-            return Ok(());
-        }
-        self.check(result, "cuCtxEnablePeerAccess")
     }
 
     pub(crate) fn context_set_current(&self, context: ContextHandle) -> Result<()> {
@@ -568,32 +469,6 @@ impl Driver {
         self.check(
             unsafe { (self.api.copy_device_to_device)(destination, source, bytes, stream) },
             "cuMemcpyDtoDAsync",
-        )
-    }
-
-    pub(crate) fn copy_peer(
-        &self,
-        destination: DevicePointer,
-        destination_context: ContextHandle,
-        source: DevicePointer,
-        source_context: ContextHandle,
-        bytes: usize,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        // SAFETY: the ownership layer retains both allocations until the copy
-        // fence completes; peer access was enabled between the contexts.
-        self.check(
-            unsafe {
-                (self.api.copy_peer)(
-                    destination,
-                    destination_context,
-                    source,
-                    source_context,
-                    bytes,
-                    stream,
-                )
-            },
-            "cuMemcpyPeerAsync",
         )
     }
 
@@ -769,112 +644,6 @@ impl Driver {
         self.check(unsafe { (self.api.graph_destroy)(graph) }, "cuGraphDestroy")
     }
 
-    pub(crate) fn graph_nodes(&self, graph: GraphHandle) -> Result<Vec<GraphNodeHandle>> {
-        let mut count = 0;
-        // SAFETY: a null node array asks only for the node count.
-        self.check(
-            unsafe { (self.api.graph_get_nodes)(graph, ptr::null_mut(), &mut count) },
-            "cuGraphGetNodes",
-        )?;
-        let mut nodes = vec![ptr::null_mut(); count];
-        if count > 0 {
-            let mut written = count;
-            // SAFETY: nodes has room for the count just queried from this unchanging graph.
-            self.check(
-                unsafe { (self.api.graph_get_nodes)(graph, nodes.as_mut_ptr(), &mut written) },
-                "cuGraphGetNodes",
-            )?;
-            nodes.truncate(written);
-        }
-        Ok(nodes)
-    }
-
-    pub(crate) fn graph_node_type(&self, node: GraphNodeHandle) -> Result<c_int> {
-        let mut node_type = 0;
-        // SAFETY: node_type is a valid output pointer and the node belongs to a live graph.
-        self.check(
-            unsafe { (self.api.graph_node_get_type)(node, &mut node_type) },
-            "cuGraphNodeGetType",
-        )?;
-        Ok(node_type)
-    }
-
-    pub(crate) fn graph_kernel_node_config(&self, node: GraphNodeHandle) -> Result<LaunchConfig> {
-        let mut params = KernelNodeParams {
-            func: ptr::null_mut(),
-            grid_dim_x: 0,
-            grid_dim_y: 0,
-            grid_dim_z: 0,
-            block_dim_x: 0,
-            block_dim_y: 0,
-            block_dim_z: 0,
-            shared_mem_bytes: 0,
-            kernel_params: ptr::null_mut(),
-            extra: ptr::null_mut(),
-            kern: ptr::null_mut(),
-            ctx: ptr::null_mut(),
-        };
-        // SAFETY: params follows CUDA_KERNEL_NODE_PARAMS_v2 layout; only the launch
-        // dimensions are read back, never the driver-owned argument pointers.
-        self.check(
-            unsafe { (self.api.graph_kernel_node_get_params)(node, &mut params) },
-            "cuGraphKernelNodeGetParams",
-        )?;
-        Ok(LaunchConfig::new(
-            [params.grid_dim_x, params.grid_dim_y, params.grid_dim_z],
-            [params.block_dim_x, params.block_dim_y, params.block_dim_z],
-            params.shared_mem_bytes,
-        ))
-    }
-
-    pub(crate) fn graph_exec_kernel_node_set_params(
-        &self,
-        exec: GraphExecHandle,
-        node: GraphNodeHandle,
-        function: FunctionHandle,
-        config: LaunchConfig,
-        arguments: &mut [*mut c_void],
-    ) -> Result<()> {
-        let params = KernelNodeParams {
-            func: function,
-            grid_dim_x: config.grid[0],
-            grid_dim_y: config.grid[1],
-            grid_dim_z: config.grid[2],
-            block_dim_x: config.block[0],
-            block_dim_y: config.block[1],
-            block_dim_z: config.block[2],
-            shared_mem_bytes: config.shared_memory_bytes,
-            kernel_params: arguments.as_mut_ptr(),
-            extra: ptr::null_mut(),
-            kern: ptr::null_mut(),
-            ctx: ptr::null_mut(),
-        };
-        // SAFETY: params and every argument value stay alive for this synchronous call, whose
-        // values the driver copies into the exec.
-        self.check(
-            unsafe { (self.api.graph_exec_kernel_node_set_params)(exec, node, &params) },
-            "cuGraphExecKernelNodeSetParams",
-        )
-    }
-
-    /// Returns the `CUgraphExecUpdateResult` code; the call itself may also fail.
-    pub(crate) fn graph_exec_update(
-        &self,
-        exec: GraphExecHandle,
-        graph: GraphHandle,
-    ) -> Result<c_int> {
-        let mut info = GraphExecUpdateResultInfo {
-            result: 0,
-            error_node: ptr::null_mut(),
-            error_from_node: ptr::null_mut(),
-        };
-        // SAFETY: info follows CUgraphExecUpdateResultInfo layout for this synchronous call.
-        self.check(
-            unsafe { (self.api.graph_exec_update)(exec, graph, &mut info) },
-            "cuGraphExecUpdate",
-        )?;
-        Ok(info.result)
-    }
 }
 
 #[cfg(test)]
@@ -978,8 +747,6 @@ pub(crate) mod mock {
         ContextCreate,
         ContextDestroy,
         ContextSetCurrent,
-        DeviceCanAccessPeer,
-        ContextEnablePeerAccess,
         StreamCreate,
         StreamDestroy,
         StreamSynchronize,
@@ -997,7 +764,6 @@ pub(crate) mod mock {
         CopyHostToDevice,
         CopyDeviceToHost,
         CopyDeviceToDevice,
-        CopyPeer,
         ModuleLoadData,
         ModuleGetFunction,
         FunctionSetAttribute,
@@ -1010,11 +776,6 @@ pub(crate) mod mock {
         GraphLaunch,
         GraphExecDestroy,
         GraphDestroy,
-        GraphGetNodes,
-        GraphNodeGetType,
-        GraphKernelNodeGetParams,
-        GraphExecKernelNodeSetParams,
-        GraphExecUpdate,
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1030,7 +791,6 @@ pub(crate) mod mock {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum StreamOp {
         Launch { stream: usize },
-        PeerCopy { stream: usize },
         Record { stream: usize, event: usize },
         Wait { stream: usize, event: usize },
         EventDestroy { event: usize },
@@ -1059,10 +819,7 @@ pub(crate) mod mock {
 
     #[derive(Clone, Debug)]
     pub(crate) enum CapturedNode {
-        Kernel {
-            function: usize,
-            record: LaunchRecord,
-        },
+        Kernel(LaunchRecord),
         Copy(DeviceCopy),
     }
 
@@ -1079,7 +836,6 @@ pub(crate) mod mock {
         function_registers: HashMap<String, c_int>,
         launches: Vec<LaunchRecord>,
         device_copies: Vec<DeviceCopy>,
-        peer_copies: Vec<DeviceCopy>,
         /// Stream-ordered operations in enqueue order, across threads.
         stream_log: Vec<StreamOp>,
         allocated_bytes: usize,
@@ -1094,20 +850,17 @@ pub(crate) mod mock {
         upload_contents: Vec<Vec<u8>>,
         download_contents: VecDeque<(DevicePointer, Vec<u8>)>,
         record_upload_contents: bool,
-        capturing: bool,
+        capturing: Vec<usize>,
         captured: Vec<CapturedNode>,
         graphs: HashMap<usize, Vec<CapturedNode>>,
         last_graph: usize,
-        exec_graphs: HashMap<usize, usize>,
-        node_graphs: HashMap<usize, usize>,
-        node_indices: HashMap<usize, usize>,
         graph_launches: Vec<usize>,
         elapsed_times: std::collections::VecDeque<f32>,
     }
 
     impl State {
         fn capture_node(&mut self, node: CapturedNode) {
-            if self.capturing {
+            if !self.capturing.is_empty() {
                 self.captured.push(node);
             }
         }
@@ -1208,10 +961,6 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow_mut().device_copies.clear());
     }
 
-    pub(crate) fn peer_copies() -> Vec<DeviceCopy> {
-        STATE.with(|state| state.borrow().peer_copies.clone())
-    }
-
     pub(crate) fn stream_log() -> Vec<StreamOp> {
         STATE.with(|state| state.borrow().stream_log.clone())
     }
@@ -1255,10 +1004,6 @@ pub(crate) mod mock {
         STATE.with(|state| state.borrow_mut().record_upload_contents = true);
     }
 
-    pub(crate) fn is_capturing() -> bool {
-        STATE.with(|state| state.borrow().capturing)
-    }
-
     /// Kernel launches of the most recently ended capture, in capture order.
     pub(crate) fn captured_launches() -> Vec<LaunchRecord> {
         STATE.with(|state| {
@@ -1269,7 +1014,7 @@ pub(crate) mod mock {
                 .into_iter()
                 .flatten()
                 .filter_map(|node| match node {
-                    CapturedNode::Kernel { record, .. } => Some(record.clone()),
+                    CapturedNode::Kernel(record) => Some(record.clone()),
                     CapturedNode::Copy(_) => None,
                 })
                 .collect()
@@ -1286,7 +1031,7 @@ pub(crate) mod mock {
                 .into_iter()
                 .flatten()
                 .filter_map(|node| match node {
-                    CapturedNode::Kernel { .. } => None,
+                    CapturedNode::Kernel(_) => None,
                     CapturedNode::Copy(copy) => Some(*copy),
                 })
                 .collect()
@@ -1370,6 +1115,23 @@ pub(crate) mod mock {
         })
     }
 
+    /// Records `operation`; like the driver, it fails when `resource` belongs to another context.
+    fn record_on(operation: Operation, resource: usize) -> DriverResult {
+        let result = record(operation);
+        if result == 0 {
+            check_resource(resource)
+        } else {
+            result
+        }
+    }
+
+    /// A new handle that belongs to the current context.
+    fn new_resource() -> *mut c_void {
+        let handle = handle();
+        register(handle);
+        handle as *mut c_void
+    }
+
     fn register_device(pointer: DevicePointer) {
         let context = CURRENT_CONTEXT.get();
         STATE.with(|state| {
@@ -1410,28 +1172,10 @@ pub(crate) mod mock {
         result
     }
 
-    unsafe extern "C" fn device_can_access_peer(
-        can_access: *mut c_int,
-        device: DeviceHandle,
-        peer: DeviceHandle,
-    ) -> DriverResult {
-        let result = record(Operation::DeviceCanAccessPeer);
-        if result == 0 {
-            // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *can_access = c_int::from(device != peer) };
-        }
-        result
-    }
-
-    unsafe extern "C" fn context_enable_peer_access(_: ContextHandle, _: c_uint) -> DriverResult {
-        record(Operation::ContextEnablePeerAccess)
-    }
-
     unsafe extern "C" fn memset_d8_async(
         _: DevicePointer, _: u8, _: usize, stream: StreamHandle,
     ) -> DriverResult {
-        let result = record(Operation::MemsetD8Async);
-        if result == 0 { check_resource(stream as usize) } else { result }
+        record_on(Operation::MemsetD8Async, stream as usize)
     }
 
     unsafe extern "C" fn device_get_attribute(
@@ -1491,29 +1235,17 @@ pub(crate) mod mock {
         let result = record(Operation::StreamCreate);
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *stream = handle() as StreamHandle };
-            // SAFETY: the output pointer was just initialized above.
-            register(unsafe { *stream } as usize);
+            unsafe { *stream = new_resource() };
         }
         result
     }
 
     unsafe extern "C" fn stream_destroy(stream: StreamHandle) -> DriverResult {
-        let result = record(Operation::StreamDestroy);
-        if result == 0 {
-            check_resource(stream as usize)
-        } else {
-            result
-        }
+        record_on(Operation::StreamDestroy, stream as usize)
     }
 
     unsafe extern "C" fn stream_synchronize(stream: StreamHandle) -> DriverResult {
-        let result = record(Operation::StreamSynchronize);
-        if result == 0 {
-            check_resource(stream as usize)
-        } else {
-            result
-        }
+        record_on(Operation::StreamSynchronize, stream as usize)
     }
 
     unsafe extern "C" fn stream_wait_event(
@@ -1555,9 +1287,7 @@ pub(crate) mod mock {
         let result = record(Operation::EventCreate);
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *event = handle() as EventHandle };
-            // SAFETY: the output pointer was just initialized above.
-            register(unsafe { *event } as usize);
+            unsafe { *event = new_resource() };
         }
         result
     }
@@ -1583,12 +1313,7 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn event_synchronize(event: EventHandle) -> DriverResult {
-        let result = record(Operation::EventSynchronize);
-        if result == 0 {
-            check_resource(event as usize)
-        } else {
-            result
-        }
+        record_on(Operation::EventSynchronize, event as usize)
     }
 
     unsafe extern "C" fn event_elapsed_time(
@@ -1596,12 +1321,8 @@ pub(crate) mod mock {
         first: EventHandle,
         second: EventHandle,
     ) -> DriverResult {
-        let result = record(Operation::EventElapsedTime);
+        let result = record_on(Operation::EventElapsedTime, first as usize);
         if result == 0 {
-            let first_result = check_resource(first as usize);
-            if first_result != 0 {
-                return first_result;
-            }
             let second_result = check_resource(second as usize);
             if second_result != 0 {
                 return second_result;
@@ -1684,12 +1405,7 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn memory_free_host(pointer: *mut c_void) -> DriverResult {
-        let result = record(Operation::MemoryFreeHost);
-        if result == 0 {
-            check_resource(pointer as usize)
-        } else {
-            result
-        }
+        record_on(Operation::MemoryFreeHost, pointer as usize)
     }
 
     unsafe extern "C" fn memory_get_info(free: *mut usize, total: *mut usize) -> DriverResult {
@@ -1713,12 +1429,8 @@ pub(crate) mod mock {
         bytes: usize,
         stream: StreamHandle,
     ) -> DriverResult {
-        let result = record(Operation::CopyHostToDevice);
+        let result = record_on(Operation::CopyHostToDevice, stream as usize);
         if result == 0 {
-            let context_result = check_resource(stream as usize);
-            if context_result != 0 {
-                return context_result;
-            }
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.uploads.push(Upload { destination, bytes });
@@ -1739,12 +1451,8 @@ pub(crate) mod mock {
         bytes: usize,
         stream: StreamHandle,
     ) -> DriverResult {
-        let result = record(Operation::CopyDeviceToHost);
+        let result = record_on(Operation::CopyDeviceToHost, stream as usize);
         if result == 0 {
-            let context_result = check_resource(stream as usize);
-            if context_result != 0 {
-                return context_result;
-            }
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.downloads.push(bytes);
@@ -1774,12 +1482,8 @@ pub(crate) mod mock {
         bytes: usize,
         stream: StreamHandle,
     ) -> DriverResult {
-        let result = record(Operation::CopyDeviceToDevice);
+        let result = record_on(Operation::CopyDeviceToDevice, stream as usize);
         if result == 0 {
-            let context_result = check_resource(stream as usize);
-            if context_result != 0 {
-                return context_result;
-            }
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 let copy = DeviceCopy {
@@ -1798,49 +1502,12 @@ pub(crate) mod mock {
         result
     }
 
-    unsafe extern "C" fn copy_peer(
-        destination: DevicePointer,
-        _: ContextHandle,
-        source: DevicePointer,
-        _: ContextHandle,
-        bytes: usize,
-        stream: StreamHandle,
-    ) -> DriverResult {
-        let result = record(Operation::CopyPeer);
-        if result == 0 {
-            let context_result = check_resource(stream as usize);
-            if context_result != 0 {
-                return context_result;
-            }
-            STATE.with(|state| {
-                let mut state = state.borrow_mut();
-                state.peer_copies.push(DeviceCopy {
-                    source,
-                    destination,
-                    bytes,
-                    source_pitch: bytes,
-                    destination_pitch: bytes,
-                    row_bytes: bytes,
-                    rows: 1,
-                });
-                state.stream_log.push(StreamOp::PeerCopy {
-                    stream: stream as usize,
-                });
-            });
-        }
-        result
-    }
-
     unsafe extern "C" fn copy_device_to_device_2d(
         copy: *const Memory2D,
         stream: StreamHandle,
     ) -> DriverResult {
-        let result = record(Operation::CopyDeviceToDevice);
+        let result = record_on(Operation::CopyDeviceToDevice, stream as usize);
         if result == 0 {
-            let context_result = check_resource(stream as usize);
-            if context_result != 0 {
-                return context_result;
-            }
             // SAFETY: the safe wrapper supplies a live descriptor for this call.
             let copy = unsafe { &*copy };
             STATE.with(|state| {
@@ -1868,9 +1535,7 @@ pub(crate) mod mock {
         let result = record(Operation::ModuleLoadData);
         if result == 0 {
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *module = handle() as ModuleHandle };
-            // SAFETY: the output pointer was just initialized above.
-            register(unsafe { *module } as usize);
+            unsafe { *module = new_resource() };
         }
         result
     }
@@ -1880,12 +1545,8 @@ pub(crate) mod mock {
         module: ModuleHandle,
         name: *const c_char,
     ) -> DriverResult {
-        let result = record(Operation::ModuleGetFunction);
+        let result = record_on(Operation::ModuleGetFunction, module as usize);
         if result == 0 {
-            let context_result = check_resource(module as usize);
-            if context_result != 0 {
-                return context_result;
-            }
             let handle = handle();
             // SAFETY: mock receives the same valid output pointer and NUL-terminated name as the real driver.
             unsafe { *function = handle as FunctionHandle };
@@ -1906,12 +1567,7 @@ pub(crate) mod mock {
         _: c_int,
         _: c_uint,
     ) -> DriverResult {
-        let result = record(Operation::FunctionSetAttribute);
-        if result == 0 {
-            check_resource(function as usize)
-        } else {
-            result
-        }
+        record_on(Operation::FunctionSetAttribute, function as usize)
     }
 
     unsafe extern "C" fn function_get_attribute(
@@ -1919,12 +1575,8 @@ pub(crate) mod mock {
         attribute: c_int,
         function: FunctionHandle,
     ) -> DriverResult {
-        let result = record(Operation::FunctionGetAttribute);
+        let result = record_on(Operation::FunctionGetAttribute, function as usize);
         if result == 0 {
-            let function_result = check_resource(function as usize);
-            if function_result != 0 {
-                return function_result;
-            }
             let attribute_value = STATE.with(|state| {
                 let state = state.borrow();
                 let name = state.functions.get(&(function as usize));
@@ -1956,12 +1608,8 @@ pub(crate) mod mock {
         argument_values: *mut *mut c_void,
         _: *mut *mut c_void,
     ) -> DriverResult {
-        let result = record(Operation::LaunchKernel);
+        let result = record_on(Operation::LaunchKernel, function as usize);
         if result == 0 {
-            let function_result = check_resource(function as usize);
-            if function_result != 0 {
-                return function_result;
-            }
             let stream_result = check_resource(stream as usize);
             if stream_result != 0 {
                 return stream_result;
@@ -1976,8 +1624,7 @@ pub(crate) mod mock {
                 let (count, scalars): (usize, &[usize]) = match name.as_str() {
                     value
                         if value.starts_with("marlin_nvfp4_m8_")
-                            || value.starts_with("marlin_nvfp4_fast_")
-                            || value.starts_with("marlin_mxfp8_m") =>
+                            || value.starts_with("marlin_nvfp4_fast_") =>
                     {
                         (22, &[13, 14, 15, 16, 17, 19, 20, 21])
                     }
@@ -1991,13 +1638,10 @@ pub(crate) mod mock {
                     "marlin_dense_repack_u8" | "marlin_dense_permute_scales" => (4, &[2, 3]),
                     "marlin_dense_quantize_bf16_rows"
                     | "marlin_dense_quantize_pack_bf16_u4_g128" => (5, &[3, 4]),
-                    "marlin_dense_quantize_pack_gather_bf16_u4_g128" => (6, &[4, 5]),
                     "marlin_dense_repack_u4" => (4, &[2, 3]),
                     "marlin_dense_dequant_bf16_cuda" | "marlin_dense_dequant_u4_g128_bf16_cuda" => {
                         (6, &[3, 4, 5])
                     }
-                    "marlin_dense_unpack_s8_cuda" => (7, &[4, 5, 6]),
-                    "marlin_dense_rescale_s32_to_bf16_cuda" => (6, &[4, 5]),
                     "marlin_repack_nvfp4" | "marlin_repack_nvfp4_interleaved" => (6, &[2, 3, 4, 5]),
                     "marlin_zero_i32" => (2, &[1]),
                     "marlin_nvfp4_scale_reduce" => (3, &[2]),
@@ -2007,23 +1651,12 @@ pub(crate) mod mock {
                     "marlin_moe_align8"
                     | "marlin_moe_align8_warp"
                     | "marlin_moe_align8_chunk256"
-                    | "marlin_moe_align8_e128_k8"
-                    | "marlin_moe_align16_e128_k8"
-                    | "marlin_moe_align32_e128_k8"
-                    | "marlin_moe_align8_fast_e128_k8"
-                    | "marlin_moe_align16_fast_e128_k8"
-                    | "marlin_moe_align32_fast_e128_k8"
-                    | "marlin_moe_align64_fast_e128_k8"
                     | "marlin_moe_align8_fast_e512_k10"
                     | "marlin_moe_align16_fast_e512_k10"
                     | "marlin_moe_align32_fast_e512_k10"
                     | "marlin_moe_align32_fast3072_e512_k10"
                     | "marlin_moe_align64_fast_e512_k10" => (7, &[4, 5, 6]),
                     "ple_short_conv_prefill_cuda" => (10, &[9]),
-                    "hy4_pp_pack" => (4, &[2]),
-                    "hy4_pp_unpack" => (3, &[2]),
-                    "bf16_pp_pack_cuda" => (4, &[2, 3]),
-                    "bf16_pp_unpack_cuda" => (3, &[2]),
                     "router_top10_align8_fused_e512_k10"
                     | "router_top10_align8_m8_v2_e512_k10"
                     | "router_top10_align8_m64_v2_e512_k10" => (10, &[6, 7, 8, 9]),
@@ -2043,15 +1676,10 @@ pub(crate) mod mock {
                     "hc_down_w8a16_repacked_fused_m64_cuda" => (10, &[7, 8, 9]),
                     "hc_up_gated_mix_w8a16_repacked_m64_cuda" => (6, &[5]),
                     "hc_gated_mix_chunks_cuda" => (4, &[3]),
-                    "mtp_chain_step_link_cuda" => (22, &[15, 16, 17, 18, 19, 20, 21]),
-                    "mtp_chain_step_link_v2_cuda" | "mtp_chain_step_link_v3_cuda" => {
-                        (24, &[15, 16, 17, 18, 19, 20, 21])
+                    "bf16_gemm_kernel" => (6, &[3, 4, 5]),
+                    "bf16_gemm_tc_m8_n8_cuda" | "bf16_gemm_tc_m8_n8_prepacked_cuda" => {
+                        (7, &[3, 4, 5, 6])
                     }
-                    "mtp_chain_step_link_v4_cuda" => (27, &[15, 16, 17, 18, 19, 20, 21, 26]),
-                    "bf16_gemm_kernel" | "bf16_gemm_tc_reg_bf16_cuda" => (6, &[3, 4, 5]),
-                    "bf16_gemm_tc_m8_n8_cuda"
-                    | "bf16_gemm_tc_m8_n16_cuda"
-                    | "bf16_gemm_tc_m8_n8_prepacked_cuda" => (7, &[3, 4, 5, 6]),
                     "bf16_silu_mul_gemm_tc_m8_n8_cuda"
                     | "bf16_silu_mul_gemm_tc_m8_n16_cuda"
                     | "bf16_silu_mul_gemm_tc_m8_n8_prepacked_cuda"
@@ -2079,7 +1707,6 @@ pub(crate) mod mock {
                     "gdn_prefill_warp" | "gdn_recurrent_warp" | "gdn_recurrent_warp_k8" => {
                         (13, &[])
                     }
-                    "gdn_recurrent_warp_k8_fused_norm" => (21, &[18, 19, 20]),
                     "gdn_conv_prepare_ba_cuda"
                     | "gdn_conv_prepare_ba_k8_cuda"
                     | "gdn_conv_prepare_ba_window_cuda"
@@ -2095,7 +1722,6 @@ pub(crate) mod mock {
                     | "gdn_conv_prepare_ba_prefill_v5_cuda" => (22, &[15, 16, 17, 18, 19]),
                     "gdn_restore_conv_kernel" => (4, &[]),
                     "qsa_ring_snapshot_kernel" => (5, &[]),
-                    "mtp_hidden_norm_kernel" => (8, &[7]),
                     // W8A16 builds and the MoE tail, for the shared-expert
                     // buffer-flow checks.
                     "w8a16_gemm_kernel" | "w8a16_gemv_kernel" | "w8a16_gemv_silu_kernel" => {
@@ -2109,8 +1735,6 @@ pub(crate) mod mock {
                     }
                     "lm_topk20_penalized_split_cuda" => (8, &[6, 7]),
                     "lm_topk20_penalized_batch_split_cuda" => (11, &[8, 9, 10]),
-                    "mtp_gather_last_rows_cuda" => (7, &[]),
-                    "mtp_chain_step_link_batch_cuda" => (29, &[18, 19, 20, 21, 22, 23, 24]),
                     "lm_topk_merge_cuda"
                     | "lm_topk20_merge_cuda"
                     | "lm_topk20_penalized_merge_cuda" => (9, &[6, 7, 8]),
@@ -2142,61 +1766,16 @@ pub(crate) mod mock {
                     "qsa_prefill_attn_direct_cuda" | "qsa_prefill_attn_split_cuda" => {
                         (14, &[6, 11, 12, 13])
                     }
-                    "qsa_prefill_attn_tc_cuda" => (15, &[6, 11, 12, 13, 14]),
                     "qsa_prefill_attn_merge_cuda" => (5, &[4]),
                     "_tile_topk" => (5, &[1, 4]),
                     "_join_runs" => (6, &[2, 4, 5]),
                     "_pack_selection" => (5, &[2, 4]),
                     "silu_and_mul_kernel" => (2, &[]),
-                    "hy4_fidelity_input" => (11, &[9, 10]),
-                    "hy4_fidelity_counts" => (4, &[2, 3]),
-                    "hy4_fidelity_output" => (6, &[5]),
-                    "hy4_fidelity_expert" | "hy4_ordered_expert_n64_v1" | "hy4_singleton_expert_pack32_v1" => (8, &[7]),
-                    "hy4_mla_gather" => (9, &[5, 6, 7, 8]),
-                    "hy4_reuse_positions" => (7, &[2, 3, 4, 5, 6]),
-                    "hy4_reuse_project" | "hy4_reuse_project_cyclic32" => (11, &[6, 7, 8, 9, 10]),
-                    "hy4_reuse_consume" | "hy4_reuse_consume_packed" => (17, &[9, 10, 11, 12, 13, 14, 15, 16]),
-                    "hy4_fidelity_index_scores" | "hy4_prefill_index_scores" | "hy4_index_scores_v1" => (10, &[6, 7, 8, 9]),
-                    "hy4_index_select" => (5, &[2, 3, 4]),
-                    "hy4_fidelity_expand_kv" => (4, &[3]),
-                    "hy4_q1_expand_kv_v1" => (5, &[3, 4]),
-                    "hy4_fidelity_eager" => (9, &[6, 7, 8]),
-                    "hy4_direct_q1_attention" => (9, &[7, 8]),
-                    "hy4_direct_q1_scores" => (10, &[6, 7, 8, 9]),
-                    "hy4_ordered_bf16" | "hy4_ordered_bf16_m1_v1" => (6, &[3, 4, 5]),
-                    "hy4_ordered_bf16_m2_v1" | "hy4_ordered_bf16_m3_v1"
-                    | "hy4_ordered_bf16_m4_v1" | "hy4_ordered_bf16_small_v1" =>
-                        (8, &[3, 4, 5, 6, 7]),
-                    "hy4_fp8_dequant_bf16" => (5, &[3, 4]),
-                    "hy4_ordered_fp32_head" | "hy4_ordered_fp32_head_singleton_v1" => (4, &[3]),
-                    "dfly_eager_norm" => (4, &[3]),
-                    "dfly_ordered_matmul" => (6, &[3, 4, 5]),
-                    "dfly_kv_b_ordered_v1" => (4, &[3]),
-                    "dfly_gather" => (9, &[8]),
-                    "dfly_attention" => (9, &[7, 8]),
-                    "dfly_swiglu" => (3, &[2]),
-                    "dfly_nvfp4" => (5, &[2, 4]),
-                    "dfly_selection" => (5, &[3, 4]),
-                    "hy4_text_frequencies" => (5, &[3, 4]),
-                    "dfly_residual" => (4, &[3]),
-                    "dfly_widen" | "dfly_top_first" | "dfly_sort_tiles" => (3, &[2]),
-                    "dfly_embedding" => (7, &[4, 5, 6]),
-                    "dfly_choose" => (9, &[3, 4, 5, 6]),
-                    "dfly_wide_choose" => (10, &[4, 5, 6, 7]),
-                    "hy4_ordered_fp32_batched_head" => (5, &[3, 4]),
-                    "hy4_ordered_hc" => (7, &[6]),
-                    "hy4_ihc_terms" | "hy4_ihc_norm" | "hy4_ordered_norm" => (4, &[3]),
-                    "hy4_ihc_finish" => (7, &[6]),
-                    "hy4_engram_project" => (5, &[4]),
-                    "hy4_repack_scales" => (4, &[2, 3]),
                     "moe_reduce_shared_gate_kernel" => (4, &[]),
                     "router_top10_cuda" => (5, &[3, 4]),
                     "silu_and_mul_strided_bf16" => (4, &[2, 3]),
                     "moe_reduce_shared_gate_strided_bf16"
                     | "moe_reduce_shared_gate_strided_bf16_v2" => (6, &[4, 5]),
-                    "moe_reduce_top8_bf16_cuda" | "moe_reduce_top8_vec8_bf16_cuda" => {
-                        (6, &[3, 4, 5])
-                    }
                     "split_ba_bf16" | "split_hc_down_bf16" => (4, &[3]),
                     _ => (0, &[]),
                 };
@@ -2222,10 +1801,7 @@ pub(crate) mod mock {
                 state.stream_log.push(StreamOp::Launch {
                     stream: stream as usize,
                 });
-                state.capture_node(CapturedNode::Kernel {
-                    function: function as usize,
-                    record,
-                });
+                state.capture_node(CapturedNode::Kernel(record));
             });
         }
         result
@@ -2247,15 +1823,11 @@ pub(crate) mod mock {
     }
 
     unsafe extern "C" fn stream_begin_capture(stream: StreamHandle, _: c_int) -> DriverResult {
-        let result = record(Operation::StreamBeginCapture);
+        let result = record_on(Operation::StreamBeginCapture, stream as usize);
         if result == 0 {
-            let context_result = check_resource(stream as usize);
-            if context_result != 0 {
-                return context_result;
-            }
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
-                state.capturing = true;
+                state.capturing.push(stream as usize);
                 state.captured.clear();
             });
         }
@@ -2266,19 +1838,15 @@ pub(crate) mod mock {
         stream: StreamHandle,
         graph: *mut GraphHandle,
     ) -> DriverResult {
-        let result = record(Operation::StreamEndCapture);
+        let result = record_on(Operation::StreamEndCapture, stream as usize);
         if result == 0 {
-            let context_result = check_resource(stream as usize);
-            if context_result != 0 {
-                return context_result;
-            }
             let handle = handle();
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *graph = handle as GraphHandle };
             register(handle);
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
-                state.capturing = false;
+                state.capturing.retain(|&handle| handle != stream as usize);
                 let captured = std::mem::take(&mut state.captured);
                 state.graphs.insert(handle, captured);
                 state.last_graph = handle;
@@ -2287,7 +1855,7 @@ pub(crate) mod mock {
             // CUDA_ERROR_STREAM_CAPTURE_INVALIDATED still terminates capture on the stream.
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
-                state.capturing = false;
+                state.capturing.retain(|&handle| handle != stream as usize);
                 state.captured.clear();
             });
         }
@@ -2298,14 +1866,14 @@ pub(crate) mod mock {
         stream: StreamHandle,
         status: *mut c_int,
     ) -> DriverResult {
-        let result = record(Operation::StreamIsCapturing);
+        let result = record_on(Operation::StreamIsCapturing, stream as usize);
         if result == 0 {
-            let context_result = check_resource(stream as usize);
-            if context_result != 0 {
-                return context_result;
-            }
             // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe { *status = i32::from(STATE.with(|state| state.borrow().capturing)) };
+            unsafe {
+                *status = i32::from(
+                    STATE.with(|state| state.borrow().capturing.contains(&(stream as usize))),
+                )
+            };
         }
         result
     }
@@ -2315,33 +1883,19 @@ pub(crate) mod mock {
         graph: GraphHandle,
         _: u64,
     ) -> DriverResult {
-        let result = record(Operation::GraphInstantiate);
+        let result = record_on(Operation::GraphInstantiate, graph as usize);
         if result == 0 {
-            let context_result = check_resource(graph as usize);
-            if context_result != 0 {
-                return context_result;
-            }
             let handle = handle();
             // SAFETY: mock receives the same valid output pointer as the real driver.
             unsafe { *exec = handle as GraphExecHandle };
             register(handle);
-            STATE.with(|state| {
-                state
-                    .borrow_mut()
-                    .exec_graphs
-                    .insert(handle, graph as usize);
-            });
         }
         result
     }
 
     unsafe extern "C" fn graph_launch(exec: GraphExecHandle, stream: StreamHandle) -> DriverResult {
-        let result = record(Operation::GraphLaunch);
+        let result = record_on(Operation::GraphLaunch, exec as usize);
         if result == 0 {
-            let exec_result = check_resource(exec as usize);
-            if exec_result != 0 {
-                return exec_result;
-            }
             let stream_result = check_resource(stream as usize);
             if stream_result != 0 {
                 return stream_result;
@@ -2361,139 +1915,6 @@ pub(crate) mod mock {
         record(Operation::GraphDestroy)
     }
 
-    unsafe extern "C" fn graph_get_nodes(
-        graph: GraphHandle,
-        nodes: *mut GraphNodeHandle,
-        count: *mut usize,
-    ) -> DriverResult {
-        let result = record(Operation::GraphGetNodes);
-        if result == 0 {
-            let total = STATE.with(|state| {
-                state
-                    .borrow()
-                    .graphs
-                    .get(&(graph as usize))
-                    .map_or(0, Vec::len)
-            });
-            // Like the driver: with an array, *count is its capacity on input and the number written on output.
-            // SAFETY: mock receives the same valid in/out pointer as the real driver.
-            let filled = if nodes.is_null() {
-                total
-            } else {
-                total.min(unsafe { *count })
-            };
-            // SAFETY: as above.
-            unsafe { *count = filled };
-            if !nodes.is_null() {
-                for index in 0..filled {
-                    let node = handle();
-                    STATE.with(|state| {
-                        let mut state = state.borrow_mut();
-                        state.node_graphs.insert(node, graph as usize);
-                        state.node_indices.insert(node, index);
-                    });
-                    // SAFETY: the wrapper sized the array from the count just reported.
-                    unsafe { *nodes.add(index) = node as GraphNodeHandle };
-                }
-            }
-        }
-        result
-    }
-
-    fn captured_node(node: GraphNodeHandle) -> Option<CapturedNode> {
-        STATE.with(|state| {
-            let state = state.borrow();
-            let graph = state.node_graphs.get(&(node as usize))?;
-            let index = state.node_indices.get(&(node as usize))?;
-            state.graphs.get(graph)?.get(*index).cloned()
-        })
-    }
-
-    unsafe extern "C" fn graph_node_get_type(
-        node: GraphNodeHandle,
-        node_type: *mut c_int,
-    ) -> DriverResult {
-        let result = record(Operation::GraphNodeGetType);
-        if result == 0 {
-            // SAFETY: mock receives the same valid output pointer as the real driver.
-            unsafe {
-                *node_type = match captured_node(node) {
-                    Some(CapturedNode::Kernel { .. }) => 0,
-                    _ => 1,
-                }
-            };
-        }
-        result
-    }
-
-    unsafe extern "C" fn graph_kernel_node_get_params(
-        node: GraphNodeHandle,
-        params: *mut KernelNodeParams,
-    ) -> DriverResult {
-        let result = record(Operation::GraphKernelNodeGetParams);
-        if result == 0
-            && let Some(CapturedNode::Kernel { function, record }) = captured_node(node)
-        {
-            // SAFETY: the wrapper supplies a live params struct for this call.
-            unsafe {
-                let params = &mut *params;
-                params.func = function as FunctionHandle;
-                params.grid_dim_x = record.grid[0];
-                params.grid_dim_y = record.grid[1];
-                params.grid_dim_z = record.grid[2];
-                params.block_dim_x = record.block[0];
-                params.block_dim_y = record.block[1];
-                params.block_dim_z = record.block[2];
-                params.shared_mem_bytes = record.shared_memory_bytes;
-            }
-        }
-        result
-    }
-
-    unsafe extern "C" fn graph_exec_kernel_node_set_params(
-        exec: GraphExecHandle,
-        node: GraphNodeHandle,
-        params: *const KernelNodeParams,
-    ) -> DriverResult {
-        let result = record(Operation::GraphExecKernelNodeSetParams);
-        if result == 0 {
-            // SAFETY: the wrapper supplies a live params struct for this call.
-            let params = unsafe { &*params };
-            STATE.with(|state| {
-                let mut state = state.borrow_mut();
-                let Some(graph) = state.exec_graphs.get(&(exec as usize)).copied() else {
-                    return;
-                };
-                let Some(index) = state.node_indices.get(&(node as usize)).copied() else {
-                    return;
-                };
-                if let Some(CapturedNode::Kernel { record, .. }) = state
-                    .graphs
-                    .get_mut(&graph)
-                    .and_then(|nodes| nodes.get_mut(index))
-                {
-                    record.grid = [params.grid_dim_x, params.grid_dim_y, params.grid_dim_z];
-                    record.block = [params.block_dim_x, params.block_dim_y, params.block_dim_z];
-                    record.shared_memory_bytes = params.shared_mem_bytes;
-                }
-            });
-        }
-        result
-    }
-
-    unsafe extern "C" fn graph_exec_update(
-        _: GraphExecHandle,
-        _: GraphHandle,
-        info: *mut GraphExecUpdateResultInfo,
-    ) -> DriverResult {
-        let result = record(Operation::GraphExecUpdate);
-        if result == 0 {
-            // SAFETY: the wrapper supplies a live result struct for this call.
-            unsafe { (*info).result = 0 };
-        }
-        result
-    }
-
     pub(crate) fn driver() -> Rc<Driver> {
         Driver::from_mock(DriverApi {
             init,
@@ -2504,8 +1925,6 @@ pub(crate) mod mock {
             context_create,
             context_destroy,
             context_set_current,
-            device_can_access_peer,
-            context_enable_peer_access,
             stream_create,
             stream_destroy,
             stream_synchronize,
@@ -2524,7 +1943,6 @@ pub(crate) mod mock {
             copy_device_to_host,
             copy_device_to_device,
             copy_device_to_device_2d,
-            copy_peer,
             module_load_data,
             module_get_function,
             function_set_attribute,
@@ -2539,11 +1957,6 @@ pub(crate) mod mock {
             graph_launch,
             graph_exec_destroy,
             graph_destroy,
-            graph_get_nodes,
-            graph_node_get_type,
-            graph_kernel_node_get_params,
-            graph_exec_kernel_node_set_params,
-            graph_exec_update,
         })
     }
 }

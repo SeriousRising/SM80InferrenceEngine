@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 import json
-import math
 from pathlib import Path
 import struct
 from typing import Any
@@ -41,30 +40,15 @@ E2M1_LUT = np.array(
     dtype=np.float32,
 )
 
-# Precomputed FP8 E4M3FN finite representable table (256 entries, 0x7F/0xFF = NaN)
-def _build_fp8_e4m3fn_table() -> tuple[np.ndarray, np.ndarray]:
-    vals = np.zeros(256, dtype=np.float32)
-    pos_sorted = []
-    for b in range(256):
-        sign = -1.0 if (b & 0x80) else 1.0
-        exp = (b >> 3) & 0x0F
-        mant = b & 0x07
-        if exp == 0x0F and mant == 0x07:
-            vals[b] = np.nan
-            continue
-        if exp == 0:
-            v = sign * (mant / 8.0) * (2.0 ** -6)
-        else:
-            v = sign * (1.0 + mant / 8.0) * (2.0 ** (exp - 7))
-        vals[b] = np.float32(v)
-        if not (b & 0x80):
-            pos_sorted.append((float(v), b))
-    pos_sorted.sort()
-    pos_vals = np.array([x[0] for x in pos_sorted], dtype=np.float32)
-    return vals, pos_vals
-
-
-FP8_E4M3FN_DECODE, _FP8_POS_VALS = _build_fp8_e4m3fn_table()
+# Nonnegative FP8 E4M3FN values of codes 0x00..0x7E, ascending (0x7F = NaN)
+_FP8_POS_VALS = np.array(
+    [
+        (m / 8.0) * 2.0**-6 if e == 0 else (1.0 + m / 8.0) * 2.0 ** (e - 7)
+        for e in range(16)
+        for m in range(8)
+    ][:-1],
+    dtype=np.float32,
+)
 
 
 def bf16_round(x: np.ndarray) -> np.ndarray:
@@ -191,14 +175,6 @@ def silu(x: np.ndarray) -> np.ndarray:
     return (xf * sigmoid(xf)).astype(np.float32)
 
 
-def gelu_tanh(x: np.ndarray) -> np.ndarray:
-    xf = np.asarray(x, dtype=np.float32)
-    k = np.float32(math.sqrt(2.0 / math.pi))
-    return (0.5 * xf * (1.0 + np.tanh(k * (xf + np.float32(0.044715) * xf * xf * xf)))).astype(
-        np.float32
-    )
-
-
 def clamped_relu2(x: np.ndarray, clamp_scale: float = 16.0) -> np.ndarray:
     """Exact ML5 clamped squared ReLU: relu(bf16(scale * tanh(x.f32 / scale)))^2."""
     xf = np.asarray(x, dtype=np.float32)
@@ -218,7 +194,6 @@ def wide_residual_read_norm(
     read_logit: np.ndarray,
     norm_weight: np.ndarray,
     eps: float = 1e-5,
-    residual_in_fp32: bool = False,
 ) -> np.ndarray:
     """Read weighted sum of wide residual streams, round to BF16, then RMSNorm.
 
@@ -226,9 +201,7 @@ def wide_residual_read_norm(
     read_logit: [S]
     norm_weight: [H]
     """
-    alpha = sigmoid(np.asarray(read_logit, dtype=np.float32))
-    if not residual_in_fp32:
-        alpha = bf16_round(alpha)
+    alpha = bf16_round(sigmoid(np.asarray(read_logit, dtype=np.float32)))
     mix = np.einsum("s,tsh->th", alpha, np.asarray(streams, dtype=np.float32))
     mix_bf16 = bf16_round(mix)
     return rms_norm(mix_bf16, norm_weight, eps=eps)
@@ -240,7 +213,6 @@ def wide_residual_write(
     write_logit: np.ndarray,
     retention_logit: np.ndarray,
     max_forget: float = 0.1,
-    residual_in_fp32: bool = False,
 ) -> np.ndarray:
     """Write update into wide residual streams with learned write & retention gates."""
     w = (np.float32(2.0) * sigmoid(np.asarray(write_logit, dtype=np.float32))).astype(np.float32)
@@ -251,7 +223,7 @@ def wide_residual_write(
     s_f32 = np.asarray(streams, dtype=np.float32)
     u_f32 = np.asarray(update, dtype=np.float32)
     out = s_f32 * ret[None, :, None] + u_f32[:, None, :] * w[None, :, None]
-    return out.astype(np.float32) if residual_in_fp32 else bf16_round(out)
+    return bf16_round(out)
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +302,6 @@ def gdp_forward(
     qk_head_dim: int = 128,
     v_head_dim: int = 64,
     num_householder: int = 3,
-    conv_kernel: int = 4,
     norm_eps: float = 1e-5,
 ) -> tuple[np.ndarray, GdpState]:
     """Exact Gated Delta Product forward pass for x [T, D].
@@ -508,7 +479,6 @@ def dsa_sparse_mqa_forward(
             cache.v_fp8.append(v[t])
             cache.v_scale.append(ones_s)
 
-    total_len = cache.seq_len
     all_idx_k = np.stack(cache.idx_k_fp8, axis=0)  # [L, idx_head_dim]
     all_idx_ks = np.array(cache.idx_k_scale, dtype=np.float32)  # [L]
     all_k_q = np.stack(cache.k_fp8, axis=0)  # [L, head_dim]
@@ -655,46 +625,6 @@ def latent_shortcut_moe_forward(
 
 
 # ---------------------------------------------------------------------------
-# MTP Step (depth=3 autoregressive single-layer drafter)
-# ---------------------------------------------------------------------------
-
-
-def mtp_step(
-    token_embed: np.ndarray,
-    hidden_state: np.ndarray,
-    weights: dict[str, Any],
-    mtp_dsa_cache: DsaCache,
-    *,
-    norm_eps: float = 1e-5,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Exact single MTP step returning (h_next [T, 3072], topk_ids [T, 10]).
-
-    Concat order is strictly [e_norm, h_norm] per mtp.py:115.
-    """
-    e_norm = rms_norm(token_embed, weights["mtp_norm_e"], eps=norm_eps)
-    h_norm = rms_norm(hidden_state, weights["mtp_norm_h"], eps=norm_eps)
-    x = bf16_round(np.concatenate([e_norm, h_norm], axis=-1) @ weights["mtp_linear"].T)
-
-    residual = x
-    normed_attn = rms_norm(x, weights["attention_norm"], eps=norm_eps)
-    attn_out, _ = dsa_sparse_mqa_forward(
-        normed_attn,
-        weights["dsa"],
-        mtp_dsa_cache,
-        fp8_kv_cache=False,
-        fp8_indexer=True,
-    )
-    residual = bf16_round(residual + attn_out)
-    normed_ffn = rms_norm(residual, weights["ffn_norm"], eps=norm_eps)
-    routed_in = rms_norm(x, weights["shortcut_moe_pre_norm"], eps=norm_eps)
-    routed_out, shared_out, topk_ids, _ = latent_shortcut_moe_forward(
-        routed_in, normed_ffn, weights["moe"], norm_eps=norm_eps
-    )
-    h_next = rms_norm(bf16_round(residual + routed_out + shared_out), weights["mtp_norm"], eps=norm_eps)
-    return h_next, topk_ids
-
-
-# ---------------------------------------------------------------------------
 # Pixtral Vision Encoder + Patch Merger + VL Adapter
 # ---------------------------------------------------------------------------
 
@@ -744,65 +674,6 @@ def pixtral_patch_merge(
     return merged
 
 
-def pixtral_vision_forward(
-    image_chw: np.ndarray,
-    weights: dict[str, Any],
-    *,
-    patch_size: int = 14,
-    merge_size: int = 2,
-    n_heads: int = 16,
-    head_dim: int = 128,
-    rope_theta: float = 10000.0,
-    norm_eps: float = 1e-5,
-) -> np.ndarray:
-    """Exact Pixtral ViT + pre_mm_projector_norm + channel-major patch_merger + VL adapter.
-
-    image_chw: normalized float32 [3, H_px, W_px] where H_px, W_px are multiples of 28.
-    Returns: [nrows * ncols, 3072] BF16-rounded float32 embeddings.
-    """
-    c, h_px, w_px = image_chw.shape
-    h_p, w_p = h_px // patch_size, w_px // patch_size
-    # Patchify [3, h_p, P, w_p, P] -> [h_p*w_p, 3*P*P]
-    patches = (
-        image_chw.reshape(c, h_p, patch_size, w_p, patch_size)
-        .transpose(1, 3, 0, 2, 4)
-        .reshape(h_p * w_p, c * patch_size * patch_size)
-    )
-    w_conv = weights["patch_conv"].reshape(-1, c * patch_size * patch_size)
-    x = bf16_round(patches.astype(np.float32) @ w_conv.T)
-    x = rms_norm(x, weights["ln_pre"], eps=norm_eps)
-
-    cos, sin = pixtral_compute_2d_rope(h_p, w_p, head_dim=head_dim, theta=rope_theta)
-    scale = np.float32(head_dim ** -0.5)
-
-    for layer in weights["layers"]:
-        a = rms_norm(x, layer["attention_norm"], eps=norm_eps)
-        q = bf16_round(a @ layer["wq"].T).reshape(h_p * w_p, n_heads, head_dim)
-        k = bf16_round(a @ layer["wk"].T).reshape(h_p * w_p, n_heads, head_dim)
-        v = bf16_round(a @ layer["wv"].T).reshape(h_p * w_p, n_heads, head_dim)
-        q = pixtral_apply_rope_interleaved(q, cos, sin)
-        k = pixtral_apply_rope_interleaved(k, cos, sin)
-
-        # Bidirectional self-attention within this image
-        logits = np.einsum("ihd,jhd->hij", q, k) * scale
-        logits -= np.max(logits, axis=-1, keepdims=True)
-        probs = np.exp(logits)
-        probs /= np.sum(probs, axis=-1, keepdims=True)
-        o = bf16_round(np.einsum("hij,jhd->ihd", probs, v)).reshape(h_p * w_p, n_heads * head_dim)
-        h = bf16_round(x + bf16_round(o @ layer["wo"].T))
-
-        f = rms_norm(h, layer["ffn_norm"], eps=norm_eps)
-        ff = bf16_round(silu(bf16_round(f @ layer["w1"].T)) * bf16_round(f @ layer["w3"].T))
-        x = bf16_round(h + bf16_round(ff @ layer["w2"].T))
-
-    # pre_mm_projector_norm BEFORE patch_merger!
-    x = rms_norm(x, weights["pre_mm_projector_norm"], eps=norm_eps)
-    u = pixtral_patch_merge(x, h_p, w_p, merge_size=merge_size)
-    m = bf16_round(u @ weights["patch_merger"].T)
-    a_in = bf16_round(gelu_tanh(bf16_round(m @ weights["adapter_w_in"].T)))
-    return bf16_round(a_in @ weights["adapter_w_out"].T)
-
-
 # ---------------------------------------------------------------------------
 # Sharded Safetensors Lazy Reader for Real NemoChonk Checkpoint
 # ---------------------------------------------------------------------------
@@ -825,9 +696,6 @@ class ShardedSafetensors:
             for k in hdr:
                 if k != "__metadata__":
                     self._tensor_to_shard[k] = sh.name
-
-    def has(self, name: str) -> bool:
-        return name in self._tensor_to_shard
 
     def read(self, name: str) -> np.ndarray:
         sh_name = self._tensor_to_shard[name]
@@ -932,7 +800,6 @@ def run_layer_golden_capture(
     ckpt = ShardedSafetensors(checkpoint_dir)
     p = ckpt.params
     blocks = parse_hybrid_pattern(p["hybrid_layer_pattern"], p["dsa"]["sharing"])
-    dim = int(p["dim"])
     eps = float(p["norm_eps"])
     max_forget = float(p["residual"]["wide_residual"]["retention"]["max_forget"])
     n_res = int(p["residual"]["wide_residual"]["num_residuals"])
@@ -987,7 +854,6 @@ def run_layer_golden_capture(
                 qk_head_dim=gdp_cfg["qk_head_dim"],
                 v_head_dim=gdp_cfg["v_head_dim"],
                 num_householder=gdp_cfg["num_householder"],
-                conv_kernel=gdp_cfg["conv_kernel_size"],
                 norm_eps=eps,
             )
             arrays[f"b{blk.block_idx}_gdp_ssm_after"] = st_after.ssm_state

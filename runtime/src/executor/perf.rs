@@ -68,7 +68,6 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "router_top10_align8_m8_v2_e512_k10"
         | "router_top10_align8_m64_v2_e512_k10"
         | super::small_gemm_cuda::TC_M8_N8_KERNEL
-        | super::small_gemm_cuda::TC_M8_N16_KERNEL
         | super::small_gemm_cuda::TC_M8_N8_PREPACKED_KERNEL
         | super::small_gemm_cuda::TC_M8_REPACK_B_KERNEL => "router",
         "gdn_conv_history"
@@ -85,19 +84,13 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "gdn_prefill_warp"
         | "gdn_recurrent_warp"
         | super::gdn_cuda::RECURRENT_K8_KERNEL
-        | super::gdn_cuda::RECURRENT_K8_FUSED_NORM_KERNEL
-        | super::gdn_cuda::RECURRENT_TREE_K8_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_K8_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_WINDOW_KERNEL
         | super::gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL
-        | super::gdn_cuda::CONV_PREPARE_BA_TREE_K8_KERNEL
         | super::gdn_cuda::GATED_RMS_NORM_KERNEL
         | super::gdn_cuda::BATCH_COMMIT_RESTORE_KERNEL
         | super::gdn_cuda::DELTA_REPLAY_K8_KERNEL
-        | super::gdn_cuda::DELTA_REPLAY_K8_V2_KERNEL
-        | super::gdn_cuda::DELTA_REPLAY_K8_FUSED_NORM_KERNEL
-        | super::gdn_cuda::DELTA_REPLAY_TREE_K8_KERNEL
         | super::gdn_cuda::FLUSH_DELTA_REPLAY_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_KERNEL
         | super::gdn_chunk_cuda::WY_PREP_V5_KERNEL
@@ -174,8 +167,7 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "ple_short_conv_k8"
         | "ple_short_conv_prefill_cuda"
         | super::router_cuda::PLE_GATE_KERNEL
-        | super::router_cuda::PLE_SHORT_CONV_DECODE_KERNEL
-        | super::gdn_cuda::PLE_SHORT_CONV_TREE_K8_KERNEL => "ple",
+        | super::router_cuda::PLE_SHORT_CONV_DECODE_KERNEL => "ple",
         "lm_argmax"
         | "lm_topk"
         | "lm_topk_split_cuda"
@@ -183,17 +175,10 @@ pub fn classify_kernel(name: &str) -> &'static str {
         | "lm_topk20_split_cuda"
         | "lm_topk20_merge_cuda"
         | "lm_topk20_penalized_split_cuda"
-        | "lm_topk20_penalized_tree_split_cuda"
         | "lm_topk20_penalized_batch_split_cuda"
         | "lm_topk20_penalized_merge_cuda"
         | "lm_argmax_split_cuda"
-        | "lm_argmax_merge_cuda"
-        | "mtp_gather_last_rows_cuda"
-        | "mtp_chain_step_link_cuda"
-        | "mtp_chain_step_link_v2_cuda"
-        | "mtp_chain_step_link_v3_cuda"
-        | "mtp_chain_step_link_v4_cuda"
-        | "mtp_chain_step_link_batch_cuda" => "final_head",
+        | "lm_argmax_merge_cuda" => "final_head",
         _ => "other",
     }
 }

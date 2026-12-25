@@ -11,7 +11,7 @@ RANK_LAYERS = {0: (3, 7, 11, 15, 19, 23), 26: (27, 31, 35, 39, 43, 47), 48: (48,
 DEPTHS = (8300, 96000, 184500)
 
 
-def checked_layers(root: Path, *, last_only=False):
+def checked_layers(root: Path):
     """Return ordered layer paths after validating the entire planned capture."""
     expected = {root / f"depth-{depth}-rank{rank}-sample{sample}": (depth, rank)
                 for depth in DEPTHS for rank in RANK_LAYERS for sample in (1, 2, 3)}
@@ -39,7 +39,7 @@ def checked_layers(root: Path, *, last_only=False):
             for file, size in sizes.items():
                 if (layer / file).stat().st_size != size:
                     raise ValueError(f"{layer / file}: expected {size} bytes")
-        result.extend(layers[-1:] if last_only else layers)
+        result.extend(layers)
     return result
 
 

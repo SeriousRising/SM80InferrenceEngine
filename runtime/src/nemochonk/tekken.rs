@@ -8,6 +8,8 @@ use serde::Deserialize;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 use tokenizers::{PreTokenizedString, PreTokenizer, SplitDelimiterBehavior};
 
+use crate::serve::tool_calls::ToolCall;
+
 const DEFAULT_TEKKEN_V15_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Format a `serde_json::Value` identically to Python's `json.dumps(obj, ensure_ascii=False)`
@@ -61,7 +63,6 @@ pub const TOK_IMG_BREAK: i32 = 12;
 pub const TOK_IMG_END: i32 = 13;
 pub const TOK_SYSTEM: i32 = 17;
 pub const TOK_SYSTEM_END: i32 = 18;
-pub const TOK_TOOL_CONTENT: i32 = 19;
 pub const TOK_ARGS: i32 = 32;
 pub const TOK_CALL_ID: i32 = 33;
 pub const TOK_THINK: i32 = 34;
@@ -95,12 +96,6 @@ impl ReasoningEffort {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ToolCallSpec {
-    pub name: String,
-    pub arguments: String,
-}
-
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
     pub role: String,
@@ -108,7 +103,7 @@ pub struct ChatMessage {
     /// Optional assistant reasoning text (`[THINK]...[/THINK]`).
     pub reasoning_content: Option<String>,
     /// Optional assistant tool calls (`[TOOL_CALLS]name[ARGS]{json}`).
-    pub tool_calls: Vec<ToolCallSpec>,
+    pub tool_calls: Vec<ToolCall>,
     /// Optional image grids `(nrows, ncols)` attached to this user turn.
     pub image_grids: Vec<(usize, usize)>,
 }
@@ -128,16 +123,9 @@ struct TekkenVocabEntry {
 }
 
 #[derive(Deserialize)]
-struct TekkenSpecialEntry {
-    rank: usize,
-    token_str: String,
-}
-
-#[derive(Deserialize)]
 struct TekkenFile {
     config: TekkenJsonConfig,
     vocab: Vec<TekkenVocabEntry>,
-    special_tokens: Vec<TekkenSpecialEntry>,
 }
 
 pub struct TekkenTokenizer {
@@ -145,8 +133,6 @@ pub struct TekkenTokenizer {
     pub num_special_tokens: usize,
     /// Token bytes by ID (for ID >= num_special_tokens).
     id_to_bytes: Vec<Vec<u8>>,
-    /// Special token strings by ID (0..num_special_tokens).
-    special_id_to_str: HashMap<i32, String>,
     /// Byte-sequence -> rank (0..vocab_len) for BPE merge encoding.
     bytes_to_rank: HashMap<Vec<u8>, usize>,
     /// Exact Tekken v15 Oniguruma regex pre-tokenizer loaded from `tekken.json`.
@@ -162,11 +148,6 @@ impl TekkenTokenizer {
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
         let num_special = parsed.config.default_num_special_tokens;
         let vocab_size = parsed.config.default_vocab_size;
-
-        let mut special_id_to_str = HashMap::with_capacity(parsed.special_tokens.len());
-        for sp in parsed.special_tokens {
-            special_id_to_str.insert(sp.rank as i32, sp.token_str);
-        }
 
         let mut id_to_bytes = vec![Vec::new(); vocab_size];
         let mut bytes_to_rank = HashMap::with_capacity(parsed.vocab.len());
@@ -194,7 +175,6 @@ impl TekkenTokenizer {
             vocab_size,
             num_special_tokens: num_special,
             id_to_bytes,
-            special_id_to_str,
             bytes_to_rank,
             pre_tokenizer,
         })
@@ -211,22 +191,6 @@ impl TekkenTokenizer {
             id_to_bytes[num_special + b as usize] = v.clone();
             bytes_to_rank.insert(v, b as usize);
         }
-        let mut special_id_to_str = HashMap::new();
-        special_id_to_str.insert(TOK_BOS, "<s>".to_owned());
-        special_id_to_str.insert(TOK_EOS, "</s>".to_owned());
-        special_id_to_str.insert(TOK_INST, "[INST]".to_owned());
-        special_id_to_str.insert(TOK_INST_END, "[/INST]".to_owned());
-        special_id_to_str.insert(TOK_AVAILABLE_TOOLS, "[AVAILABLE_TOOLS]".to_owned());
-        special_id_to_str.insert(TOK_AVAILABLE_TOOLS_END, "[/AVAILABLE_TOOLS]".to_owned());
-        special_id_to_str.insert(TOK_TOOL_RESULTS, "[TOOL_RESULTS]".to_owned());
-        special_id_to_str.insert(TOK_TOOL_RESULTS_END, "[/TOOL_RESULTS]".to_owned());
-        special_id_to_str.insert(TOK_TOOL_CALLS, "[TOOL_CALLS]".to_owned());
-        special_id_to_str.insert(TOK_ARGS, "[ARGS]".to_owned());
-        special_id_to_str.insert(TOK_CALL_ID, "[CALL_ID]".to_owned());
-        special_id_to_str.insert(TOK_THINK, "[THINK]".to_owned());
-        special_id_to_str.insert(TOK_THINK_END, "[/THINK]".to_owned());
-        special_id_to_str.insert(TOK_MODEL_SETTINGS, "[MODEL_SETTINGS]".to_owned());
-        special_id_to_str.insert(TOK_MODEL_SETTINGS_END, "[/MODEL_SETTINGS]".to_owned());
         let pre_tokenizer = Split::new(
             SplitPattern::Regex(DEFAULT_TEKKEN_V15_PATTERN.to_owned()),
             SplitDelimiterBehavior::Isolated,
@@ -237,7 +201,6 @@ impl TekkenTokenizer {
             vocab_size,
             num_special_tokens: num_special,
             id_to_bytes,
-            special_id_to_str,
             bytes_to_rank,
             pre_tokenizer,
         }
@@ -313,37 +276,16 @@ impl TekkenTokenizer {
         }
     }
 
-    /// Decode a sequence of token IDs to UTF-8 text (skipping control tokens by default).
-    pub fn decode(&self, ids: &[i32], skip_special: bool) -> String {
+    /// Decode a sequence of token IDs to UTF-8 text, skipping control tokens.
+    pub fn decode(&self, ids: &[i32]) -> String {
+        let text_ids = self.num_special_tokens..self.vocab_size;
         let mut raw = Vec::new();
         for &id in ids {
-            if id < 0 || id as usize >= self.vocab_size {
-                continue;
-            }
-            if (id as usize) < self.num_special_tokens {
-                if !skip_special
-                    && let Some(s) = self.special_id_to_str.get(&id)
-                {
-                    raw.extend_from_slice(s.as_bytes());
-                }
-            } else {
+            if text_ids.contains(&(id as usize)) {
                 raw.extend_from_slice(&self.id_to_bytes[id as usize]);
             }
         }
         String::from_utf8_lossy(&raw).into_owned()
-    }
-
-    pub fn token_bytes(&self, id: i32) -> &[u8] {
-        if id >= self.num_special_tokens as i32 && (id as usize) < self.vocab_size {
-            &self.id_to_bytes[id as usize]
-        } else {
-            &[]
-        }
-    }
-
-    /// Format Mistral 5 v15 chat prompt with optional `reasoning_effort` and Pixtral image grids.
-    pub fn format_chat(&self, messages: &[ChatMessage], effort: Option<ReasoningEffort>) -> Vec<i32> {
-        self.format_chat_with_tools(messages, None, effort)
     }
 
     /// Format Mistral 5 v15 (`InstructTokenizerV15`) chat prompt with optional tools, reasoning effort,
@@ -447,7 +389,7 @@ impl TekkenTokenizer {
     /// Parse generated Mistral v15 token IDs into `(reasoning_content, content, tool_calls)`.
     /// Supports native V13/V15 `[TOOL_CALLS]name[ARGS]{json}` (multiple sequential calls),
     /// optional V11 `[CALL_ID]` skipping, and legacy JSON-array `[TOOL_CALLS][{...}]`.
-    pub fn parse_assistant_output(&self, ids: &[i32]) -> (String, String, Vec<ToolCallSpec>) {
+    pub fn parse_assistant_output(&self, ids: &[i32]) -> (String, String, Vec<ToolCall>) {
         let mut reasoning_ids = Vec::new();
         let mut content_ids = Vec::new();
         let mut tool_calls = Vec::new();
@@ -487,19 +429,19 @@ impl TekkenTokenizer {
                         .iter()
                         .position(|&t| t == TOK_CALL_ID)
                         .unwrap_or(args_pos);
-                    let name = self.decode(&seg[..name_end], true).trim().to_owned();
-                    let raw_args = self.decode(&seg[args_pos + 1..], true).trim().to_owned();
+                    let name = self.decode(&seg[..name_end]).trim().to_owned();
+                    let raw_args = self.decode(&seg[args_pos + 1..]).trim().to_owned();
                     let arguments = if raw_args.is_empty() {
                         "{}".to_owned()
                     } else {
                         raw_args
                     };
                     if !name.is_empty() {
-                        tool_calls.push(ToolCallSpec { name, arguments });
+                        tool_calls.push(ToolCall { name, arguments });
                     }
                 } else {
                     // Fallback: legacy JSON array/object following [TOOL_CALLS]
-                    let raw = self.decode(seg, true);
+                    let raw = self.decode(seg);
                     let trimmed = raw.trim();
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
                         let items: Vec<&serde_json::Value> = match &val {
@@ -522,7 +464,7 @@ impl TekkenTokenizer {
                                 Some(other) => other.to_string(),
                                 None => "{}".to_owned(),
                             };
-                            tool_calls.push(ToolCallSpec { name, arguments });
+                            tool_calls.push(ToolCall { name, arguments });
                         }
                     } else if !trimmed.is_empty() {
                         content_ids.extend_from_slice(seg);
@@ -535,8 +477,8 @@ impl TekkenTokenizer {
         }
 
         (
-            self.decode(&reasoning_ids, true),
-            self.decode(&content_ids, true),
+            self.decode(&reasoning_ids),
+            self.decode(&content_ids),
             tool_calls,
         )
     }
@@ -574,8 +516,8 @@ mod tests {
     fn synthetic_roundtrip_and_chat_format() {
         let tok = TekkenTokenizer::synthetic_ascii();
         let ids = tok.encode_text("Hello world 123!");
-        assert_eq!(tok.decode(&ids, true), "Hello world 123!");
-        let chat = tok.format_chat(
+        assert_eq!(tok.decode(&ids), "Hello world 123!");
+        let chat = tok.format_chat_with_tools(
             &[ChatMessage {
                 role: "user".to_owned(),
                 content: "Hi".to_owned(),
@@ -583,6 +525,7 @@ mod tests {
                 tool_calls: vec![],
                 image_grids: vec![(2, 3)],
             }],
+            None,
             Some(ReasoningEffort::High),
         );
         assert_eq!(chat[0], TOK_BOS);
@@ -616,7 +559,7 @@ mod tests {
                 role: "assistant".to_owned(),
                 content: String::new(),
                 reasoning_content: Some("Need ls.".to_owned()),
-                tool_calls: vec![ToolCallSpec {
+                tool_calls: vec![ToolCall {
                     name: "bash".to_owned(),
                     arguments: r#"{"command":"ls"}"#.to_owned(),
                 }],

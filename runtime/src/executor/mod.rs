@@ -1,4 +1,5 @@
 mod abi;
+mod cuda_pack;
 pub mod dflash2_taps;
 pub mod e1;
 pub(crate) mod gdn_chunk_cuda;
@@ -8,7 +9,7 @@ mod grid;
 pub(crate) mod hc_cuda;
 pub use hc_cuda::{HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, QwenHcCudaMode};
 mod manifest;
-pub(crate) use manifest::StartupCubins;
+pub(crate) use manifest::{StartupCubins, parse_sha256};
 pub(crate) mod marlin;
 pub(crate) mod marlin_dense;
 pub(crate) use marlin_dense::DenseFormat;
@@ -25,8 +26,6 @@ pub use qsa_prefill_cuda::QsaDecodeCudaSplits;
 mod qsa_scores_cuda;
 mod router_cuda;
 pub mod sample;
-mod skinny_gemm;
-pub use skinny_gemm::SkinnyBf16Mode;
 pub(crate) mod small_gemm_cuda;
 pub mod spec;
 pub use spec::QwenModelSpec;
@@ -45,19 +44,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, CublasLtTuning, CudaError, DeviceBuffer, Event, Function,
+    Blas, Context, CublasLtTuning, CudaError, DeviceBuffer, Event, Function,
     GraphExec, KernelArg, LaunchConfig, PinnedBuffer, Stream, SyncEvent,
 };
 use crate::execution_package::{
     DType, DeviceTensorDescriptor, ExecutionPackage, ExecutionShape, Layout, Manifest,
-    PackageError, Sha256, StateBuffer, StructurallyValidatedPackage, TensorWithHost, Tolerance,
+    PackageError, Sha256, StateBuffer, StructurallyValidatedPackage, TensorWithHost,
     ValidatedPackage,
 };
 use crate::host_tensors::{
-    DeferredHostHash, DeviceRangeSource, HostTensorRef, HostTensors, VerifiedHostCache,
-    drop_device_range_page_cache,
+    DeferredHostHash, DeviceRangeSource, HostTensorRef, HostTensors, drop_device_range_page_cache,
 };
-use crate::ple::{EmbedHostRef, PleGatherPool, PleHost, PlePrefetcher, PrefetchRequest};
+use crate::ple::{EmbedHostRef, PleGatherPool, PleHost, PlePrefetcher};
 use crate::sha256_mb::sha256_equal_batch;
 
 use abi::{
@@ -72,23 +70,16 @@ use qsa::{
     BLOCK_TOPK, COMPRESS_RATIO, INDEX_DIM, KV_HEADS, PAGE, QSA_KERNEL_NAMES, QsaStep, RING,
     SELECTION_STRIDE, qsa_expected_arguments,
 };
-pub use tuning::{
-    MOE_TUNING_FORMAT, MoeTuning, MoeTuningEntry, MoeTuningMeasurement, TUNING_FORMAT, TuningEntry,
-    TuningMeasurement, W8a16Tuning,
-};
+pub use tuning::{MoeTuning, W8a16Tuning};
 
 pub const MAX_REQUESTS: usize = 16;
 /// Decode/MTP rollback positions per request and per step (default, 0 B extra VRAM).
 pub const MAX_TOKENS: usize = 5;
-/// Default decode/MTP rollback capacity per request (alias of [`MAX_TOKENS`]).
-pub const DEFAULT_MAX_DECODE_TOKENS: usize = MAX_TOKENS;
 /// Wave Q27 extended decode/MTP rollback capacity per request (`k8` kernels, up to 7 drafts).
 pub const MAX_EXTENDED_TOKENS: usize = 8;
-/// Wave Q27 maximum extended MTP drafts per round (`MAX_EXTENDED_TOKENS - 1`).
-pub const MAX_EXTENDED_DRAFTS: usize = MAX_EXTENDED_TOKENS - 1;
 /// Largest default prefill chunk and flattened multi-request prefill step; decode uses [`MAX_TOKENS`].
 pub const MAX_STEP_TOKENS: usize = 80;
-/// Largest opt-in prefill chunk / flat step row capacity (`--prefill-chunk` / `--max-step-tokens`).
+/// Largest opt-in prefill chunk / flat step row capacity (`--prefill-chunk`).
 /// Default remains [`MAX_STEP_TOKENS`] = 80 with zero extra VRAM; values in `81..=4096` scale
 /// step/QSA/Marlin scratch proportionally (values above 256 require rebuilt `router_cuda` fast
 /// align kernels; values above 2048 require `MAX_TOKENS=4096` fast align kernels).
@@ -99,62 +90,24 @@ pub const HC_STREAMS: usize = 4;
 pub const HIDDEN_SIZE: usize = 2560;
 /// Checkpoint vocab size (docs/rank1.md); the lm_head tensor shape is checked against it.
 pub const VOCAB_SIZE: usize = 248320;
-/// Last decoder layer of the 48-layer checkpoint; the final head only follows it.
-pub const LAST_LAYER: u32 = 47;
-pub const DEFAULT_PP_SPLIT: u32 = 24;
-/// Layer 1 carries PLE and must remain on rank 0.
-pub const MIN_PP_SPLIT: u32 = 2;
-pub type PpLayerRanges = ((u32, u32), (u32, u32));
-
-pub fn pp_layer_ranges(split: u32) -> Result<PpLayerRanges, ExecutorError> {
-    if !(MIN_PP_SPLIT..=LAST_LAYER).contains(&split) {
-        return Err(ExecutorError::InvalidPackage(format!(
-            "PP split must be in {MIN_PP_SPLIT}..={LAST_LAYER} so PLE stays on rank 0 and both ranks are nonempty"
-        )));
-    }
-    Ok(((0, split - 1), (split, LAST_LAYER)))
-}
-
-/// Package index of the MTP draft layer (docs/mtp.md); its package is `hybrid_decode 48`.
-pub const MTP_LAYER: u32 = LAST_LAYER + 1;
-pub const CONV_DIM: usize = 10240;
-pub const RECURRENT_STATE_ELEMENTS: usize = 48 * 128 * 128;
-#[cfg_attr(not(test), allow(dead_code))]
-const HC_WIDTH: usize = HC_STREAMS * HIDDEN_SIZE;
-pub const CONV_HISTORY_ELEMENTS: usize = CONV_DIM * 3;
 const RMS_EPS: f32 = 1e-6;
 const Q_SCALE: f32 = 0.088_388_35;
 const CUBLAS_WORKSPACE_BYTES: usize = 32 << 20;
 /// Pinned staging allowed in flight while uploading weights.
 const MAX_STAGED_BYTES: usize = 1 << 30;
 /// Smaller ping-pong staging chunk for `--fast-startup-single-pass` / `--fast-startup-parallel`
-/// so GPU H2D DMA begins 4× earlier, pinned RAM footprint is 4× lower across parallel ranks,
-/// and staged bytes stay warmer in L3 cache between copy/`pread` and AVX2 SHA-256.
+/// so GPU H2D DMA begins 4× earlier, pinned RAM footprint is 4× lower, and staged bytes
+/// stay warmer in L3 cache between copy/`pread` and AVX2 SHA-256.
 const FAST_STARTUP_STAGED_BYTES: usize = 256 << 20;
-/// Host tensor holding the BF16 token embedding `[vocab, 2560]` (PP rank 0 only).
+/// Host tensor holding the BF16 token embedding `[vocab, hidden_size]`.
 pub const EMBEDDING: &str = "embed_tokens.weight";
-/// The one glue norm weight that is also uploaded: the drafter norms hidden
-/// rows on device (`mtp_hidden_norm`, docs/mtp.md).
-const MTP_NORM_HIDDEN: &str = "mtp.pre_fc_norm_hidden.weight";
-// `mtp_hidden_norm` reads each request's first source row from one byte on the
-// single-launch fast path (`first_row <= u8::MAX`); larger row offsets coalesce
-// into contiguous pointer-offset launches without changing kernel ABI.
-const _: () = assert!(MAX_FLAT_ROWS <= 256 && MAX_LARGE_STEP_TOKENS <= 4096);
 /// PLE short-convolution window: (kernel 4 - 1) * dilation 3 (the n-gram size).
 pub const PLE_STATE_LEN: usize = 9;
-#[cfg(test)]
-const PLE_STATE_ELEMENTS: usize = HC_WIDTH * PLE_STATE_LEN;
-#[cfg(test)]
-const PLE_EMBED: usize = 2560;
-#[cfg(test)]
-const PLE_KV_WIDTH: usize = HC_WIDTH + HIDDEN_SIZE;
 /// Default per-request QSA context capacity in positions (`--max-context`).
 pub const DEFAULT_MAX_CONTEXT: usize = 4096;
 const QSA_ROW: usize = KV_HEADS * qsa::HEAD_DIM;
-/// M values `--tune` measures; each becomes the upper bound of a tuning-table bucket.
-pub const W8A16_TUNE_M: [u32; 10] = [1, 2, 4, 5, 8, 16, 32, 48, 64, 80];
-/// M values `--tune-moe` measures on both real NVFP4 expert projections.
-pub const MOE_TUNE_M: [u32; 10] = [1, 2, 3, 4, 5, 8, 16, 20, 48, 80];
+/// Largest M bucket of a W8A16 tuning table.
+const W8A16_TUNE_MAX_M: u32 = 80;
 /// Decode & prefill M values tuned once at startup by `--cublaslt-autotune-startup` (Unit P23).
 pub const CUBLASLT_STARTUP_M: [u32; 19] = [
     1, 2, 3, 4, 5, 6, 7, 8, 10, 15, 16, 20, 25, 30, 35, 40, 48, 64, 80,
@@ -163,15 +116,8 @@ pub const CUBLASLT_STARTUP_M: [u32; 19] = [
 /// startup tuning stays fast while covering single-req, batched decode/MTP, and prefill chunks.
 pub const CUBLASLT_STARTUP_LM_HEAD_M: [u32; 10] = [1, 2, 4, 5, 8, 10, 16, 20, 40, 80];
 const GEMV_MAX_M: u32 = 5;
-/// Shared-expert projections (docs/kernels-moe.md, Unit WW): gate_up is
-/// [1280, 2560], down is [2560, 640]. The opt-in int8 copy costs one byte
-/// per weight plus an FP32 scale per output row, per layer.
-const SHARED_GATE_UP_N: usize = 1280;
+/// Shared-expert `down_proj` is [2560, 640] (docs/kernels-moe.md, Unit WW).
 const SHARED_DOWN_K: usize = 640;
-pub const SHARED_INT8_LAYER_BYTES: usize = SHARED_GATE_UP_N * HIDDEN_SIZE
-    + SHARED_GATE_UP_N * 4
-    + HIDDEN_SIZE * SHARED_DOWN_K
-    + HIDDEN_SIZE * 4;
 const SHARED_GATE_UP_Q: &str = "shared_expert.gate_up_proj.sm80_w8a16_q";
 const SHARED_GATE_UP_SCALE: &str = "shared_expert.gate_up_proj.sm80_w8a16_scale";
 const SHARED_DOWN_Q: &str = "shared_expert.down_proj.sm80_w8a16_q";
@@ -182,12 +128,6 @@ const W8A16_GEMV_SILU_VARIANT: &str = "gemv_silu_n32_k128_w4";
 /// context-sized grid, so long decode only adds buckets when its batch shape
 /// or attention split factor changes. New buckets stay eager at the cap.
 const MAX_GRAPH_BUCKETS: usize = 256;
-/// Separate cap for uneven-row-count batched MTP drafter graph buckets so
-/// `(batch, total_tokens) x qsa_splits` combinations cannot exhaust
-/// `MAX_GRAPH_BUCKETS` and starve uniform (e.g. `head_topk`) captures.
-const MAX_UNEVEN_MTP_GRAPH_BUCKETS: usize = 64;
-/// Extended cap when `--mtp-batch-fast` enables `batch = 5..=8` uneven absorb graph capture.
-const MAX_UNEVEN_MTP_GRAPH_BUCKETS_BATCH_FAST: usize = 128;
 /// Do not instantiate another graph when the device has less than this much free memory.
 const GRAPH_CAPTURE_FREE_FLOOR: usize = 1 << 30;
 
@@ -204,14 +144,13 @@ pub enum GemmBackend {
 /// One BF16 GEMM call-site family for per-op backend selection
 /// (`ExecutorOptions::gemm_triton_families`, `--gemm-triton-ops`). The
 /// family of a `gemm` call is the launch section the executor stamped for
-/// perf reporting, so the names line up with `--perf-step` families: the
+/// perf reporting, so the names line up with [`perf::TimingSection::family`]: the
 /// `Moe` section's only BF16 GEMMs are the shared expert and its gate,
 /// hence `SharedExpert`. One refinement over the raw section: hc low-rank
 /// projections are recognized by their `hyper_connection` weight names,
 /// because QSA layers run their mixes inside the QSA plan (perf family
 /// `qsa_attention`) and the final mixer inside the head section — `hc`
-/// means those projections in every layer kind. MTP glue GEMMs (`mtp.*`
-/// weights) belong to no family and always follow `--gemm`.
+/// means those projections in every layer kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GemmFamily {
     /// Hyper-connection low-rank projections (`hc`).
@@ -268,9 +207,6 @@ impl GemmFamily {
                 }
             }
         }
-        if families.is_empty() {
-            return Err("the GEMM family list is empty".to_owned());
-        }
         Ok(families)
     }
 
@@ -290,9 +226,7 @@ impl GemmFamily {
 
 /// The selection family of one `gemm` call (see [`GemmFamily`]).
 fn gemm_family(weight: &str, section: perf::TimingSection) -> Option<GemmFamily> {
-    if weight.starts_with("mtp.") {
-        None
-    } else if weight.contains("hyper_connection") {
+    if weight.contains("hyper_connection") {
         Some(GemmFamily::Hc)
     } else {
         GemmFamily::from_section(section)
@@ -301,8 +235,8 @@ fn gemm_family(weight: &str, section: perf::TimingSection) -> Option<GemmFamily>
 
 /// Whether one BF16 GEMM runs on the Triton `bf16_gemm` kernel: always
 /// when no cuBLAS handle is loaded (`--gemm triton`), otherwise only for
-/// families named in `--gemm-triton-ops`. Family-less GEMMs (MTP glue,
-/// tuners' sections) follow the global choice.
+/// families named in `--gemm-triton-ops`. Family-less GEMMs follow the
+/// global choice.
 fn gemm_use_triton(
     has_blas: bool,
     family: Option<GemmFamily>,
@@ -344,7 +278,6 @@ fn startup_cublaslt_non_vocab_shapes(
     fused_mlp: bool,
     shared_int8: bool,
     head: bool,
-    mtp_head: bool,
     triton_families: &[GemmFamily],
 ) -> Vec<(u32, u32)> {
     let mut shapes: Vec<(u32, u32)> = Vec::new();
@@ -401,17 +334,12 @@ fn startup_cublaslt_non_vocab_shapes(
             }
         }
     }
-    if mtp_head {
-        // MTP input fusion GEMMs (`mtp.fc_embedding.weight`, `mtp.fc_hidden.weight`).
-        push_unique(h, h);
-    }
     shapes
 }
 
 /// Whether `(m, n, k)` can actually dispatch to cuBLASLt during serving under the given
-/// executor options. Skips shapes routed to `SmallGemm::Triton`, W8A16 `shared_int8` GEMVs (and
-/// the mutually exclusive fused/unfused MLP-input split at `GEMV_MAX_M`), and `M > 64` (`M = 80`)
-/// on the MTP drafter (whose max batch is `MAX_REQUESTS * HC_STREAMS = 64`).
+/// executor options. Skips shapes routed to `SmallGemm::Triton` and W8A16 `shared_int8` GEMVs
+/// (and the mutually exclusive fused/unfused MLP-input split at `GEMV_MAX_M`).
 #[allow(clippy::too_many_arguments)]
 fn startup_cublaslt_shape_active(
     model: QwenModelSpec,
@@ -421,11 +349,7 @@ fn startup_cublaslt_shape_active(
     small_gemm: SmallGemm,
     fused_mlp: bool,
     shared_int8: bool,
-    mtp_head: bool,
 ) -> bool {
-    if mtp_head && m > (MAX_REQUESTS * model.hc_streams) as u32 {
-        return false;
-    }
     if small_gemm == SmallGemm::Triton
         && small_gemm_triton_eligible(m, n, k)
         && small_gemm_partials_fit_for(model, m, n)
@@ -479,13 +403,6 @@ impl SmallGemm {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Cublas => "cublas",
-            Self::Fused => "fused",
-            Self::Triton => "triton",
-        }
-    }
 }
 
 /// Row ceiling of the `bf16_small_gemm` build (`BLOCK_M = 16`).
@@ -649,8 +566,7 @@ pub enum W8a16Backend {
     Triton,
     /// Dense Marlin (uint8b128, per-channel scales) for the W8A16
     /// qkvz projection and the W8A16 draft head; repacked
-    /// copies stay next to the Triton-layout originals, which still
-    /// serve the W8A16 tuner (Unit ZZ, docs in
+    /// copies stay next to the Triton-layout originals (Unit ZZ, docs in
     /// kernels/marlin_dense and `marlin_dense::repacked_bytes`).
     /// Calls are at most 16 rows; larger M (prefill chunks) splits
     /// into 16-row calls (Unit EEE, `marlin_dense::split_m`), or onto
@@ -706,7 +622,7 @@ pub enum MoeBackend {
     /// Marlin for M >= 2, the Triton kernels (with `--moe-tuning`) for
     /// M == 1. Both expert weight layouts stay resident, so the footprint
     /// grows by one full expert copy per layer
-    /// (`marlin::HYBRID_LAYER_EXTRA_BYTES`); see docs/kernels-moe.md.
+    /// ([`QwenModelSpec::marlin_hybrid_layer_extra_bytes`]); see docs/kernels-moe.md.
     MarlinHybrid,
 }
 
@@ -718,7 +634,7 @@ impl MoeBackend {
     /// The routed-expert backend for a step of `tokens` total tokens (M).
     /// Marlin measured ~0.5 ms/rank slower than the tuned Triton LUT16
     /// path at M == 1 and much faster from M == 2 up, hence the hybrid
-    /// split; greedy decode and the MTP drafter run M == 1.
+    /// split; greedy decode runs M == 1.
     fn use_marlin_for(self, tokens: u32) -> bool {
         match self {
             Self::Triton => false,
@@ -744,96 +660,6 @@ impl DraftHead {
             Self::W4a16 => "w4a16",
         }
     }
-
-    pub(crate) fn device_bytes_for(
-        self,
-        model: QwenModelSpec,
-        vocab: Option<&DraftVocab>,
-    ) -> usize {
-        let rows = vocab.map_or(model.vocab_size, DraftVocab::len);
-        let map = vocab.map_or(0, |_| rows * size_of::<i32>());
-        match self {
-            Self::Bf16 => 0,
-            Self::W8a16 => rows * (model.hidden_size + size_of::<f32>()) + map,
-            Self::W4a16 => DenseFormat::W4a16.resident_bytes(rows, model.hidden_size) + map,
-        }
-    }
-
-}
-
-/// Row block of the W8A16 GEMV build (`gemv_n32_k128_w4`, BLOCK_N=32).
-/// Its weight loads are unmasked, so a GEMV's N must be a multiple of it.
-/// Pruned draft-head row alignment: a multiple of the GEMV's 32-row block and of dense Marlin's
-/// 128-row N tile.
-const DRAFT_VOCAB_ROW_ALIGN: usize = 128;
-
-/// A pruned draft vocabulary (docs/mtp.md, Unit XX): the token ids the
-/// MTP drafter's W8A16 head keeps, one per head row. The file's ids
-/// (`tools/draft_vocab.py`) take the first rows in order; the rows up to
-/// the next multiple of [`DRAFT_VOCAB_ROW_ALIGN`] hold the lowest token
-/// ids the file lacks, so every head row is a distinct token id. The
-/// drafter maps its winning row back through these ids, so every token it
-/// emits, embeds for the next draft step, or hands to verification is a
-/// full-vocabulary id; only drafts and acceptance can change, never an
-/// emitted token.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DraftVocab {
-    ids: Vec<i32>,
-    file_len: usize,
-}
-
-impl DraftVocab {
-    pub fn new(mut ids: Vec<i32>) -> Result<Self, ExecutorError> {
-        if ids.is_empty() || ids.len() > VOCAB_SIZE {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "a draft vocabulary holds 1..={VOCAB_SIZE} token ids, got {}",
-                ids.len()
-            )));
-        }
-        let mut seen = std::collections::HashSet::with_capacity(ids.len());
-        for &id in &ids {
-            if !(0..VOCAB_SIZE as i32).contains(&id) {
-                return Err(ExecutorError::InvalidPackage(format!(
-                    "draft vocabulary id {id} is outside 0..{VOCAB_SIZE}"
-                )));
-            }
-            if !seen.insert(id) {
-                return Err(ExecutorError::InvalidPackage(format!(
-                    "draft vocabulary repeats token id {id}"
-                )));
-            }
-        }
-        let file_len = ids.len();
-        // VOCAB_SIZE is a multiple of the alignment, so the fill always exists.
-        let rows = file_len.next_multiple_of(DRAFT_VOCAB_ROW_ALIGN);
-        ids.extend(
-            (0..VOCAB_SIZE as i32)
-                .filter(|id| !seen.contains(id))
-                .take(rows - file_len),
-        );
-        Ok(Self { ids, file_len })
-    }
-
-    /// Every head row's token id: the file's ids, then the filled ones.
-    pub fn ids(&self) -> &[i32] {
-        &self.ids
-    }
-
-    /// Head rows: a multiple of 128 (the GEMV's 32-row block and dense
-    /// Marlin's N tile), so either backend serves it.
-    pub fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-    }
-
-    /// Ids that came from the file; the rest of [`Self::ids`] are fills.
-    pub fn file_len(&self) -> usize {
-        self.file_len
-    }
-
 }
 
 /// Opt-in Marlin NVFP4 MoE block-size policy for Qwen 3.8 Flash Next (`--qwen-moe-block-size`).
@@ -1040,9 +866,6 @@ impl Int8ProjectionFamily {
                 }
             }
         }
-        if families.is_empty() {
-            return Err("the int8 projection family list is empty".to_owned());
-        }
         Ok(families)
     }
 }
@@ -1084,20 +907,17 @@ fn int8_projection_shape_for(
 
 const INT8_PADDED_N: usize = 384;
 
-fn w8a16_copy_names(weight: &str) -> (String, String) {
-    let stem = weight.strip_suffix(".weight").unwrap_or(weight);
-    (
-        format!("{stem}.sm80_w8a16_q"),
-        format!("{stem}.sm80_w8a16_scale"),
-    )
-}
+/// The head kernels can map the ids of a pruned head to full-vocabulary ids. This head is not
+/// pruned, so they get this flag and the argmax buffer itself as a never-loaded dummy map.
+const NO_ID_MAP: i32 = 0;
 
-fn hc_w8a16_copy_names(weight: &str) -> (String, String) {
+/// Prefix of the final mixer's weights. A layer has `layers.N.{attn,mlp}_hyper_connection.`.
+const FINAL_MIXER: &str = "hyper_connection_mixer.";
+
+/// Names of the quantized copy of `weight` and of its scales.
+fn copy_names(weight: &str, tag: &str) -> (String, String) {
     let stem = weight.strip_suffix(".weight").unwrap_or(weight);
-    (
-        format!("{stem}.hc_w8a16_q"),
-        format!("{stem}.hc_w8a16_scale"),
-    )
+    (format!("{stem}.{tag}_q"), format!("{stem}.{tag}_scale"))
 }
 
 fn hc_w8a16_resident_bytes(plan: &[(String, usize, usize)]) -> usize {
@@ -1155,14 +975,11 @@ struct PackedProjection {
 
 impl PackedProjection {
     fn names(&self) -> (String, String) {
-        if self.format == DenseFormat::W8a16 {
-            return w8a16_copy_names(&self.weight);
-        }
-        let stem = self.weight.strip_suffix(".weight").unwrap_or(&self.weight);
-        (
-            format!("{stem}.sm80_w4a16_q"),
-            format!("{stem}.sm80_w4a16_scale"),
-        )
+        let tag = match self.format {
+            DenseFormat::W8a16 => "sm80_w8a16",
+            DenseFormat::W4a16 => "sm80_w4a16",
+        };
+        copy_names(&self.weight, tag)
     }
 }
 
@@ -1192,56 +1009,6 @@ fn projection_memory(plan: &[PackedProjection], defer_head: bool) -> (usize, usi
     (peak, added, dropped)
 }
 
-fn int8_projection_resident_bytes(plan: &[(String, usize, usize)]) -> usize {
-    plan.iter()
-        .map(|(_, n, k)| marlin_dense::repacked_bytes(*n, *k))
-        .sum()
-}
-
-fn int8_projection_replaced_bf16_bytes(plan: &[(String, usize, usize)]) -> usize {
-    plan.iter().map(|(_, n, k)| n * k * 2).sum()
-}
-
-fn int8_projection_replace_peak_overhead(
-    plan: &[(String, usize, usize)],
-    defer_lm_head: bool,
-) -> usize {
-    // While replacing tensor i, all originals >= i are still resident alongside
-    // already-repacked tensors < i (each <= 0.5x of its dropped BF16 original) plus
-    // tensor i's repacked output and transient quantization/pack scratch.
-    let mut running_delta: isize = 0;
-    let mut max_overhead: usize = 0;
-    for (name, n, k) in plan {
-        let bf16 = n * k * 2;
-        let repacked = marlin_dense::repacked_bytes(*n, *k);
-        let transient = n * k + n * 4 + marlin_dense::padded_n(*n) * k;
-        let step_peak = running_delta + (repacked + transient) as isize;
-        if step_peak > 0 {
-            max_overhead = max_overhead.max(step_peak as usize);
-        }
-        running_delta += repacked as isize;
-        if !(defer_lm_head && name == "lm_head.weight") {
-            running_delta -= bf16 as isize;
-        }
-    }
-    max_overhead
-}
-
-#[derive(Clone, Debug)]
-struct PrefillLastRows {
-    rows: [u32; MAX_REQUESTS],
-    len: usize,
-}
-
-impl Default for PrefillLastRows {
-    fn default() -> Self {
-        Self {
-            rows: [0; MAX_REQUESTS],
-            len: 0,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct ExecutorOptions {
     pub gemm: GemmBackend,
@@ -1253,10 +1020,6 @@ pub struct ExecutorOptions {
     /// pre-tuned cuBLASLt BF16 GEMM algorithms from a static JSON table at startup.
     /// Requires `--gemm cublas`. Default None.
     pub cublaslt_tuning: Option<PathBuf>,
-    /// In-memory cuBLASLt tuning seed loaded and validated before startup autotuning (Unit P23).
-    /// Used by `load_engine` so rank 1 inherits rank 0's tuned plans and the MTP drafter inherits
-    /// the merged table (including `lm_head` plans) without repeating startup tuning. Default None.
-    pub cublaslt_seed_tuning: Option<CublasLtTuning>,
     /// Unit P23 (`--save-cublaslt-tuning PATH`): write tuned cuBLASLt BF16 GEMM
     /// algorithms to a static JSON table after startup autotuning. Requires
     /// `--cublaslt-autotune-startup`. Default None.
@@ -1269,7 +1032,7 @@ pub struct ExecutorOptions {
     /// Small decode-size BF16 GEMM routing (Unit RRR, `--small-gemm`);
     /// the default keeps every GEMM on its current backend. `Fused`
     /// builds one concatenated MLP-input weight per executed layer at
-    /// load ([`FUSED_MLP_LAYER_BYTES`] each, originals stay resident);
+    /// load ([`QwenModelSpec::fused_mlp_layer_bytes`] each, originals stay resident);
     /// `Triton` needs the `bf16_small_gemm` kernel build.
     pub small_gemm: SmallGemm,
     /// Elementwise-only HC fusion. `FusedElementwise` applies up to
@@ -1287,17 +1050,13 @@ pub struct ExecutorOptions {
     /// decode/MTP steps, and Triton `gdn_gated_rms_norm` with `gdn_gated_rms_norm_cuda`.
     /// Requires `--gdn-kernels cuda-warp|cuda-hybrid|cuda-chunk`; 0 B extra VRAM; default off.
     pub gdn_decode_fast: bool,
-    /// Retained for CLI compatibility with `--gdn-fused-norm`.
-    pub gdn_fused_norm: bool,
     /// Wave v16 (Neon A1): opt-in GDN Rank-1 Delta Replay + ping-pong state + 16 KiB smem tree
     /// branch points (`default = false`; `0 B` VRAM delta when OFF). Cuts GDN recurrent pool to
     /// 2 rows/slot (freeing ~1.0–2.8 GiB VRAM) and replaces per-token 3 MiB FP32 state writes
     /// during decode/MTP verify with compact 33 KiB rank-1 deltas (`0 ULP` bit-exact).
     pub gdn_delta_replay: bool,
-    /// Retained for CLI compatibility with `--gdn-delta-replay-v2`.
-    pub gdn_delta_replay_v2: bool,
     /// Wave V2A (`--gdn-linear-conv-window-commit`): opt-in O(1) sliding-window commit for linear
-    /// GDN decode (`token_count <= 5`, non-tree, non-diagnostics). Passes `snapshot_ptr = nullptr`
+    /// GDN decode (`token_count <= 5`, non-tree). Passes `snapshot_ptr = nullptr`
     /// to `gdn_conv_prepare_ba*` (saving `60 KiB/layer * 36 layers` of snapshot writes) and tracks
     /// each slot's `conv_offset` (`0..=4`) so `commit_many` skips `gdn_batch_commit_restore_cuda`
     /// / `gdn_restore_conv` (`0 B` extra VRAM; requires `--gdn-decode-fast`; default off).
@@ -1352,25 +1111,24 @@ pub struct ExecutorOptions {
     /// `tools/build_kernels.py --set marlin_dense` output. Defaults to the sibling of `--kernels`.
     pub marlin_dense_kernels: Option<PathBuf>,
     /// Opt-in fast draft/sampling path (`--fast-draft-sampling`):
-    /// coalesced single-sync async D2H, graphed uneven batched drafter absorb,
-    /// and Split-V CUDA `lm_topk` + fused `lm_argmax` (when `topk_cuda` is present).
+    /// coalesced single-sync async D2H and Split-V CUDA `lm_topk` + fused `lm_argmax`
+    /// (when `topk_cuda` is present).
     pub fast_draft_sampling: bool,
     /// Wave D10b / Q50 (`--fast-argmax-cuda`): replace 1-CTA Triton `lm_argmax` on greedy
-    /// `M <= 16` steps with multi-CTA Split-V `lm_argmax_{split,merge}_cuda` (0 B extra VRAM)
-    /// and fuse `mtp_hidden_norm` into `mtp_chain_step_link_v4_cuda` inside `--mtp-single-graph`.
+    /// `M <= 16` steps with multi-CTA Split-V `lm_argmax_{split,merge}_cuda` (0 B extra VRAM).
     /// Requires `--fast-draft-sampling`; 100% bit-exact; default off.
     pub fast_argmax_cuda: bool,
     /// Wave D12 (`--fast-presence-topk20`): opt-in GPU presence-penalty bitmask inside
-    /// `lm_topk20_penalized_{split,merge}_cuda` for solo Rank-1 target requests with
+    /// `lm_topk20_penalized_{split,merge}_cuda` for solo requests with
     /// `top_k <= 20`, `presence_penalty != 0`, `frequency_penalty == 0`, and
     /// `repetition_penalty == 1.0` (e.g. `--model-card-sampling`). Requires
-    /// `--fast-draft-sampling`; ~31 KiB device + pinned staging on Rank 1 when active,
+    /// `--fast-draft-sampling`; ~31 KiB device + pinned staging when active,
     /// 0 B when off; default off.
     pub fast_presence_topk20: bool,
     /// Wave P4b (`--fast-batch-topk`): opt-in `topk_cuda_v8` fast batch argmax (`M = 17..=64`)
-    /// and multi-slot GPU presence-penalized top-20 (`M = 1..=64`, `batch >= 2` or `M > 8`)
-    /// on Rank 1, keeping `c1` (`batch == 1`, `M <= 8`) untouched. Requires
-    /// `--fast-draft-sampling`; ~498 KiB Rank-1 VRAM when sampled, 0 B when off; default off.
+    /// and multi-slot GPU presence-penalized top-20 (`M = 1..=64`, `batch >= 2` or `M > 8`),
+    /// keeping `c1` (`batch == 1`, `M <= 8`) untouched. Requires
+    /// `--fast-draft-sampling`; ~498 KiB VRAM when sampled, 0 B when off; default off.
     pub fast_batch_topk: bool,
     /// `tools/build_kernels.py --set topk_cuda` output for `--fast-draft-sampling`.
     /// Defaults to the sibling `topk_cuda` directory next to `--kernels` if present.
@@ -1391,8 +1149,6 @@ pub struct ExecutorOptions {
     /// Dequantize packed weights to BF16 for cuBLASLt prefill at M >= 512.
     /// Up to 80 MiB per GPU serves both full projections and panels of a replaced W4A16 head.
     pub marlin_dense_dequant_cublas: bool,
-    /// Retained for CLI compatibility with `--prefill-w8a8-int8-tc`.
-    pub prefill_w8a8_int8_tc: bool,
     /// Per-device allowance for immutable P1a BF16 projections. Zero uses scratch only.
     pub prefill_dequant_cache_mib: usize,
     /// Wave P1b (`--marlin-dense-batch-decode`): opt-in multi-CTA occupancy + coalesced
@@ -1402,24 +1158,24 @@ pub struct ExecutorOptions {
     /// Optional diagnostic override for `--marlin-dense-fast-decode`
     /// (`--marlin-dense-decode-config auto|NAME`).
     pub marlin_dense_decode_config: Option<String>,
-    /// Tuning table written by `layer0-run --tune`; without one the default W8A16 build runs.
+    /// Tuning table written by the archived `layer0-run --tune`; without one the default W8A16
+    /// build runs.
     pub w8a16_tuning: Option<PathBuf>,
-    /// Tuning table written by `layer0-run --tune-moe`; without one the default MoE builds run.
+    /// Tuning table written by the archived `layer0-run --tune-moe`; without one the default MoE
+    /// builds run.
     pub moe_tuning: Option<PathBuf>,
     /// Build int8 per-row copies of the shared-expert gate_up/down weights
     /// at load and run them through the W8A16 GEMV builds at M <= 5
     /// (Unit WW, docs/kernels-moe.md). Off by default: this changes
     /// numerics versus the BF16 shared expert like the int8 qkvz copy
-    /// does, and costs [`SHARED_INT8_LAYER_BYTES`] per executed layer.
+    /// does, and costs [`QwenModelSpec::shared_int8_layer_bytes`] per executed layer.
     pub shared_int8: bool,
-    /// Unit P2: parallelize PLE gather+dequant, eliminate redundant zero-fills
-    /// and H2D metadata uploads, overlap rank-0 host staging with peer copy wait,
-    /// run rank-0 commit concurrently while GPU 1 drafts, and keep a persistent
-    /// device-1 worker thread. Opt-in (default false); bit-exact numerics.
+    /// Unit P2: parallelize PLE gather+dequant and eliminate redundant zero-fills
+    /// and H2D metadata uploads. Opt-in (default false); bit-exact numerics.
     pub fast_pipeline_stage: bool,
     /// Unit P26v2 (`--fast-ple-stage`): opt-in bit-exact parallel PLE+embedding host
     /// staging pool with a lightweight 2-thread background speculative prefetcher
-    /// (streaming bonus + draft tokens ahead of rank-0 decode staging), parallel
+    /// (streaming bonus + draft tokens ahead of decode staging), parallel
     /// per-chunk `madvise(MADV_WILLNEED)` on unprefetched prefill chunks, and x86_64
     /// L1 software prefetching. Default off (zero spawned threads, zero extra memory).
     pub fast_ple_stage: bool,
@@ -1441,7 +1197,7 @@ pub struct ExecutorOptions {
     /// Directory holding checkpoint files for PLE and by-reference device weights.
     pub host_dir: Option<PathBuf>,
     /// The package's validated host tensors; required for PLE and by-reference weights. Runners
-    /// fill this from `host_dir` with [`open_host_tensors`].
+    /// fill this from `host_dir` with [`open_host_tensors_from_manifest`].
     pub host_tensors: Option<Arc<HostTensors>>,
     /// `tools/build_kernels.py --set qsa` output; required when the range has a QSA layer.
     pub qsa_kernels: Option<PathBuf>,
@@ -1452,9 +1208,6 @@ pub struct ExecutorOptions {
     /// pools are allocated for this many requests, so fewer slots leave room for a larger
     /// `max_context` (`--slots`, docs/slots.md).
     pub slots: Option<usize>,
-    /// Allocate per-layer input buffers so a request may carry [`DecodeRequest::layer_inputs`]
-    /// (isolated capture runs feed every layer vLLM's own inputs).
-    pub layer_inputs: bool,
     /// Timed steps record an event pair around every kernel for a per-kernel breakdown. Off,
     /// they record only the step's start and end, so host enqueue is not inflated by the events.
     pub kernel_timing: bool,
@@ -1462,45 +1215,18 @@ pub struct ExecutorOptions {
     /// with one `cuGraphLaunch` per step after the usual input uploads. Off by default;
     /// the eager path is unchanged when off. See `launch_step_graphed`.
     pub cuda_graph: bool,
-    /// Project in_proj_qkvz from the BF16 weight instead of the W8A16 copy (diagnostic:
-    /// separates kernel errors from int8 rounding). None reads the `SM80_QKVZ_BF16`
-    /// environment variable once, at executor load.
-    pub qkvz_bf16: Option<bool>,
     /// Run the final HC mixer + lm_head + device argmax after the last layer
     /// (docs/rank1.md). Requires the package's head tensors and the lm_argmax kernel.
     pub final_head: bool,
-    /// Run the same mixer + lm_head + argmax tail for the MTP draft layer
-    /// (package layer [`MTP_LAYER`], docs/mtp.md). Mutually exclusive with
-    /// `final_head` and `pipeline_payload`.
-    pub mtp_head: bool,
-    /// Weight format for the MTP proposal head. Target projections have separate options.
+    /// Weight format for the drafter's head. Target projections have separate options.
     pub draft_head: DraftHead,
-    /// Selected full-vocabulary token IDs for a quantized proposal head. The
-    /// drafter gathers these rows at load and maps its winning row back on device.
-    pub draft_vocab: Option<Arc<DraftVocab>>,
-    /// Also download the head's per-token pre-mixer multi-stream rows
-    /// (`multi_hidden`, docs/mtp.md) and every token's argmax in generation
-    /// outputs. Implied by `mtp_head`; on rank 1 it feeds the drafter.
-    pub head_multi: bool,
-    /// The package carries no `lm_head.weight`; another executor's buffer is
-    /// installed after load with `install_shared_lm_head` (vLLM shares the
-    /// target head with the drafter, docs/mtp.md). Requires a head mode.
-    pub external_lm_head: bool,
-    /// Also download the head logits in generation steps and record each
-    /// row's top-2 margin (near-tie analysis, docs/mtp.md). Diagnostic:
-    /// the download + host scan perturbs step timing. Requires a head mode.
-    pub head_margins: bool,
     /// On sampled steps also download each sampled row's logits and fail the
     /// step when the host's own top candidates differ from `lm_topk`'s
     /// (docs/sampling.md). Diagnostic and slow. Requires `final_head`.
     pub head_topk_check: bool,
-    /// Materialize the last layer's delayed tuple as the [T, 10240] PP boundary payload.
-    pub pipeline_payload: bool,
-    /// Include native router logits and MoE input rows in step outputs.
-    pub tensor_diagnostics: bool,
     /// Unit P4a opt-in QSA decode fast path (`--qsa-decode-fast`): contiguous
     /// direct-page split/direct attention, packed-5 compressed-key scorer,
-    /// and bucketed decode score grid (preserves `default_splits` for bit-exactness).
+    /// and bucketed decode score grid (preserves `default_splits_for_sms` for bit-exactness).
     pub qsa_decode_fast: bool,
     /// Wave Q23b (`--qsa-prep-overlap`): overlap decode `qsa_qk_norm_rope_cache` (on
     /// main stream) with `qsa_index_prep` (on `moe_aux` stream) inside CUDA graphs.
@@ -1572,18 +1298,13 @@ pub struct ExecutorOptions {
     /// `tools/build_kernels.py --set qsa_scores_cuda` output. Defaults to the
     /// sibling `qsa_scores_cuda` directory next to `--kernels`.
     pub qsa_scores_cuda_kernels: Option<PathBuf>,
-    /// Opt-in maximum flattened rows per step (`80..=4096`, `--max-step-tokens` in `layer0-run`
-    /// or derived from `--prefill-chunk` > 80 in `sm80-serve`). `None` keeps the default
-    /// [`MAX_STEP_TOKENS`] = 80 with zero extra VRAM.
+    /// Opt-in maximum flattened rows per step (`80..=4096`, derived from `--prefill-chunk` > 80).
+    /// `None` keeps the default [`MAX_STEP_TOKENS`] = 80 with zero extra VRAM.
     pub max_step_tokens: Option<usize>,
     /// Wave Q27 opt-in maximum decode/MTP tokens per request (`5..=8`, default `None` -> `5`
     /// with 0 B extra VRAM). Values `6..=8` use the `k8` rollback/GDN/PLE/QSA-ring kernels
     /// and require `--gdn-decode-fast` + `gdn_cuda` `k8` + `layer0` `k8` kernels.
     pub max_decode_tokens: Option<usize>,
-    /// Wave Q27 VRAM optimization: share the extra `max_decode_tokens - 5` GDN recurrent
-    /// rows across slots instead of allocating stride-8 recurrent rows per slot. Requires
-    /// `max_decode_tokens > 5`, and restricts `> 5`-token decode steps to `batch == 1`.
-    pub c1_shared_recurrent_k8: bool,
     /// Wave Q1b / Q7b (`--qwen-moe-block-size`): Marlin NVFP4 MoE tile block-size policy (`8`,
     /// `16`, `32`, `64`, `auto`, or `auto64`). Default `M8` keeps exact All-21 behavior.
     pub qwen_moe_block_size: QwenMoeBlockSize,
@@ -1605,7 +1326,7 @@ pub struct ExecutorOptions {
     /// `M > 8` and `m16`/`m32`/`m64` untouched. Requires `--marlin-moe-fast`; zero extra VRAM; default off.
     pub qwen_moe_m8_dp: bool,
     /// Wave D10a / Q50 (`--qwen-moe-w2-dp`): dispatch `t32_n64[_swiglu]` zero-lock DP ONLY on
-    /// W2 (`prob_k <= 640`, `pairs <= 80`) and `M == 1` Layer 48 (`pairs <= 10`), leaving
+    /// W2 (`prob_k <= 640`, `pairs <= 80`) and `M == 1` (`pairs <= 10`), leaving
     /// target `M = 2..=8` W13 (`prob_k >= 2560`) untouched on `n256_t128_s3[_swiglu]`.
     /// Requires `--marlin-moe-fast`; zero extra VRAM; default off.
     pub qwen_moe_w2_dp: bool,
@@ -1638,14 +1359,13 @@ pub struct ExecutorOptions {
     /// vectorized `uint4` `moe_reduce_shared_gate_strided_bf16_v2` across all `M = 1..=4096`.
     /// Requires `--moe-zero-copy-overlap`; 0 B extra VRAM; bit-exact; default off.
     pub qwen_moe_reduce_v2_all_m: bool,
-    /// Retained for CLI compatibility with `--qwen-moe-reduce-v3`.
-    pub qwen_moe_reduce_v3: bool,
     /// Vectorize shared-expert SiLU and MoE reduction.
     pub qwen_moe_silu_reduce_v2: bool,
     /// Wave v16 (Neon A3): upload 1x BF16 embed + raw FP8 PLE over PCIe (`78.64 -> 23.59 MB` at M=3072)
     /// and expand on GPU via `embed_broadcast_ple_fp8_lut_cuda` (`0 ULP` bit-exact; requires
     /// `--moe-zero-copy-overlap` + `--fast-ple-stage`; default off).
     pub fast_gpu_embed_ple_upload: bool,
+    /// Retained for CLI compatibility with `--fast-packed-lookahead`.
     pub fast_packed_lookahead: bool,
     pub fast_host_stage: bool,
     /// Wave V3 (`--ple-prefill-cuda`): replace Triton `ple_short_conv_prefill` with raw SM80 CUDA
@@ -1655,10 +1375,6 @@ pub struct ExecutorOptions {
     pub ple_prefill_cuda: bool,
     /// Use the CUDA PLE gate and short convolution on linear decode.
     pub ple_decode_cuda: bool,
-    /// Retained for CLI compatibility with `--qsa-merge-one-head-cta`.
-    pub qsa_merge_one_head_cta: bool,
-    /// Retained for CLI compatibility with `--qsa-prefill-attn-tc`.
-    pub qsa_prefill_attn_tc: bool,
     /// Wave v16 (Neon A7 / Astra A5): emit BF16 `q` directly in fused GDN prefill conv+prepare
     /// (`gdn_conv_prepare_ba_prefill_v4_cuda`) and read BF16 `q` + emit coalesced `uint4` `o`
     /// stores in `gdn_chunk64_state_scan_v4_cuda` (`0 ULP` bit-exact; requires
@@ -1670,8 +1386,6 @@ pub struct ExecutorOptions {
     /// Requires `--gdn-kernels cuda-chunk` + `--gdn-prefill-conv-fused`; allocates `flat * 6,144 B`
     /// BF16 `P` scratch ONLY when on (`0 B` when off); default off.
     pub gdn_prefill_chunk_v5: bool,
-    /// Retained for CLI compatibility with `--qwen-hc-up-bf16-fused-large-m`.
-    pub qwen_hc_up_bf16_fused_large_m: bool,
     /// Wave v16 (Neon A9): dispatch 2-K-warp zero-lock DP `marlin_nvfp4_fast_m8_k128_n128_t128_s3_dp_swiglu`
     /// for `2 <= M <= 8` (`11 <= pairs <= 80`) MoE W13 projections. Requires `--marlin-moe-fast` +
     /// `--qwen-moe-fused-swiglu`; `0 B` extra VRAM; default off.
@@ -1715,19 +1429,14 @@ pub struct ExecutorOptions {
     /// argmax/topk only on each request's last token (and skip completely on non-final chunks).
     pub qwen_prefill_last_logits: bool,
     /// Wave P3 (`--qwen-skip-prefill-final-hc`): when `--qwen-prefill-last-logits` is active,
-    /// skip the wasted FinalHC mixer on non-final prefill chunks (materializing `streams_a` via
-    /// `hc_combine` on Rank 1 for bit-exact MTP `target_multi`, skipping all of FinalHC on MTP
-    /// absorb) and slice FinalHC mixer to each request's last row on final prefill chunks.
+    /// skip the wasted FinalHC mixer on non-final prefill chunks (only its `hc_combine` runs)
+    /// and slice FinalHC mixer to each request's last row on final prefill chunks.
     /// Requires `--qwen-prefill-last-logits`; 0 B extra VRAM; default off.
     pub qwen_skip_prefill_final_hc: bool,
     /// Wave Q1b (`--qwen-slim-scratch`): generation-only slim scratch sharing per-layer QSA
-    /// `scores`/`selection`/`gated` buffers and omitting capture/isolated buffers so `chunk=512/1024`
+    /// `scores`/`selection`/`gated` buffers so `chunk=512/1024`
     /// fits comfortably below All-21's `chunk=256` VRAM.
     pub qwen_slim_scratch: bool,
-    /// Retained for CLI compatibility with `--qwen-skinny-bf16`.
-    pub qwen_skinny_bf16: SkinnyBf16Mode,
-    /// Retained for CLI compatibility with `--qwen-skinny-bf16-kernels`.
-    pub qwen_skinny_bf16_kernels: Option<PathBuf>,
     /// Wave D7 / Q47 (`--qwen-fused-mlp-tc`): opt-in zero-global-split-K SM80
     /// Tensor-Core BF16 GEMM (`bf16_gemm_tc_m8`) for `fused_mlp` (`[1800, 2560]`
     /// at `1 <= M <= 8`; leaves `M > 8` and all other GEMMs on cuBLASLt).
@@ -1769,60 +1478,17 @@ pub struct ExecutorOptions {
     pub int4_projections_replace: bool,
     /// Wave Q6a: when `int8_projections_replace` covers `Int8ProjectionFamily::LmHead`, keep
     /// `lm_head.weight` BF16 resident until the caller invokes
-    /// [`Layer0Executor::drop_replaced_bf16_lm_head`] (used by `sm80-serve` so the MTP drafter
-    /// can share or quantize from rank 1's BF16 head before it is freed).
+    /// [`Layer0Executor::drop_replaced_bf16_lm_head`] (used by `sm80-serve` so the DFlash2
+    /// drafter can share or quantize from the BF16 head before it is freed).
     pub defer_replaced_lm_head_drop: bool,
-    /// Wave Q14 (`--pp-peer-double-buffer`): allocate a dedicated `peer_staging` buffer
-    /// (`max_flat_rows * HC_WIDTH * 2` bytes) on rank 0 (`pipeline_payload` only) so
-    /// overlapped prefill copies `streams_a -> peer_staging` at the end of rank 0's step
-    /// after waiting on the previous chunk's peer-copy completion event. Default off
-    /// (0 B VRAM delta when off or on rank 1 / drafter).
-    pub pp_peer_double_buffer: bool,
-    /// Wave P2 (`--pp-prefill-async-dma`): allocate a dedicated GPU-1 async P2P DMA
-    /// stream + second receive staging slot (`max_flat_rows * HC_WIDTH * 2` bytes on
-    /// `final_head && !mtp_head` rank 1) and a dedicated MTP embed H2D stream +
-    /// device/pinned staging buffer (`max_flat_rows * HIDDEN_SIZE * 2` bytes on
-    /// `mtp_head` drafter) to overlap Rank 0->1 P2P copies and MTP embed H2D uploads
-    /// behind GPU-1 compute during overlapped prefill. Default off (0 B VRAM delta
-    /// when off or on rank 0).
-    pub pp_prefill_async_dma: bool,
-    /// Wave V3 (Astra A13, `--pp-prefill-lossless-pack`): lossless bit-exact BF16 exponent-delta
-    /// block compression on Rank-0 -> Rank-1 PP=2 prefill P2P transfers (`bf16_pp_pack_cuda` /
-    /// `bf16_pp_unpack_cuda` in `router_cuda`), piggybacking packed byte length on Rank-0's
-    /// end-of-step sync and falling back to raw bytes if incompressible. Requires
-    /// `--moe-zero-copy-overlap`; `0 B` VRAM when off; default off.
-    pub pp_prefill_lossless_pack: bool,
-    /// Wave Q24 (`--mtp-fc-w8a16`): quantize `mtp.fc_embedding.weight` and
-    /// `mtp.fc_hidden.weight` to Marlin dense W8A16 at drafter load and drop their BF16
-    /// originals (~13 MiB VRAM saved). Applied only when `mtp_head` is true; default off.
-    pub mtp_fc_w8a16: bool,
-    /// Wave D8 (`--mtp-fc-overlap`): overlap Layer 48 `mtp.fc_embedding` (`self.stream`)
-    /// and `mtp.fc_hidden` (`moe_aux.stream`, with dedicated secondary Marlin `aux_locks` +
-    /// `aux_c_tmp` workspace so concurrent GEMMs never race). Requires `--mtp-fc-w8a16` and
-    /// `--moe-zero-copy-overlap`; applied only when `mtp_head` is true; default off.
-    pub mtp_fc_overlap: bool,
-    /// Wave P4a (`--mtp-batch-fast`): multi-request MTP fast path (`batch = 2..=8`).
-    pub mtp_batch_fast: bool,
-    /// Wave D3 (`--mtp-reuse-qsa-selection`): when `--mtp-single-graph` runs at deep context
-    /// (`visible_blocks > 512`), copy `absorb`'s final-row `qsa.selection` into row 0 once
-    /// and skip `qsa_index_scores` + `qsa_select` on Layer 48's chained `M=1` draft steps.
-    /// 100% target-lossless, 0 B extra VRAM, default off.
-    pub mtp_reuse_qsa_selection: bool,
-    /// Wave v16 (`--mtp-prefill-cache-only`): on non-final Layer-48 MTP prefill chunks
-    /// (`skip_prefill_lm_head` set, no diagnostics/logits), stop immediately after
-    /// `qsa_index_ring_write` (the final persistent KV/compressed/ring cache write) and skip
-    /// QSA scores/select/attention, o_proj, MLP HC, 512-expert MoE, FinalHC, and lm_head.
-    /// 100% byte-identical Layer-48 cache state, 0 B extra VRAM, default off.
-    pub mtp_prefill_cache_only: bool,
     /// Wave v16 (`--batch-topk-splits N`): optional explicit Split-V override (`1..=64`)
     /// for `--fast-batch-topk` (`lm_topk20_penalized_batch_split_cuda` and batch `lm_argmax`).
     /// 0 B extra VRAM, default None (adaptive table).
     pub batch_topk_splits_override: Option<u32>,
     /// Wave D4 (Q44, `--fast-commit`): opt-in bit-exact commit and QSA-overlap fast path:
     /// single-launch batched multi-layer commit restore (`gdn_batch_commit_restore_cuda`
-    /// when present in `gdn_cuda`), zero-copy `c1_shared_recurrent` index retention across
-    /// solo `accepted >= 5` rounds, async rank-0 commit overlap behind GPU-1 drafting, and
-    /// `--qsa-prep-overlap` enabled on `qsa_extended_ring` (`M > 5`) verify steps. Default off.
+    /// when present in `gdn_cuda`) and `--qsa-prep-overlap` enabled on `qsa_extended_ring`
+    /// (`M > 5`) verify steps. Default off.
     pub fast_commit: bool,
     /// Wave V5C (`--fast-startup-single-pass` / `--fast-startup-parallel`): single-pass
     /// hash-during-upload for inline `.qep` tensors (ping-pong pinned staging + 8-wide AVX2
@@ -1845,16 +1511,13 @@ impl Default for ExecutorOptions {
             gemm: GemmBackend::default(),
             cublaslt_autotune_startup: false,
             cublaslt_tuning: None,
-            cublaslt_seed_tuning: None,
             save_cublaslt_tuning: None,
             gemm_triton_families: Vec::new(),
             small_gemm: SmallGemm::default(),
             hc_kernels: HcKernels::default(),
             gdn_kernels: GdnKernels::default(),
             gdn_decode_fast: false,
-            gdn_fused_norm: false,
             gdn_delta_replay: false,
-            gdn_delta_replay_v2: false,
             gdn_linear_conv_window_commit: false,
             gdn_prefill_conv_fused: false,
             gdn_prefill_norm_cuda: false,
@@ -1880,7 +1543,6 @@ impl Default for ExecutorOptions {
             marlin_dense_n32_decode: false,
             marlin_dense_sk4_decode: false,
             marlin_dense_dequant_cublas: false,
-            prefill_w8a8_int8_tc: false,
             prefill_dequant_cache_mib: 0,
             marlin_dense_batch_decode: false,
             marlin_dense_decode_config: None,
@@ -1898,20 +1560,11 @@ impl Default for ExecutorOptions {
             qsa_kernels: None,
             max_context: None,
             slots: None,
-            layer_inputs: false,
             kernel_timing: false,
             cuda_graph: false,
-            qkvz_bf16: None,
             final_head: false,
-            mtp_head: false,
             draft_head: DraftHead::default(),
-            draft_vocab: None,
-            head_multi: false,
-            external_lm_head: false,
-            head_margins: false,
             head_topk_check: false,
-            pipeline_payload: false,
-            tensor_diagnostics: false,
             qsa_decode_fast: false,
             qsa_prep_overlap: false,
             qsa_prep_overlap_prefill: false,
@@ -1934,7 +1587,6 @@ impl Default for ExecutorOptions {
             qsa_scores_cuda_kernels: None,
             max_step_tokens: None,
             max_decode_tokens: None,
-            c1_shared_recurrent_k8: false,
             qwen_moe_block_size: QwenMoeBlockSize::default(),
             qwen_moe_m32_n256: false,
             qwen_moe_fused_swiglu: false,
@@ -1949,18 +1601,14 @@ impl Default for ExecutorOptions {
             qwen_router_align_v2: false,
             qwen_router_align_v2_batch: false,
             qwen_moe_reduce_v2_all_m: false,
-            qwen_moe_reduce_v3: false,
             qwen_moe_silu_reduce_v2: false,
             fast_gpu_embed_ple_upload: false,
             fast_packed_lookahead: false,
             fast_host_stage: false,
             ple_prefill_cuda: false,
             ple_decode_cuda: false,
-            qsa_merge_one_head_cta: false,
-            qsa_prefill_attn_tc: false,
             gdn_prefill_chunk_v4: false,
             gdn_prefill_chunk_v5: false,
-            qwen_hc_up_bf16_fused_large_m: false,
             qwen_moe_dp_v2: false,
             qwen_hc_cuda: QwenHcCudaMode::default(),
             qwen_hc_cuda_kernels: None,
@@ -1974,8 +1622,6 @@ impl Default for ExecutorOptions {
             qwen_prefill_last_logits: false,
             qwen_skip_prefill_final_hc: false,
             qwen_slim_scratch: false,
-            qwen_skinny_bf16: SkinnyBf16Mode::default(),
-            qwen_skinny_bf16_kernels: None,
             qwen_fused_mlp_tc: false,
             qwen_fused_shared_down: false,
             qwen_fused_shared_down_n16: false,
@@ -1987,14 +1633,6 @@ impl Default for ExecutorOptions {
             int4_projections: Vec::new(),
             int4_projections_replace: false,
             defer_replaced_lm_head_drop: false,
-            pp_peer_double_buffer: false,
-            pp_prefill_async_dma: false,
-            pp_prefill_lossless_pack: false,
-            mtp_fc_w8a16: false,
-            mtp_fc_overlap: false,
-            mtp_batch_fast: false,
-            mtp_reuse_qsa_selection: false,
-            mtp_prefill_cache_only: false,
             batch_topk_splits_override: None,
             fast_commit: false,
             fast_startup_single_pass: false,
@@ -2101,65 +1739,8 @@ impl ExecutorOptions {
     }
 }
 
-/// One head row's top-2 margin: the largest and second-largest logits
-/// (distinct indices) as raw BF16 bits, the second's token id, and their
-/// gap counted in representable BF16 steps. Near-ties at small gaps are
-/// where batch-shape-dependent numerics may flip an argmax. A NaN in the
-/// row is never a near-tie: `gap_steps` is `u32::MAX` so every
-/// gap-threshold check rejects it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TokenMargin {
-    pub top1_bf16: u16,
-    pub top2_bf16: u16,
-    /// Vocabulary index of the runner-up logit.
-    pub top2_id: u32,
-    pub gap_steps: u32,
-}
-
-/// Total order key for BF16 bit patterns (monotonic in value, NaNs aside).
-fn bf16_ordered_key(bits: u16) -> u32 {
-    if bits & 0x8000 != 0 {
-        u32::from(!bits)
-    } else {
-        u32::from(bits | 0x8000)
-    }
-}
-
-/// Top-2 margin of one logits row, host-side over the downloaded BF16
-/// values. A NaN anywhere mirrors the argmax kernel's winner (first NaN)
-/// for top1, but reports `gap_steps = u32::MAX`: a NaN row is a defect,
-/// never a near-tie the comparer may accept.
-pub fn top2_margin(logits_bf16: &[u16]) -> TokenMargin {
-    let mut best = (f32::NEG_INFINITY, 0u16, 0u32);
-    let mut second = (f32::NEG_INFINITY, 0u16, 0u32);
-    for (index, &bits) in logits_bf16.iter().enumerate() {
-        let value = e1::bf16_to_f32(bits);
-        if value.is_nan() {
-            return TokenMargin {
-                top1_bf16: bits,
-                top2_bf16: best.1,
-                top2_id: best.2,
-                gap_steps: u32::MAX,
-            };
-        }
-        if value > best.0 {
-            second = best;
-            best = (value, bits, index as u32);
-        } else if value > second.0 {
-            second = (value, bits, index as u32);
-        }
-    }
-    TokenMargin {
-        top1_bf16: best.1,
-        top2_bf16: second.1,
-        top2_id: second.2,
-        gap_steps: bf16_ordered_key(best.1).saturating_sub(bf16_ordered_key(second.1)),
-    }
-}
-
 /// A shareable handle to an executor's uploaded BF16 `lm_head.weight`
-/// (reference-counted allocation; docs/mtp.md). vLLM replaces the drafter's
-/// head with the target's, so rank 1 loads it once and the drafter shares it.
+/// (reference-counted allocation), so the DFlash2 drafter uses the target's head.
 pub struct SharedLmHead<'ctx> {
     buffer: DeviceBuffer<'ctx, u16>,
 }
@@ -2169,162 +1750,11 @@ impl<'ctx> SharedLmHead<'ctx> {
         &self.buffer
     }
 
-    pub fn from_buffer(buffer: DeviceBuffer<'ctx, u16>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_buffer(buffer: DeviceBuffer<'ctx, u16>) -> Self {
         Self { buffer }
     }
 }
-
-/// A shareable handle to an executor's `--qwen-slim-scratch` QSA step-scratch
-/// buffers (`gated`, `selection`, `scores`; reference-counted via
-/// [`DeviceBuffer::share`]). Under `--qwen-slim-scratch`, rank 1 exports this
-/// handle and the co-resident GPU-1 MTP drafter (layer 48) reuses it instead of
-/// allocating a duplicate `QsaCaches::step_scratch_bytes(max_context, flat)`
-/// block. Safe because rank 1 and the drafter share one CUDA context and execute
-/// strictly sequentially (each step synchronizes its stream before returning).
-pub struct SharedQsaStepScratch<'ctx> {
-    gated: DeviceBuffer<'ctx, u16>,
-    selection: DeviceBuffer<'ctx, i32>,
-    scores: DeviceBuffer<'ctx, f32>,
-    context_raw: usize,
-    max_context: usize,
-    max_flat_rows: usize,
-}
-
-/// Shareable BF16 dequant scratch for sequential rank 1 and GPU-1 MTP draft steps.
-pub(crate) struct SharedMarlinDequantScratch<'ctx> {
-    buffer: Option<DeviceBuffer<'ctx, u16>>,
-    context_raw: usize,
-}
-
-impl<'ctx> SharedQsaStepScratch<'ctx> {
-    pub fn max_context(&self) -> usize {
-        self.max_context
-    }
-
-    pub fn max_flat_rows(&self) -> usize {
-        self.max_flat_rows
-    }
-
-    pub fn byte_len(&self) -> usize {
-        self.gated.byte_len() + self.selection.byte_len() + self.scores.byte_len()
-    }
-
-    fn step_buffers(
-        &self,
-    ) -> (
-        &DeviceBuffer<'ctx, u16>,
-        &DeviceBuffer<'ctx, i32>,
-        &DeviceBuffer<'ctx, f32>,
-    ) {
-        (&self.gated, &self.selection, &self.scores)
-    }
-}
-
-/// Draft-only W8A16 lm_head: row-major int8 weights and one FP32 scale per output row.
-/// A pruned head (Unit XX) additionally carries the device id map from
-/// pruned rows back to full-vocabulary token ids; `rows` is then the
-/// pruned row count the GEMV runs at.
-pub struct QuantizedLmHead<'ctx> {
-    quantized: DeviceBuffer<'ctx, i8>,
-    scales: DeviceBuffer<'ctx, f32>,
-    id_map: Option<DeviceBuffer<'ctx, i32>>,
-    rows: usize,
-}
-
-impl<'ctx> QuantizedLmHead<'ctx> {
-    fn from_bf16(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
-        source: &DeviceBuffer<'ctx, u16>,
-        columns: usize,
-    ) -> Result<Self, ExecutorError> {
-        if columns == 0 || !source.len().is_multiple_of(columns) {
-            return Err(ExecutorError::InvalidPackage(
-                "BF16 lm_head does not fill whole rows".to_owned(),
-            ));
-        }
-        let rows = source.len() / columns;
-        let host = stream.allocate_pinned::<u16>(source.len())?;
-        stream.copy_to_host_range(source, 0, &host)?;
-        let mut quantized = stream.allocate_pinned::<i8>(source.len())?;
-        let mut scales = stream.allocate_pinned::<f32>(rows)?;
-        quantize_w8a16_rows(
-            host.as_slice()?,
-            columns,
-            quantized.as_mut_slice()?,
-            scales.as_mut_slice()?,
-        )?;
-        let device_quantized = ctx.allocate::<i8>(source.len())?;
-        let device_scales = ctx.allocate::<f32>(rows)?;
-        stream.copy_from_host_async(&quantized, &device_quantized)?;
-        stream.copy_from_host_async(&scales, &device_scales)?;
-        stream.record_event()?.synchronize()?;
-        Ok(Self {
-            quantized: device_quantized,
-            scales: device_scales,
-            id_map: None,
-            rows,
-        })
-    }
-
-    /// The pruned draft head: gathers only `vocab`'s rows from the
-    /// BF16 head, quantizes them with the same per-row W8A16 quantizer
-    /// as the full head, and uploads the id map alongside. The
-    /// BF16 source is downloaded whole once, like the full copy; only
-    /// the gathered rows are quantized and uploaded.
-    fn from_bf16_pruned(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
-        source: &DeviceBuffer<'ctx, u16>,
-        columns: usize,
-        vocab: &DraftVocab,
-    ) -> Result<Self, ExecutorError> {
-        if columns == 0 || !source.len().is_multiple_of(columns) {
-            return Err(ExecutorError::InvalidPackage(
-                "BF16 lm_head does not fill whole rows".to_owned(),
-            ));
-        }
-        let rows = vocab.len();
-        let host = stream.allocate_pinned::<u16>(source.len())?;
-        stream.copy_to_host_range(source, 0, &host)?;
-        let mut quantized = stream.allocate_pinned::<i8>(rows * columns)?;
-        let mut scales = stream.allocate_pinned::<f32>(rows)?;
-        quantize_gathered_w8a16_rows(
-            host.as_slice()?,
-            columns,
-            vocab.ids(),
-            quantized.as_mut_slice()?,
-            scales.as_mut_slice()?,
-        )?;
-        let mut id_map = stream.allocate_pinned::<i32>(rows)?;
-        id_map.as_mut_slice()?.copy_from_slice(vocab.ids());
-        let device_quantized = ctx.allocate::<i8>(rows * columns)?;
-        let device_scales = ctx.allocate::<f32>(rows)?;
-        let device_id_map = ctx.allocate::<i32>(rows)?;
-        stream.copy_from_host_async(&quantized, &device_quantized)?;
-        stream.copy_from_host_async(&scales, &device_scales)?;
-        stream.copy_from_host_async(&id_map, &device_id_map)?;
-        stream.record_event()?.synchronize()?;
-        Ok(Self {
-            quantized: device_quantized,
-            scales: device_scales,
-            id_map: Some(device_id_map),
-            rows,
-        })
-    }
-
-    /// Output rows the head GEMV runs at.
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    pub fn is_pruned(&self) -> bool {
-        self.id_map.is_some()
-    }
-}
-
-pub const W8A16_LM_HEAD_BYTES: usize =
-    VOCAB_SIZE * HIDDEN_SIZE + VOCAB_SIZE * std::mem::size_of::<f32>();
 
 /// Device memory left unbudgeted for the CUDA context, modules, cuBLASLt and fragmentation.
 pub const DEVICE_RESERVE_BYTES: usize = 1 << 30;
@@ -2340,10 +1770,8 @@ pub struct DeviceFootprint {
     /// Shared QSA step scratch (projections, scores, split partials, select scratch, RoPE table, metadata).
     pub qsa_scratch: usize,
     pub ple_state: usize,
-    /// Step scratch, metadata and per-layer step-output snapshots.
+    /// Step scratch and metadata.
     pub step_scratch: usize,
-    /// Per-layer input buffers for isolated runs.
-    pub layer_inputs: usize,
     pub cublas_workspace: usize,
     pub reserve: usize,
 }
@@ -2357,7 +1785,6 @@ impl DeviceFootprint {
             + self.qsa_scratch
             + self.ple_state
             + self.step_scratch
-            + self.layer_inputs
             + self.cublas_workspace
     }
 
@@ -2366,7 +1793,7 @@ impl DeviceFootprint {
     }
 
     /// `(component, bytes)` in report order.
-    pub fn components(&self) -> [(&'static str, usize); 9] {
+    pub fn components(&self) -> [(&'static str, usize); 8] {
         [
             ("weights", self.weights),
             ("gdn_state", self.gdn_state),
@@ -2374,7 +1801,6 @@ impl DeviceFootprint {
             ("qsa_scratch", self.qsa_scratch),
             ("ple_state", self.ple_state),
             ("step_scratch", self.step_scratch),
-            ("layer_inputs", self.layer_inputs),
             ("cublas_workspace", self.cublas_workspace),
             ("reserve", self.reserve),
         ]
@@ -2391,71 +1817,12 @@ impl fmt::Display for DeviceFootprint {
     }
 }
 
-/// Maps and hash-checks the package's host tensors from `options.host_dir` once, so the
-/// executor and the CPU reference can share them. Returns the options and seconds spent.
-pub fn open_host_tensors(
-    package_bytes: &[u8],
-    options: &ExecutorOptions,
-) -> Result<(ExecutorOptions, f64), ExecutorError> {
-    open_host_tensors_with_cache(package_bytes, options, None)
-}
-
-/// Same as [`open_host_tensors`], reusing SHA-256 digests already verified for identical
-/// checkpoint file ranges in `cache` (e.g. across `rank0` -> `rank1` -> `drafter` startup).
-pub fn open_host_tensors_cached(
-    package_bytes: &[u8],
-    options: &ExecutorOptions,
-    cache: &mut VerifiedHostCache,
-) -> Result<(ExecutorOptions, f64), ExecutorError> {
-    open_host_tensors_with_cache(package_bytes, options, Some(cache))
-}
-
-/// Same as [`open_host_tensors_cached`], taking an already-parsed [`Manifest`] so callers that
-/// pre-validated the package do not re-parse its header.
-pub fn open_host_tensors_from_manifest_cached(
-    manifest: &Manifest,
-    options: &ExecutorOptions,
-    cache: &mut VerifiedHostCache,
-) -> Result<(ExecutorOptions, f64), ExecutorError> {
-    open_host_tensors_from_manifest_with_cache(manifest, options, Some(cache))
-}
-
-/// Thread-safe variant of [`open_host_tensors_from_manifest_cached`] using a shared
-/// `Mutex<VerifiedHostCache>` so concurrent rank loaders never serialize on host-table hashing.
-pub fn open_host_tensors_from_manifest_shared_cache(
-    manifest: &Manifest,
-    options: &ExecutorOptions,
-    cache: &Mutex<VerifiedHostCache>,
-) -> Result<(ExecutorOptions, f64), ExecutorError> {
-    let mut options = options.clone();
-    let descriptors = &manifest.host_tensors;
-    let device_descriptors = &manifest.device_tensors;
-    if (descriptors.is_empty() && device_descriptors.is_empty()) || options.host_tensors.is_some() {
-        return Ok((options, 0.0));
-    }
-    let directory = options.host_dir.clone().ok_or_else(|| {
-        ExecutorError::Ple("the package has checkpoint references; pass their directory".to_owned())
-    })?;
-    let started = Instant::now();
-    let host = HostTensors::open_with_device_shared_cache(
-        descriptors,
-        device_descriptors,
-        &directory,
-        cache,
-        options.startup_hash_workers,
-    )
-    .map_err(|error| ExecutorError::Ple(error.to_string()))?;
-    options.host_tensors = Some(Arc::new(host));
-    Ok((options, started.elapsed().as_secs_f64()))
-}
-
 /// Opens host/device checkpoint files immediately, verifies all non-PLE-shard host tensors
 /// synchronously, and returns an optional [`DeferredHostHash`] covering host-only PLE shards
 /// so their parallel SHA-256 verification can overlap with GPU weight uploads.
-pub fn open_host_tensors_deferred_ple_shared_cache(
+pub fn open_host_tensors_deferred_ple(
     manifest: &Manifest,
     options: &ExecutorOptions,
-    cache: Option<Arc<Mutex<VerifiedHostCache>>>,
 ) -> Result<(ExecutorOptions, Option<DeferredHostHash>, f64), ExecutorError> {
     let mut options = options.clone();
     let descriptors = &manifest.host_tensors;
@@ -2467,11 +1834,10 @@ pub fn open_host_tensors_deferred_ple_shared_cache(
         ExecutorError::Ple("the package has checkpoint references; pass their directory".to_owned())
     })?;
     let started = Instant::now();
-    let (host, deferred) = HostTensors::open_with_device_deferred_ple_shared_cache(
+    let (host, deferred) = HostTensors::open_with_device_deferred_ple(
         descriptors,
         device_descriptors,
         &directory,
-        cache,
         options.startup_hash_workers,
     )
     .map_err(|error| ExecutorError::Ple(error.to_string()))?;
@@ -2479,19 +1845,11 @@ pub fn open_host_tensors_deferred_ple_shared_cache(
     Ok((options, deferred, started.elapsed().as_secs_f64()))
 }
 
-fn open_host_tensors_with_cache(
-    package_bytes: &[u8],
-    options: &ExecutorOptions,
-    cache: Option<&mut VerifiedHostCache>,
-) -> Result<(ExecutorOptions, f64), ExecutorError> {
-    let package = ExecutionPackage::parse(package_bytes)?;
-    open_host_tensors_from_manifest_with_cache(package.manifest(), options, cache)
-}
-
-fn open_host_tensors_from_manifest_with_cache(
+/// Maps and hash-checks the package's host tensors from `options.host_dir` once. Returns the
+/// options and seconds spent.
+pub fn open_host_tensors_from_manifest(
     manifest: &Manifest,
     options: &ExecutorOptions,
-    cache: Option<&mut VerifiedHostCache>,
 ) -> Result<(ExecutorOptions, f64), ExecutorError> {
     let mut options = options.clone();
     let descriptors = &manifest.host_tensors;
@@ -2503,9 +1861,8 @@ fn open_host_tensors_from_manifest_with_cache(
         ExecutorError::Ple("the package has checkpoint references; pass their directory".to_owned())
     })?;
     let started = Instant::now();
-    let host =
-        HostTensors::open_with_device_cached(descriptors, device_descriptors, &directory, cache)
-            .map_err(|error| ExecutorError::Ple(error.to_string()))?;
+    let host = HostTensors::open_with_device(descriptors, device_descriptors, &directory)
+        .map_err(|error| ExecutorError::Ple(error.to_string()))?;
     options.host_tensors = Some(Arc::new(host));
     Ok((options, started.elapsed().as_secs_f64()))
 }
@@ -2538,7 +1895,6 @@ pub enum ExecutorError {
     InvalidAcceptance {
         maximum: usize,
     },
-    Npz(String),
     Tuning(String),
     Ple(String),
     DeviceMemory {
@@ -2584,7 +1940,6 @@ impl fmt::Display for ExecutorError {
             Self::InvalidAcceptance { maximum } => {
                 write!(formatter, "accepted speculative count exceeds {maximum}")
             }
-            Self::Npz(message) => write!(formatter, "invalid NPZ input: {message}"),
             Self::Tuning(message) => write!(formatter, "invalid W8A16 tuning table: {message}"),
             Self::Ple(message) => write!(formatter, "PLE: {message}"),
             Self::DeviceMemory {
@@ -2641,35 +1996,6 @@ impl Request {
     }
 }
 
-/// Pending HC block/injection entering the range's first layer. Either one
-/// token row (`[2560]` / `[4]`, broadcast to every token of the request, the
-/// capture-replay form) or one row per token (the MTP drafter's per-token
-/// embedding branch, docs/mtp.md).
-#[derive(Clone, Debug)]
-pub struct PendingInput {
-    pub block_bf16: Vec<u16>,
-    pub injection_bf16: Vec<u16>,
-}
-
-impl PendingInput {
-    /// Token rows this pending carries, or None when the shapes disagree.
-    fn rows_for(&self, model: QwenModelSpec) -> Option<usize> {
-        let h = model.hidden_size;
-        let hc = model.hc_streams;
-        let block = self.block_bf16.len().checked_div(h)?;
-        (self.block_bf16.len() == block * h && self.injection_bf16.len() == block * hc && block > 0)
-            .then_some(block)
-    }
-}
-
-/// vLLM's own input of one layer for every token of a request, `[tokens, ...]` BF16.
-#[derive(Clone, Debug)]
-pub struct LayerInput {
-    pub streams_bf16: Vec<u16>,
-    pub block_bf16: Vec<u16>,
-    pub injection_bf16: Vec<u16>,
-}
-
 #[derive(Clone, Debug)]
 pub struct DecodeRequest {
     pub request: Request,
@@ -2678,556 +2004,29 @@ pub struct DecodeRequest {
     pub tokens_bf16: Vec<u16>,
     /// Token ids, one per token; required when a layer has PLE or the streams are empty.
     pub token_ids: Vec<i64>,
-    pub entry_pending: Option<PendingInput>,
-    /// Empty for a chained run. Otherwise one entry per executed layer after the first: that
-    /// layer takes these streams and per-token pending block/injection instead of the previous
-    /// layer's outputs (needs [`ExecutorOptions::layer_inputs`]).
-    pub layer_inputs: Vec<LayerInput>,
-    /// MTP drafter step inputs; mutually exclusive with `tokens_bf16` and
-    /// `entry_pending`, valid only on an `mtp_head` executor.
-    pub mtp_glue: Option<MtpGlueInput>,
-    /// Input streams are already in the executor's `scratch.inputs` rows
-    /// (device-source staging: a `cuMemcpyPeerAsync` of the PP payload,
-    /// `copy_peer_payload_into_inputs`). `tokens_bf16` must be empty and
-    /// `token_ids` give the token count; staging skips the inputs upload
-    /// and every other staged byte is identical to the host path. All
-    /// requests in a batch must agree.
-    pub device_inputs: bool,
-}
-
-/// Device-glue inputs for one MTP drafter step (docs/mtp.md): host-normed
-/// embedding rows and the multi-stream hidden rows. The executor runs the two
-/// FC GEMMs on device into the usual pending-block / input-stream buffers.
-#[derive(Clone, Debug)]
-pub struct MtpGlueInput {
-    /// `pre_fc_norm_embedding` output `[tokens, 2560]`.
-    pub normed_embed_bf16: Vec<u16>,
-    pub hidden: MtpHidden,
-}
-
-/// The multi-stream hidden rows of one drafter step, one per token. A batch
-/// takes all of its rows from the host or all from one device buffer.
-#[derive(Clone, Debug)]
-pub enum MtpHidden {
-    /// `pre_fc_norm_hidden` output `[tokens, 10240]`, normed on the host.
-    HostNormed(Vec<u16>),
-    /// Un-normed rows a generation step left on device; `mtp_hidden_norm`
-    /// norms them there, so they never visit the host.
-    Device(DeviceMultiRows),
-}
-
-/// One request's pre-mixer multi rows from its executor's latest generation
-/// step, still in that executor's `scratch.streams_a`
-/// ([`Layer0Executor::device_multi_rows`]). The step has completed on the
-/// device (every generation step waits on its end event before it returns),
-/// and the rows stay valid until that executor steps again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeviceMultiRows {
-    buffer: u64,
-    context: usize,
-    first_row: usize,
-    rows: usize,
-}
-
-impl DeviceMultiRows {
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    /// The first `rows` rows, or None when the step produced fewer.
-    pub fn prefix(self, rows: usize) -> Option<Self> {
-        (1..=self.rows)
-            .contains(&rows)
-            .then_some(Self { rows, ..self })
-    }
-
-    /// The last row alone.
-    pub fn last(self) -> Self {
-        Self {
-            first_row: self.first_row + self.rows - 1,
-            rows: 1,
-            ..self
-        }
-    }
-}
-
-impl MtpGlueInput {
-    fn rows_for(&self, model: QwenModelSpec) -> Option<usize> {
-        let h = model.hidden_size;
-        let hc_w = model.hc_width();
-        let rows = self.normed_embed_bf16.len().checked_div(h)?;
-        let hidden_rows = match &self.hidden {
-            MtpHidden::HostNormed(normed) => normed.len() == rows * hc_w,
-            MtpHidden::Device(device) => device.rows == rows,
-        };
-        (rows > 0 && self.normed_embed_bf16.len() == rows * h && hidden_rows).then_some(rows)
-    }
-
-    /// Row count derived from `hidden` alone, used when `DecodeRequest::device_inputs`
-    /// indicates pre-uploaded device `normed_embed` rows (Wave P2).
-    fn hidden_rows_for(&self, model: QwenModelSpec) -> Option<usize> {
-        let hc_w = model.hc_width();
-        match &self.hidden {
-            MtpHidden::HostNormed(normed) => {
-                let rows = normed.len().checked_div(hc_w)?;
-                (rows > 0 && normed.len() == rows * hc_w).then_some(rows)
-            }
-            MtpHidden::Device(device) => (device.rows > 0).then_some(device.rows),
-        }
-    }
-
-    fn device_hidden(&self) -> Option<DeviceMultiRows> {
-        match &self.hidden {
-            MtpHidden::HostNormed(_) => None,
-            MtpHidden::Device(device) => Some(*device),
-        }
-    }
 }
 
 impl DecodeRequest {
     pub fn token_count_for(&self, model: QwenModelSpec) -> usize {
-        if let Some(glue) = &self.mtp_glue {
-            if self.device_inputs {
-                return glue.hidden_rows_for(model).unwrap_or(0);
-            }
-            return glue.rows_for(model).unwrap_or(0);
-        }
         if self.tokens_bf16.is_empty() {
             self.token_ids.len()
         } else {
             self.tokens_bf16.len() / model.hc_width()
         }
     }
-
-    pub fn token_count(&self) -> usize {
-        self.token_count_for(QwenModelSpec::QWEN38_FLASH_NEXT)
-    }
-}
-
-/// Capture-only inputs of one layer after the first, replacing the previous layer's
-/// outputs so each layer's error is its own (`step_isolated_timed`). One entry per
-/// request of the batch, in batch order; pending is per token, as between layers.
-#[derive(Clone, Debug)]
-pub struct LayerInjection {
-    /// HC streams entering the layer, `[tokens, 4, 2560]` per request.
-    pub streams_bf16: Vec<Vec<u16>>,
-    /// Pending MoE block `[tokens, 2560]` per request; both pending fields together.
-    pub pending_block_bf16: Option<Vec<Vec<u16>>>,
-    /// Pending injection `[tokens, 4]` per request.
-    pub pending_injection_bf16: Option<Vec<Vec<u16>>>,
-}
-
-/// Injection buffers flattened layer-major: slot `position - 1` holds the batch's
-/// compact tokens from offset 0, zero-padded to the scratch slot size.
-pub(crate) struct FlattenedInjections {
-    pub streams: Vec<u16>,
-    pub block: Vec<u16>,
-    pub injection: Vec<u16>,
-    pub has_pending: Vec<i32>,
-}
-
-pub(crate) fn flatten_injections_with_model(
-    model: QwenModelSpec,
-    token_counts: &[usize],
-    layers: usize,
-    injections: &[LayerInjection],
-    flat: usize,
-) -> Result<FlattenedInjections, ExecutorError> {
-    let h = model.hidden_size;
-    let hc = model.hc_streams;
-    let hc_w = model.hc_width();
-    let slots = layers.saturating_sub(1);
-    if injections.len() != slots {
-        return Err(ExecutorError::InvalidBatch(format!(
-            "isolated step needs {slots} layer injections, got {}",
-            injections.len()
-        )));
-    }
-    let mut result = FlattenedInjections {
-        streams: vec![0; slots * flat * hc_w],
-        block: vec![0; slots * flat * h],
-        injection: vec![0; slots * flat * hc],
-        has_pending: vec![0; slots * flat],
-    };
-    let invalid = |what: String| ExecutorError::InvalidBatch(what);
-    for (slot, injection) in injections.iter().enumerate() {
-        if injection.streams_bf16.len() != token_counts.len()
-            || injection
-                .pending_block_bf16
-                .as_ref()
-                .is_some_and(|rows| rows.len() != token_counts.len())
-            || injection
-                .pending_injection_bf16
-                .as_ref()
-                .is_some_and(|rows| rows.len() != token_counts.len())
-        {
-            return Err(invalid(format!(
-                "injection {slot} needs one row per request"
-            )));
-        }
-        if injection.pending_block_bf16.is_some() != injection.pending_injection_bf16.is_some() {
-            return Err(invalid(format!(
-                "injection {slot} pending block and injection must come together"
-            )));
-        }
-        let mut compact = 0;
-        for (request, &tokens) in token_counts.iter().enumerate() {
-            let streams = &injection.streams_bf16[request];
-            if streams.len() != tokens * hc_w {
-                return Err(invalid(format!(
-                    "injection {slot} request {request} streams must hold {tokens} HC tokens"
-                )));
-            }
-            let dst = (slot * flat + compact) * hc_w;
-            result.streams[dst..dst + streams.len()].copy_from_slice(streams);
-            if let (Some(blocks), Some(injections)) = (
-                &injection.pending_block_bf16,
-                &injection.pending_injection_bf16,
-            ) {
-                let (block, pending) = (&blocks[request], &injections[request]);
-                if block.len() != tokens * h || pending.len() != tokens * hc {
-                    return Err(invalid(format!(
-                        "injection {slot} request {request} pending must hold {tokens} tokens"
-                    )));
-                }
-                let dst = (slot * flat + compact) * h;
-                result.block[dst..dst + block.len()].copy_from_slice(block);
-                let dst = (slot * flat + compact) * hc;
-                result.injection[dst..dst + pending.len()].copy_from_slice(pending);
-                result.has_pending[slot * flat + compact..slot * flat + compact + tokens].fill(1);
-            }
-            compact += tokens;
-        }
-    }
-    Ok(result)
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct LayerState {
-    /// GDN layers only (empty for QSA layers).
-    pub conv_history_bf16: Vec<u16>,
-    pub recurrent_f32: Vec<f32>,
-    /// QSA layers only: cache contents before the step; None is an empty cache.
-    pub qsa: Option<QsaHistory>,
-}
-
-/// One request's QSA caches for positions `0..=position` (`InitialState::position`), BF16.
-#[derive(Clone, Debug, Default)]
-pub struct QsaHistory {
-    /// `[position + 1, 2, 256]` main-cache rows.
-    pub key_bf16: Vec<u16>,
-    pub value_bf16: Vec<u16>,
-    /// `[8, 128]` raw indexer keys at row `p % 8`; may be empty when no group is open.
-    pub ring_bf16: Vec<u16>,
-    /// `[(position + 1) / 4, 128]` compressed indexer keys.
-    pub compressed_bf16: Vec<u16>,
-}
-
-#[derive(Clone, Debug)]
-pub struct InitialState {
-    /// One entry per executed layer, in range order.
-    pub layers: Vec<LayerState>,
-    /// Position of the last committed token (-1 for a fresh request); the step's token `t`
-    /// sits at `position + 1 + t`.
-    pub position: i64,
-    /// PLE only: the two tokens before this step (EOS before the sequence start).
-    pub ngram_context: Vec<i64>,
-    /// PLE only: committed short-convolution history `[10240, 9]`; empty means zeros.
-    pub ple_conv_bf16: Vec<u16>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct StateSnapshot {
-    pub streams_bf16: Vec<u16>,
-    pub pending_block_bf16: Vec<u16>,
-    pub pending_injection_bf16: Vec<u16>,
-    pub conv_history_bf16: Vec<u16>,
-    pub recurrent_f32: Vec<f32>,
-    pub position: i64,
-    /// PLE layer only: short-convolution history after this token, `[10240, 9]`.
-    pub ple_conv_history_bf16: Vec<u16>,
-    /// QSA layer only: gated attention before o_proj `[24 * 256]`, packed selection `[2052]`
-    /// and the key/value cache rows this token wrote `[2 * 256]`.
-    pub qsa_gated_bf16: Vec<u16>,
-    pub qsa_selection: Vec<i32>,
-    pub qsa_key_bf16: Vec<u16>,
-    pub qsa_value_bf16: Vec<u16>,
-    /// QSA layer, tokens with more than `BLOCK_TOPK` visible blocks: the indexer score of each
-    /// visible block (what the top-k chose from); empty otherwise.
-    pub qsa_scores: Vec<f32>,
-}
-
-#[derive(Clone, Debug)]
-pub struct RequestOutput {
-    pub request: Request,
-    pub snapshots: Vec<StateSnapshot>,
-    pub router_indices: Vec<i32>,
-    pub router_weights: Vec<f32>,
-    /// Native router logits `[tokens, 512]` widened from BF16; empty unless the
-    /// executor loaded with [`ExecutorOptions::tensor_diagnostics`].
-    pub router_logits: Vec<f32>,
-    /// Native MoE input rows (streams after hc) `[tokens, HIDDEN_SIZE]`; empty
-    /// unless the executor loaded with [`ExecutorOptions::tensor_diagnostics`].
-    pub moe_input_bf16: Vec<u16>,
-}
-
-#[derive(Clone, Debug)]
-pub struct LayerStepOutput {
-    pub layer: u32,
-    pub requests: Vec<RequestOutput>,
-}
-
-/// Per-request final-head outputs (docs/rank1.md), tokens in request order.
-#[derive(Clone, Debug)]
-pub struct RequestHeadOutput {
-    pub request: Request,
-    /// Final single-stream sample `[tokens, 2560]`.
-    pub sample_bf16: Vec<u16>,
-    /// Vocabulary logits `[tokens, 248320]`.
-    pub logits_bf16: Vec<u16>,
-    /// Greedy next-token id per token (device argmax, first index on ties).
-    pub argmax: Vec<i32>,
-    /// Pre-mixer multi-stream rows `[tokens, 10240]` (docs/mtp.md); empty
-    /// unless the executor ran with `head_multi` or `mtp_head`.
-    pub multi_bf16: Vec<u16>,
-}
-
-#[derive(Clone, Debug)]
-pub struct StepOutput {
-    /// One entry per executed layer, in range order.
-    pub layers: Vec<LayerStepOutput>,
-    /// Empty unless the executor ran with `final_head`.
-    pub head: Vec<RequestHeadOutput>,
 }
 
 #[derive(Clone, Debug)]
 pub struct GenerationRequestOutput {
-    pub request: Request,
-    /// Materialized PP boundary `[tokens, 10240]`, present on rank 0.
-    pub payload_bf16: Vec<u16>,
-    /// Greedy token after this request's last input token, present on rank 1.
+    /// Greedy token after this request's last input token; None without a head.
     pub next_token: Option<i32>,
-    /// Greedy token after every input token; empty unless the executor ran
-    /// with `head_multi` or `mtp_head` (MTP verification, docs/mtp.md).
+    /// Greedy token after every input token; empty unless DFlash2 taps are enabled.
     pub argmax: Vec<i32>,
-    /// Pre-mixer multi-stream rows `[tokens, 10240]`; empty like `argmax`.
-    pub multi_bf16: Vec<u16>,
-    /// Top-2 logit margin per input token; empty unless `head_margins`.
-    pub margins: Vec<TokenMargin>,
-    /// On a sampled drafter slot, what the last row's token was drawn from
-    /// (`--draft-sampling`); that token replaces the row's argmax id.
-    pub proposal: Option<sample::Proposal>,
-    /// On a drafter slot with `--adaptive-mtp` (or `--draft-sampling`), the
-    /// draft probability of the last row's proposed token (`q(token)` when
-    /// sampled, top-1 softmax probability over `lm_topk` when greedy).
-    pub draft_confidence: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct GenerationStepOutput {
     pub requests: Vec<GenerationRequestOutput>,
-}
-
-/// CUDA events bracketing one peer payload copy, recorded only when the
-/// caller asked for phase timing. Reading them after the destination
-/// rank's step (which already synchronizes its end event) costs no extra
-/// synchronization.
-pub struct PeerCopyEvents<'ctx> {
-    start: Event<'ctx>,
-    end: Event<'ctx>,
-}
-
-impl PeerCopyEvents<'_> {
-    pub fn gpu_seconds(&self) -> Result<f64, ExecutorError> {
-        Ok(f64::from(self.start.elapsed_time(&self.end)?) / 1000.0)
-    }
-}
-
-/// Bit-for-bit comparison of two step outputs (floats by bit pattern). Returns the
-/// first differing field as `layer/request/token/field[index]`, or None when equal.
-/// Used by `--compare-eager`, where graph replay must reproduce the eager step exactly.
-pub fn outputs_first_bit_difference(left: &StepOutput, right: &StepOutput) -> Option<String> {
-    trait Bits: Copy {
-        fn bits(self) -> u64;
-    }
-    impl Bits for u16 {
-        fn bits(self) -> u64 {
-            u64::from(self)
-        }
-    }
-    impl Bits for i32 {
-        fn bits(self) -> u64 {
-            u64::from(self as u32)
-        }
-    }
-    impl Bits for f32 {
-        fn bits(self) -> u64 {
-            u64::from(self.to_bits())
-        }
-    }
-    fn field<T: Bits>(where_: &str, name: &str, left: &[T], right: &[T]) -> Option<String> {
-        if left.len() != right.len() {
-            return Some(format!(
-                "{where_}/{name} length {} != {}",
-                left.len(),
-                right.len()
-            ));
-        }
-        left.iter()
-            .zip(right)
-            .position(|(a, b)| a.bits() != b.bits())
-            .map(|index| format!("{where_}/{name}[{index}]"))
-    }
-    if left.layers.len() != right.layers.len() {
-        return Some(format!(
-            "layers length {} != {}",
-            left.layers.len(),
-            right.layers.len()
-        ));
-    }
-    for (left_layer, right_layer) in left.layers.iter().zip(&right.layers) {
-        if left_layer.layer != right_layer.layer
-            || left_layer.requests.len() != right_layer.requests.len()
-        {
-            return Some(format!("layer {} shape", left_layer.layer));
-        }
-        for (request, (left_request, right_request)) in left_layer
-            .requests
-            .iter()
-            .zip(&right_layer.requests)
-            .enumerate()
-        {
-            let at = format!("layer{}/request{request}", left_layer.layer);
-            if let Some(found) = field(
-                &at,
-                "router_indices",
-                &left_request.router_indices,
-                &right_request.router_indices,
-            )
-            .or_else(|| {
-                field(
-                    &at,
-                    "router_weights",
-                    &left_request.router_weights,
-                    &right_request.router_weights,
-                )
-            })
-            .or_else(|| {
-                field(
-                    &at,
-                    "router_logits",
-                    &left_request.router_logits,
-                    &right_request.router_logits,
-                )
-            })
-            .or_else(|| {
-                field(
-                    &at,
-                    "moe_input",
-                    &left_request.moe_input_bf16,
-                    &right_request.moe_input_bf16,
-                )
-            }) {
-                return Some(found);
-            }
-            if left_request.snapshots.len() != right_request.snapshots.len() {
-                return Some(format!("{at}/snapshots length"));
-            }
-            for (token, (left_snapshot, right_snapshot)) in left_request
-                .snapshots
-                .iter()
-                .zip(&right_request.snapshots)
-                .enumerate()
-            {
-                let at = format!("{at}/token{token}");
-                if left_snapshot.position != right_snapshot.position {
-                    return Some(format!("{at}/position"));
-                }
-                let found = field(
-                    &at,
-                    "streams",
-                    &left_snapshot.streams_bf16,
-                    &right_snapshot.streams_bf16,
-                )
-                .or_else(|| {
-                    field(
-                        &at,
-                        "pending_block",
-                        &left_snapshot.pending_block_bf16,
-                        &right_snapshot.pending_block_bf16,
-                    )
-                })
-                .or_else(|| {
-                    field(
-                        &at,
-                        "pending_injection",
-                        &left_snapshot.pending_injection_bf16,
-                        &right_snapshot.pending_injection_bf16,
-                    )
-                })
-                .or_else(|| {
-                    field(
-                        &at,
-                        "conv_history",
-                        &left_snapshot.conv_history_bf16,
-                        &right_snapshot.conv_history_bf16,
-                    )
-                })
-                .or_else(|| {
-                    field(
-                        &at,
-                        "recurrent",
-                        &left_snapshot.recurrent_f32,
-                        &right_snapshot.recurrent_f32,
-                    )
-                })
-                .or_else(|| {
-                    field(
-                        &at,
-                        "ple_conv_history",
-                        &left_snapshot.ple_conv_history_bf16,
-                        &right_snapshot.ple_conv_history_bf16,
-                    )
-                })
-                .or_else(|| {
-                    field(
-                        &at,
-                        "qsa_gated",
-                        &left_snapshot.qsa_gated_bf16,
-                        &right_snapshot.qsa_gated_bf16,
-                    )
-                })
-                .or_else(|| {
-                    field(
-                        &at,
-                        "qsa_selection",
-                        &left_snapshot.qsa_selection,
-                        &right_snapshot.qsa_selection,
-                    )
-                })
-                .or_else(|| {
-                    field(
-                        &at,
-                        "qsa_key",
-                        &left_snapshot.qsa_key_bf16,
-                        &right_snapshot.qsa_key_bf16,
-                    )
-                })
-                .or_else(|| {
-                    field(
-                        &at,
-                        "qsa_value",
-                        &left_snapshot.qsa_value_bf16,
-                        &right_snapshot.qsa_value_bf16,
-                    )
-                });
-                if found.is_some() {
-                    return found;
-                }
-            }
-        }
-    }
-    None
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3240,6 +2039,17 @@ pub struct LoadTiming {
     pub kernel_load_seconds: f64,
 }
 
+/// Staging, hashing and upload time of one group of tensors.
+type UploadTimes = (Duration, Duration, Duration);
+
+impl LoadTiming {
+    fn add_upload(&mut self, (staged, hashed, uploaded): UploadTimes) {
+        self.pinned_staging_seconds += staged.as_secs_f64();
+        self.device_range_hash_seconds += hashed.as_secs_f64();
+        self.h2d_upload_seconds += uploaded.as_secs_f64();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct KernelTiming {
     pub name: String,
@@ -3247,49 +2057,6 @@ pub struct KernelTiming {
     /// Report family (`perf::TimingSection::family`, or the name fallback
     /// `perf::classify_kernel` outside a marked section).
     pub family: &'static str,
-    /// Decoder layer the launch belongs to; the final head uses the last layer.
-    pub layer: Option<u32>,
-    /// `gdn`, `qsa`, `head`, or `-` outside a layer.
-    pub layer_kind: &'static str,
-}
-
-/// Section stamp `timed` copies onto each timed kernel (docs/perf-step.md).
-#[derive(Clone, Copy, Debug)]
-struct TimingStamp {
-    section: perf::TimingSection,
-    layer: Option<u32>,
-    layer_kind: &'static str,
-}
-
-impl Default for TimingStamp {
-    fn default() -> Self {
-        Self {
-            section: perf::TimingSection::Other,
-            layer: None,
-            layer_kind: "-",
-        }
-    }
-}
-
-/// Host time of the PLE lookup within one step's enqueue.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PleTiming {
-    pub ids_seconds: f64,
-    pub gather_seconds: f64,
-    pub dequant_seconds: f64,
-    /// Enqueue of the embedding H2D copy (the copy itself runs on the stream).
-    pub upload_seconds: f64,
-}
-
-/// CUDA-graph state of one step (`--cuda-graph` only; defaults on the eager path).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct GraphStepInfo {
-    /// Set on the bucket's first step: `cuGraphInstantiateWithFlags` wall time.
-    pub instantiate_seconds: Option<f64>,
-    /// Nodes in the bucket's captured graph.
-    pub nodes: Option<usize>,
-    /// The step ran as one `cuGraphLaunch` instead of eager launches.
-    pub replay: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3298,62 +2065,18 @@ pub struct GraphStepCounts {
     pub eager: u64,
 }
 
-/// Named parts of `stage_inputs_seconds` beyond the PLE four in
-/// [`PleTiming`]. Collected with host `Instant`s only — never an extra
-/// synchronization — so the fields are valid with or without phase
-/// timing. `embed + ple_prefetch + ple(ids+gather+dequant+upload) + qsa
-/// + uploads + fence + other == stage_inputs_seconds` up to timer
-/// resolution (`other` is the residual: zeroing, metadata fills, gaps).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StageTiming {
-    /// Host token-embedding gather into staging (rank 0's embed path).
-    pub embed_seconds: f64,
-    /// Issuing the PLE + embedding `MADV_WILLNEED` prefetches (non-blocking).
-    pub ple_prefetch_seconds: f64,
-    /// QSA positions / request-slot / page-table staging and uploads.
-    pub qsa_seconds: f64,
-    /// Enqueue of the layer-input and metadata/input H2D copies.
-    pub uploads_seconds: f64,
-    /// Wait for the staging uploads to complete on the stream. Zero: the
-    /// uploads are ordered before the kernels on the same stream and the
-    /// pinned staging buffers are released by the step-end event sync,
-    /// so staging no longer blocks on a metadata fence (Unit PP).
-    pub fence_seconds: f64,
-    /// Residual staging time not named above.
-    pub other_seconds: f64,
-}
-
-impl StageTiming {
-    /// Sum of the named parts (without the PLE four, without `other`).
-    pub fn named_seconds(&self) -> f64 {
-        self.embed_seconds
-            + self.ple_prefetch_seconds
-            + self.qsa_seconds
-            + self.uploads_seconds
-            + self.fence_seconds
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct StepTiming {
     pub host_enqueue_seconds: f64,
     /// Input staging and uploads including PLE; the rest of
     /// `host_enqueue_seconds` is launch and per-token snapshot-copy enqueue.
     pub stage_inputs_seconds: f64,
-    pub ple: PleTiming,
-    /// Breakdown of `stage_inputs_seconds` (Unit PP).
-    pub stage: StageTiming,
     /// GPU time between the step's start and end events. The start event is recorded
     /// after input staging, so this is launch work only.
     pub gpu_seconds: f64,
     /// Host wall time waiting for the step's end event.
     pub wait_seconds: f64,
-    pub output_download_seconds: f64,
-    pub argmax_download_seconds: f64,
-    pub payload_download_seconds: f64,
-    pub multi_download_seconds: f64,
     pub kernels: Vec<KernelTiming>,
-    pub graph: GraphStepInfo,
 }
 
 /// Everything host-side that shapes a step's launches. Per-step values (metadata,
@@ -3365,35 +2088,26 @@ pub struct StepTiming {
 struct GraphKey {
     batch: u32,
     tokens_per_request: u32,
-    /// True for uneven-row-count batched MTP drafter absorbs bucketed by total tokens.
-    uneven_mtp: bool,
     /// Small-GEMM routing is fixed per executor, but the launch list it
     /// produces differs per mode, so it is part of the bucket identity.
     small_gemm: SmallGemm,
     first_layer: u32,
     last_layer: u32,
-    layer_inputs_used: bool,
-    mtp_glue: bool,
-    /// Generation steps skip `save_snapshots`, so their launch list differs.
-    generation_step: bool,
     /// Wave W3b: linear decode PLE uses CUDA kernels only on `GenerationDecode` (not
-    /// `GenerationPrompt` or tree steps), so the graph key must distinguish them.
+    /// `GenerationPrompt`), so the graph key must distinguish them.
     ple_decode_cuda: bool,
     /// A step with a sampled request launches `lm_topk` after `lm_argmax`.
     head_topk: bool,
     /// Wave D2: sampled step uses `lm_topk20_{split,merge}_cuda` (`top_k <= 20`, no active penalties).
     head_topk_fast20: bool,
-    /// Wave D12: solo Rank-1 sampled step uses `lm_topk20_penalized_{split,merge}_cuda`
+    /// Wave D12: solo sampled step uses `lm_topk20_penalized_{split,merge}_cuda`
     /// (`top_k <= 20`, presence penalty only).
     head_topk_presence20: bool,
-    /// Wave P4b: multi-slot Rank-1 sampled step uses `lm_topk20_penalized_batch_split_cuda`
+    /// Wave P4b: multi-slot sampled step uses `lm_topk20_penalized_batch_split_cuda`
     /// + `lm_topk20_penalized_merge_cuda` (`M = 1..=64`, `batch >= 2` or `M > 8`).
     head_topk_batch_presence20: bool,
-    /// Wave P4b: greedy Rank-1 step (`M = 17..=64`) uses Split-V CUDA `lm_argmax`.
+    /// Wave P4b: greedy step (`M = 17..=64`) uses Split-V CUDA `lm_argmax`.
     fast_batch_argmax: bool,
-    /// Wave D2 + P4a: single-request or batch (`--mtp-batch-fast`) MTP absorb compacts
-    /// `launch_final_head` to each request's last row only.
-    head_last_row_only: bool,
     qsa_splits: u32,
     /// Grid size of `qsa_index_scores`, or 0 when that kernel is not launched.
     qsa_scores_tokens: u32,
@@ -3408,12 +2122,6 @@ struct GraphKey {
     qsa_uniform_five: bool,
     /// Wave Q27: step has a request with `> 5` tokens, using deferred QSA ring snapshot.
     qsa_extended_ring: bool,
-    /// Wave Q27 (B1): skip `caches.ring` writes in `qsa_index_prep` (`WRITE_RING = False`)
-    /// without running `qsa_ring_snapshot_k8` or `qsa_index_ring_write` (used on the 7th
-    /// chained MTP draft step so `base + 6` never clobbers committed `base - 2` in the
-    /// 8-entry ring before `rewind(slot, base)`).
-    qsa_skip_ring_write: bool,
-    qsa_reuse_selection: bool,
     /// Wave Q18 (`--marlin-dense-fast-decode`): multi-CTA high-occupancy m8 decode mode.
     marlin_dense_fast_decode: bool,
     /// Wave D5 (`--marlin-dense-n32-decode`): zero-lock N=32 narrow-N decode/absorb mode.
@@ -3429,7 +2137,6 @@ struct GraphKey {
     dflash2_qsa_taps_active: bool,
 }
 
-/// Wave Q24 + Q29 (`--mtp-single-graph`): bucket key for a captured single-request chained
 /// `lm_topk`'s outputs, `[MAX_FLAT_ROWS, TOP_K_MAX]` each, and the pinned
 /// buffers a sampled step downloads them into.
 struct TopkBuffers<'ctx> {
@@ -3495,30 +2202,20 @@ impl<'ctx> BatchPresenceTopkBuffers<'ctx> {
 struct TimedKernel<'ctx> {
     name: String,
     family: &'static str,
-    layer: Option<u32>,
-    layer_kind: &'static str,
     start: Event<'ctx>,
     end: Event<'ctx>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StepKind {
-    Reference,
     GenerationDecode,
     GenerationPrompt,
     GenerationPrefill,
 }
 
 impl StepKind {
-    fn is_generation(self) -> bool {
-        self != Self::Reference
-    }
-
     fn is_prefill(self) -> bool {
-        match self {
-            Self::GenerationPrefill => true,
-            Self::Reference | Self::GenerationDecode | Self::GenerationPrompt => false,
-        }
+        self == Self::GenerationPrefill
     }
 }
 
@@ -3529,77 +2226,21 @@ struct StagedStep {
     qsa_contiguous_pages: bool,
     qsa_uniform_five: bool,
     qsa_extended_ring: bool,
-    qsa_skip_ring_write: bool,
-    qsa_reuse_selection: bool,
     gdn_skip_conv_snapshot: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PendingStageMode {
-    Legacy,
-    AllZero,
-    AllMtp,
-    Mixed,
 }
 
 pub(crate) struct PreparedHostStaging {
-    prepare_other_seconds: f64,
-    stage: StageTiming,
     lengths: StagingLengths,
     total: usize,
     compact: usize,
-    hidden_first_rows: [u64; 2],
-    device_hidden: Option<DeviceMultiRows>,
-    device_hidden_overflow: bool,
-    mtp: bool,
-    pending_mode: PendingStageMode,
     qsa_page_table_dirty: bool,
     qsa_contiguous_full80: bool,
-    ple_ids_seconds: f64,
-    ple_gather_seconds: f64,
-    ple_dequant_seconds: f64,
     fast_gpu_embed_ple: bool,
-    packed_lookahead_key: Option<PackedLookaheadKey>,
     gdn_skip_conv_snapshot: bool,
-}
-
-/// Host rows for the next single-request prefill chunk. A hit requires matching
-/// request, position, n-gram context and token IDs. Packed rows stay in the
-/// executor's reusable pinned buffer and are identified by slot and generation.
-pub(crate) struct PreparedPleAndEmbed {
-    request: Request,
-    expected_position: i64,
-    expected_ngram_context: [i64; 2],
-    token_ids: Vec<i64>,
-    packed: Option<PackedLookaheadKey>,
-    /// Pre-gathered 1x embedding rows `[tokens, HIDDEN_SIZE]`.
-    embed_bf16: Vec<u16>,
-    /// Pre-gathered + dequantized PLE rows `[tokens, PLE_EMBED]`, when PLE is present.
-    ple_bf16: Option<Vec<u16>>,
-}
-
-#[derive(Clone, Copy)]
-struct PackedLookaheadKey {
-    slot: usize,
-    generation: u64,
-}
-
-struct PackedLookahead<'ctx> {
-    buffers: [PinnedBuffer<'ctx, u16>; 2],
-    generations: [u64; 2],
-    #[cfg_attr(not(test), allow(dead_code))]
-    next: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
-    ple_ids: Vec<i64>,
 }
 
 fn packed_embed_ple_len_for(model: QwenModelSpec, rows: usize, has_ple: bool) -> usize {
     rows * (model.hidden_size + if has_ple { model.ple_embed / 2 } else { 0 })
-}
-
-#[cfg(test)]
-fn packed_embed_ple_len(rows: usize, has_ple: bool) -> usize {
-    packed_embed_ple_len_for(QwenModelSpec::QWEN38_FLASH_NEXT, rows, has_ple)
 }
 
 fn packed_embed_ple_slices_for(
@@ -3639,9 +2280,7 @@ struct Slot {
     step_tokens: Box<[i64]>,
     /// True when the pending decode step deferred QSA ring writes into `ring_snapshots` (Wave Q27).
     used_qsa_ring_snapshot: bool,
-    /// True while the pending step owns the shared `c1_shared_recurrent_base` GDN rows (`T > 5`).
-    uses_c1_shared_recurrent: bool,
-    /// Highest position written to `caches.ring` since initialization or last `rewind` (Wave Q27 B1).
+    /// Highest position written to `caches.ring` since initialization (Wave Q27 B1).
     qsa_ring_max_written: i64,
     /// Wave v16 GDN Rank-1 Delta Replay: next decode round writes into this bank (0 or 1).
     delta_write_bank: u8,
@@ -3659,7 +2298,7 @@ struct Slot {
     used_conv_window_commit: bool,
     /// True after a post-launch failure during a `used_conv_window_commit` step, because
     /// in-place writes into `pool.conv` may have overwritten the committed 3-tap history.
-    /// Rejects subsequent steps and `fork()` until `initialize()` or `release()`.
+    /// Rejects subsequent steps and `fork()` until `release()`.
     conv_invalidated: bool,
 }
 
@@ -3672,7 +2311,6 @@ impl Slot {
             ngram_context: [0; 2],
             step_tokens: vec![0; flat].into_boxed_slice(),
             used_qsa_ring_snapshot: false,
-            uses_c1_shared_recurrent: false,
             qsa_ring_max_written: -1,
             delta_write_bank: 0,
             delta_pending: None,
@@ -3704,7 +2342,7 @@ impl Slot {
         if self.conv_invalidated {
             return Err(ExecutorError::InvalidBatch(
                 "GDN conv state was overwritten by an aborted window-commit step; \
-                 reinitialize or release the slot"
+                 release the slot"
                     .to_owned(),
             ));
         }
@@ -3723,7 +2361,6 @@ impl Slot {
             SlotState::StepPending(_) => {
                 self.state = SlotState::Ready;
                 self.used_qsa_ring_snapshot = false;
-                self.uses_c1_shared_recurrent = false;
                 self.used_conv_window_commit = false;
                 Ok(())
             }
@@ -3754,7 +2391,6 @@ struct PleState<'ctx> {
     embeddings: DeviceBuffer<'ctx, u16>,
     /// Optional 256-entry exact FP8->BF16 LUT on device (512 B) when `--fast-gpu-embed-ple-upload` is on.
     fp8_lut_dev: Option<DeviceBuffer<'ctx, u16>>,
-    timing: PleTiming,
     kv: DeviceBuffer<'ctx, u16>,
     gated: DeviceBuffer<'ctx, u16>,
     normed: DeviceBuffer<'ctx, u16>,
@@ -3803,7 +2439,6 @@ impl<'ctx> PleState<'ctx> {
             staged: ctx.allocate_pinned(flat * ple_embed)?,
             embeddings: ctx.allocate(flat * ple_embed)?,
             fp8_lut_dev: None,
-            timing: PleTiming::default(),
             kv: ctx.allocate(flat * model.ple_kv_width())?,
             gated: ctx.allocate(flat * hc_w)?,
             normed: ctx.allocate(flat * hc_w)?,
@@ -3947,7 +2582,6 @@ pub struct Layer0Executor<'ctx> {
     /// Instantiated step graphs by bucket. Declared before every buffer owner so the
     /// execs are destroyed (after the stream's drop-time sync) before any buffer frees.
     graphs: HashMap<GraphKey, GraphExec<'ctx>>,
-    graph_nodes: HashMap<GraphKey, usize>,
     eager_only: HashSet<GraphKey>,
     graph_steps: BTreeMap<u32, GraphStepCounts>,
     cuda_graph: bool,
@@ -3978,11 +2612,9 @@ pub struct Layer0Executor<'ctx> {
     qsa_coarse_graph_buckets: bool,
     qsa_scores_cuda_decode: bool,
     qsa_scores_prefill_m32: bool,
-    mtp_prefill_cache_only: bool,
     gdn_cuda: Option<gdn_cuda::GdnCudaBackend<'ctx>>,
     gdn_chunk_cuda: Option<gdn_chunk_cuda::GdnChunkCudaBackend<'ctx>>,
     qkvz_bf16: bool,
-    last_graph: RefCell<GraphStepInfo>,
     blas: Option<(Blas<'ctx>, DeviceBuffer<'ctx, u8>)>,
     /// Dedicated cuBLASLt workspace for `moe_aux`, declared after `graphs` right next
     /// to `blas` so drop order is: streams sync/destroy -> `graphs` destroy -> workspaces free.
@@ -3993,7 +2625,6 @@ pub struct Layer0Executor<'ctx> {
     moe_tuning: Option<MoeTuning>,
     shared_int8: bool,
     projections: HashMap<String, PackedProjection>,
-    deferred_replaced_lm_head_bytes: Option<usize>,
     small_gemm_cuda: Option<small_gemm_cuda::SmallGemmCudaBackend<'ctx>>,
     small_n_bf16_scratch: Option<SmallNBf16Scratch<'ctx>>,
     qwen_fused_mlp_tc: bool,
@@ -4019,25 +2650,18 @@ pub struct Layer0Executor<'ctx> {
     qwen_moe_reduce_v2_all_m: bool,
     qwen_moe_silu_reduce_v2: bool,
     fast_gpu_embed_ple_upload: bool,
-    packed_lookahead: Option<Box<RefCell<PackedLookahead<'ctx>>>>,
-    packed_lookahead_router: Option<Box<router_cuda::RouterCudaBackend<'ctx>>>,
     fast_host_stage: bool,
     flat_token_ids: Vec<i64>,
-    // The drafter has already written this step's rows to staging.pending_block.
-    host_mtp_embed_staged: bool,
     ple_prefill_cuda: bool,
     ple_decode_cuda: bool,
     gdn_prefill_chunk_v4: bool,
     gdn_prefill_chunk_v5: bool,
     qwen_prefill_last_logits: bool,
     qwen_skip_prefill_final_hc: bool,
-    qwen_slim_scratch: bool,
     moe_zero_copy_overlap: bool,
     qwen_shared_mlp_overlap: bool,
     router_cuda: Option<router_cuda::RouterCudaBackend<'ctx>>,
     moe_align: MoeAlign,
-    perf_routing_probe: bool,
-    perf_router_logits: Vec<DeviceBuffer<'ctx, u16>>,
     moe_backend: MoeBackend,
     marlin: Option<marlin::MarlinBackend<'ctx>>,
     marlin_fast: Option<marlin_fast::MarlinFastBackend<'ctx>>,
@@ -4054,9 +2678,6 @@ pub struct Layer0Executor<'ctx> {
     fast_batch_topk: bool,
     batch_topk_splits_override: Option<u32>,
     topk_cuda: Option<topk_cuda::TopkCudaBackend<'ctx>>,
-    mtp_fc_w8a16: bool,
-    mtp_fc_overlap: bool,
-    mtp_batch_fast: bool,
     tensors: HashMap<String, TensorBuffer<'ctx>>,
     /// Entry functions resolved at load, keyed by cubin (one entry symbol per cubin).
     functions: HashMap<String, Function<'ctx>>,
@@ -4078,116 +2699,61 @@ pub struct Layer0Executor<'ctx> {
     embed_ref: Option<HostTensorRef>,
     /// Opt-in GPU-0 target hidden taps for `Qwen4-35B-A3B-Dflash2` (0 B and 0 launches when off).
     dflash2_taps: Option<dflash2_taps::DFlash2Taps<'ctx>>,
-    /// Present with [`ExecutorOptions::layer_inputs`].
-    layer_inputs: Option<LayerInputs<'ctx>>,
+    #[cfg(test)]
     footprint: DeviceFootprint,
     max_flat_rows: usize,
     max_decode_tokens: usize,
     decode_slot_stride: usize,
     recurrent_slot_stride: usize,
-    c1_shared_recurrent_base: Option<usize>,
     scratch: Scratch<'ctx>,
     staging: Staging<'ctx>,
-    generation_payload: Option<PinnedBuffer<'ctx, u16>>,
     generation_argmax: Option<PinnedBuffer<'ctx, i32>>,
-    generation_multi: Option<PinnedBuffer<'ctx, u16>>,
-    generation_logits: Option<PinnedBuffer<'ctx, u16>>,
     /// `lm_topk` outputs and their host copies, present once a request sampled.
     topk: Option<TopkBuffers<'ctx>>,
-    /// Wave D12 (`--fast-presence-topk20`): fixed Rank-1 presence bitmask + step tokens +
+    /// Wave D12 (`--fast-presence-topk20`): fixed presence bitmask + step tokens +
     /// penalty staging buffers, allocated lazily on first eligible presence-penalized slot.
     presence_topk: Option<PresenceTopkBuffers<'ctx>>,
-    /// Wave P4b (`--fast-batch-topk`): fixed Rank-1 multi-slot presence bitmask + per-row
+    /// Wave P4b (`--fast-batch-topk`): fixed multi-slot presence bitmask + per-row
     /// staging buffers, allocated lazily on first eligible sampled slot (0 B when off).
     batch_presence_topk: Option<BatchPresenceTopkBuffers<'ctx>>,
     /// One row of logits for `head_topk_check`.
     topk_check_logits: Option<PinnedBuffer<'ctx, u16>>,
     /// Sampled requests by slot (`set_sampling`); None decodes greedily.
     samplers: Box<[Option<sample::SlotSampler>]>,
-    /// `--adaptive-mtp` on an `mtp_head` executor: always launch `lm_topk` on
-    /// generation steps so greedy slots can compute top-1 softmax confidence
-    /// without altering `lm_argmax` tokens.
-    draft_confidence: bool,
     /// One entry per request slot (`ExecutorOptions::slots`). Every request handle names
     /// an entry of this table, and every per-slot device pool has exactly `slots.len()`
     /// regions, so a validated handle always indexes inside the pools.
     slots: Box<[Slot]>,
-    /// Device bytes of the pools that hold one region per slot.
-    slot_pool_bytes: usize,
-    #[cfg(test)]
-    prefetch_calls: RefCell<Vec<(Request, Vec<i64>)>>,
     generations: [u64; MAX_REQUESTS],
-    tolerances: HashMap<String, Tolerance>,
     initialize_states: bool,
     kernel_timing: bool,
     final_head: bool,
-    mtp_head: bool,
-    draft_head: DraftHead,
-    draft_vocab: Option<Arc<DraftVocab>>,
-    head_multi: bool,
-    pipeline_payload: bool,
     record_kernel_timing: Cell<bool>,
-    /// The in-flight step carries MTP device-glue inputs (set per step like
-    /// `record_kernel_timing`); `launch_step` runs the FC GEMMs first.
-    mtp_step: Cell<bool>,
-    /// Wave P2 (`--pp-prefill-async-dma`): the in-flight MTP step reads pre-uploaded
-    /// `normed_embed` rows directly from `scratch.mtp_embed_device` instead of `attn_input`.
-    mtp_device_embed: Cell<bool>,
-    /// Wave P2 (`--pp-prefill-async-dma`): active receive buffer slot for Rank-1 layer 0
-    /// (`0` = `scratch.inputs`, `1` = `scratch.peer_recv_staging`). Always reset to `0` after
-    /// each step and on error; non-zero disables CUDA graph replay.
-    active_device_input_slot: Cell<usize>,
     /// The in-flight step has a sampled request, so its head also launches
-    /// `lm_topk` (set per step like `mtp_step`, read until the next step).
+    /// `lm_topk` (set per step, read until the next step).
     head_topk: Cell<bool>,
     /// Wave D2: the in-flight sampled step dispatches `lm_topk20_{split,merge}_cuda`.
     head_topk_fast20: Cell<bool>,
-    /// Wave D12: the in-flight solo Rank-1 sampled step dispatches
+    /// Wave D12: the in-flight solo sampled step dispatches
     /// `lm_topk20_penalized_{split,merge}_cuda` (read until consumed by host sampling).
     head_topk_presence20: Cell<bool>,
-    /// Whether the most recently completed generation step applied `presence_penalty` on GPU
-    /// (retained past `head_topk_presence20.replace(false)` so `step_generation_tree_verify_keep_multi`
-    /// never double-subtracts `presence_penalty` on CPU).
-    last_step_presence_applied: Cell<bool>,
-    /// Wave P4b: the in-flight multi-slot Rank-1 sampled step dispatches
+    /// Wave P4b: the in-flight multi-slot sampled step dispatches
     /// `lm_topk20_penalized_batch_split_cuda` + `lm_topk20_penalized_merge_cuda`.
     head_topk_batch_presence20: Cell<bool>,
-    /// Wave D2: single-request MTP absorb slices `launch_final_head` to row `tokens - 1`.
-    head_last_row_only: Cell<bool>,
     /// Launch and commit semantics of the in-flight step.
     step_kind: Cell<StepKind>,
     /// When true under `--qwen-prefill-last-logits`, non-final prefill chunks skip `lm_head`.
     skip_prefill_lm_head: Cell<bool>,
-    /// When true for a non-prefill step, `qsa_index_prep` dispatches its `WRITE_RING = False`
-    /// variant without `qsa_ring_snapshot_k8` or `qsa_index_ring_write` (Wave Q27 B1).
-    qsa_skip_ring_write: Cell<bool>,
-    /// Only set during one chained draft launch, after its batch selection rows are ready.
-    reuse_batch_draft_selection: bool,
     /// Last compact row index of each request during `GenerationPrefill` (`--qwen-prefill-last-logits`).
-    prefill_last_rows: RefCell<PrefillLastRows>,
+    prefill_last_rows: RefCell<Vec<usize>>,
     timed_kernels: RefCell<Vec<TimedKernel<'ctx>>>,
-    timing_stamp: Cell<TimingStamp>,
-    /// Latest `stage_inputs` breakdown, copied into each `StepTiming`.
-    stage_timing: StageTiming,
+    /// Section whose family `timed` gives each timed kernel.
+    timing_section: Cell<perf::TimingSection>,
 }
 
 impl<'ctx> Layer0Executor<'ctx> {
-    pub fn load(
-        ctx: &'ctx Context,
-        package: ExecutionPackage<'_>,
-        kernels_dir: impl AsRef<Path>,
-    ) -> Result<Self, ExecutorError> {
-        Self::load_timed(ctx, package, kernels_dir).map(|(executor, _)| executor)
-    }
-
-    pub fn load_timed(
-        ctx: &'ctx Context,
-        package: ExecutionPackage<'_>,
-        kernels_dir: impl AsRef<Path>,
-    ) -> Result<(Self, LoadTiming), ExecutorError> {
-        Self::load_with_options(ctx, package, kernels_dir, &ExecutorOptions::default())
-    }
-
+    /// `EngineConfig::finish` rejects flags that do not go together. This only
+    /// checks `options` against the package, the device and the kernel sets.
     pub fn load_with_options(
         ctx: &'ctx Context,
         package: ExecutionPackage<'_>,
@@ -4195,72 +2761,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         options: &ExecutorOptions,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         Self::load_timed_impl(ctx, package, kernels_dir.as_ref(), true, options)
-    }
-
-    pub fn load_validated_with_options(
-        ctx: &'ctx Context,
-        package: ValidatedPackage<'_>,
-        kernels_dir: impl AsRef<Path>,
-        options: &ExecutorOptions,
-    ) -> Result<(Self, LoadTiming), ExecutorError> {
-        Self::load_validated_with_shared_qsa_step(ctx, package, kernels_dir, options, None)
-    }
-
-    pub fn load_validated_with_shared_qsa_step(
-        ctx: &'ctx Context,
-        package: ValidatedPackage<'_>,
-        kernels_dir: impl AsRef<Path>,
-        options: &ExecutorOptions,
-        shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
-    ) -> Result<(Self, LoadTiming), ExecutorError> {
-        Self::load_validated_with_shared_scratch(
-            ctx,
-            package,
-            kernels_dir,
-            options,
-            shared_qsa_step,
-            None,
-            0,
-        )
-    }
-
-    pub(crate) fn load_validated_with_shared_scratch(
-        ctx: &'ctx Context,
-        package: ValidatedPackage<'_>,
-        kernels_dir: impl AsRef<Path>,
-        options: &ExecutorOptions,
-        shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
-        shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
-        already_cached_bytes: usize,
-    ) -> Result<(Self, LoadTiming), ExecutorError> {
-        Self::load_package_impl(
-            ctx,
-            LoadPackage::Validated(package),
-            kernels_dir.as_ref(),
-            true,
-            options,
-            0.0,
-            shared_qsa_step,
-            shared_marlin_dequant,
-            already_cached_bytes,
-        )
-    }
-
-    #[cfg(test)]
-    fn load_impl(
-        ctx: &'ctx Context,
-        package: ExecutionPackage<'_>,
-        kernels_dir: &Path,
-        strict_shapes: bool,
-    ) -> Result<Self, ExecutorError> {
-        Self::load_timed_impl(
-            ctx,
-            package,
-            kernels_dir,
-            strict_shapes,
-            &ExecutorOptions::default(),
-        )
-        .map(|(executor, _)| executor)
     }
 
     fn load_timed_impl(
@@ -4271,66 +2771,22 @@ impl<'ctx> Layer0Executor<'ctx> {
         options: &ExecutorOptions,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
-        if options.fast_startup_single_pass {
-            let started = Instant::now();
-            let structural = package.validate_structure_only()?;
-            let package_validation_seconds = started.elapsed().as_secs_f64();
-            Self::load_package_impl(
-                ctx,
-                LoadPackage::SinglePass(structural),
-                kernels_dir,
-                strict_shapes,
-                options,
-                package_validation_seconds,
-                None,
-                None,
-                0,
-            )
+        let started = Instant::now();
+        let package = if options.fast_startup_single_pass {
+            LoadPackage::SinglePass(package.validate_structure_only()?)
         } else {
-            let started = Instant::now();
-            let package = package.validate()?;
-            let package_validation_seconds = started.elapsed().as_secs_f64();
-            Self::load_package_impl(
-                ctx,
-                LoadPackage::Validated(package),
-                kernels_dir,
-                strict_shapes,
-                options,
-                package_validation_seconds,
-                None,
-                None,
-                0,
-            )
-        }
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn load_validated_impl(
-        ctx: &'ctx Context,
-        package: ValidatedPackage<'_>,
-        kernels_dir: &Path,
-        strict_shapes: bool,
-        options: &ExecutorOptions,
-        package_validation_seconds: f64,
-        shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
-        shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
-        already_cached_bytes: usize,
-    ) -> Result<(Self, LoadTiming), ExecutorError> {
+            LoadPackage::Validated(package.validate()?)
+        };
         Self::load_package_impl(
             ctx,
-            LoadPackage::Validated(package),
+            package,
             kernels_dir,
             strict_shapes,
             options,
-            package_validation_seconds,
-            shared_qsa_step,
-            shared_marlin_dequant,
-            already_cached_bytes,
+            started.elapsed().as_secs_f64(),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn load_package_impl(
         ctx: &'ctx Context,
         package: LoadPackage<'_>,
@@ -4338,54 +2794,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         strict_shapes: bool,
         options: &ExecutorOptions,
         package_validation_seconds: f64,
-        shared_qsa_step: Option<SharedQsaStepScratch<'ctx>>,
-        shared_marlin_dequant: Option<SharedMarlinDequantScratch<'ctx>>,
-        already_cached_bytes: usize,
     ) -> Result<(Self, LoadTiming), ExecutorError> {
         ctx.make_current()?;
         let model = QwenModelSpec::from_manifest(package.manifest())?;
-        if let Some(shared) = shared_marlin_dequant.as_ref()
-            && shared.context_raw != ctx.raw_handle()
-        {
-            return Err(ExecutorError::InvalidBatch(
-                "shared Marlin dequant scratch belongs to a different CUDA context".to_owned(),
-            ));
-        }
-        if let Some(shared) = shared_qsa_step.as_ref() {
-            if !options.qwen_slim_scratch {
-                return Err(ExecutorError::InvalidBatch(
-                    "shared QSA step scratch requires --qwen-slim-scratch".to_owned(),
-                ));
-            }
-            if shared.context_raw != ctx.raw_handle() {
-                return Err(ExecutorError::InvalidBatch(
-                    "shared QSA step scratch belongs to a different CUDA context".to_owned(),
-                ));
-            }
-            let expected_max_context = options.max_context.unwrap_or(DEFAULT_MAX_CONTEXT);
-            if shared.max_context != expected_max_context {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "shared QSA step scratch max_context {} does not match executor max_context {expected_max_context}",
-                    shared.max_context
-                )));
-            }
-            let expected_flat = options.effective_max_step_tokens()?;
-            if shared.max_flat_rows != expected_flat {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "shared QSA step scratch max_flat_rows {} does not match executor max_step_tokens {expected_flat}",
-                    shared.max_flat_rows
-                )));
-            }
-            if shared.gated.len() != expected_flat * model.qsa_attention_width()
-                || shared.selection.len() != expected_flat * SELECTION_STRIDE
-                || shared.scores.len() != expected_flat * expected_max_context / COMPRESS_RATIO
-            {
-                return Err(ExecutorError::InvalidBatch(
-                    "shared QSA step scratch buffer sizes do not match executor dimensions"
-                        .to_owned(),
-                ));
-            }
-        }
         let mut timing = LoadTiming {
             package_validation_seconds,
             ..LoadTiming::default()
@@ -4416,63 +2827,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 model.last_layer
             )));
         }
-        if options.final_head && options.pipeline_payload {
-            return Err(ExecutorError::InvalidPackage(
-                "final_head and pipeline_payload are separate rank modes".to_owned(),
-            ));
-        }
-        if options.mtp_head && (options.final_head || options.pipeline_payload) {
-            return Err(ExecutorError::InvalidPackage(
-                "mtp_head is its own rank mode, separate from final_head and pipeline_payload"
-                    .to_owned(),
-            ));
-        }
-        if options.mtp_head && layers != [model.mtp_layer] {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "mtp_head requires the single MTP layer package (layer {}, docs/mtp.md)",
-                model.mtp_layer
-            )));
-        }
-        if options.head_multi && !options.final_head && !options.mtp_head {
-            return Err(ExecutorError::InvalidPackage(
-                "head_multi needs a head (final_head or mtp_head)".to_owned(),
-            ));
-        }
-        let head = options.final_head || options.mtp_head;
-        if options.head_margins && !head {
-            return Err(ExecutorError::InvalidPackage(
-                "head_margins needs a head (final_head or mtp_head)".to_owned(),
-            ));
-        }
-        // Margins download full-vocabulary logits rows; a pruned draft
-        // head's rows are pruned-width, so the two cannot combine. (The
-        // verify head is a different executor and keeps its margins.)
+        let head = options.final_head;
         if options.head_topk_check && !options.final_head {
             return Err(ExecutorError::InvalidPackage(
                 "head_topk_check needs final_head".to_owned(),
             ));
         }
-        if options.mtp_head && options.head_margins && options.draft_vocab.is_some() {
-            return Err(ExecutorError::InvalidPackage(
-                "head_margins cannot combine with a pruned draft vocabulary".to_owned(),
-            ));
-        }
-        if options.external_lm_head && !head {
-            return Err(ExecutorError::InvalidPackage(
-                "external_lm_head needs a head (final_head or mtp_head)".to_owned(),
-            ));
-        }
+        let has_tensor = |name: &str| {
+            package
+                .tensor_metadata_with_host(name, options.host_tensors.as_deref())
+                .is_some()
+        };
+        let has_ple = |layer: &u32| has_tensor(&format!("layers.{layer}.ple.kv_proj.weight"));
         let ple_layers: Vec<usize> = layers
             .iter()
             .enumerate()
-            .filter(|(_, layer)| {
-                package
-                    .tensor_metadata_with_host(
-                        &format!("layers.{layer}.ple.kv_proj.weight"),
-                        options.host_tensors.as_deref(),
-                    )
-                    .is_some()
-            })
+            .filter(|(_, layer)| has_ple(layer))
             .map(|(position, _)| position)
             .collect();
         if ple_layers.len() > 1 {
@@ -4483,14 +2853,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let qsa_layer_set: std::collections::HashSet<u32> = package_layers
             .iter()
             .copied()
-            .filter(|&layer| {
-                package
-                    .tensor_metadata_with_host(
-                        &format!("layers.{layer}.{QSA_MARKER}"),
-                        options.host_tensors.as_deref(),
-                    )
-                    .is_some()
-            })
+            .filter(|layer| has_tensor(&format!("layers.{layer}.{QSA_MARKER}")))
             .collect();
         let is_qsa = |layer: u32| qsa_layer_set.contains(&layer);
         if matches!(package.manifest().shape, ExecutionShape::GdnDecode(_))
@@ -4501,14 +2864,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             ));
         }
         if strict_shapes {
-            let ple_layer = package_layers.iter().copied().find(|layer| {
-                package
-                    .tensor_metadata_with_host(
-                        &format!("layers.{layer}.ple.kv_proj.weight"),
-                        options.host_tensors.as_deref(),
-                    )
-                    .is_some()
-            });
+            let ple_layer = package_layers.iter().copied().find(has_ple);
             let qsa_layers: Vec<u32> = package_layers
                 .iter()
                 .copied()
@@ -4538,48 +2894,22 @@ impl<'ctx> Layer0Executor<'ctx> {
         let max_decode_tokens = options.effective_max_decode_tokens()?;
         let decode_slot_stride = options.decode_slot_stride()?;
         let extended_decode = max_decode_tokens > MAX_TOKENS;
-        let has_gdn_layers = layers.iter().any(|&layer| !is_qsa(layer));
-        let gdn_delta_replay = options.gdn_delta_replay && has_gdn_layers;
-        if gdn_delta_replay && options.tensor_diagnostics {
-            return Err(ExecutorError::InvalidPackage(
-                "--gdn-delta-replay is not supported with tensor diagnostics".to_owned(),
-            ));
-        }
+        let qsa_count = layers.iter().filter(|&&layer| is_qsa(layer)).count();
+        let gdn_count = layers.len() - qsa_count;
+        let has_gdn = gdn_count > 0;
+        let gdn_delta_replay = options.gdn_delta_replay && has_gdn;
         if gdn_delta_replay && max_decode_tokens > 8 {
             return Err(ExecutorError::InvalidPackage(format!(
                 "--gdn-delta-replay supports max_decode_tokens <= 8, got {max_decode_tokens}"
             )));
         }
-        if options.c1_shared_recurrent_k8 && !extended_decode && !gdn_delta_replay {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "c1_shared_recurrent_k8 requires max_decode_tokens > {MAX_TOKENS}, got {max_decode_tokens}"
-            )));
-        }
-        let (recurrent_slot_stride, c1_shared_recurrent_base, recurrent_extra_shared) =
-            if gdn_delta_replay {
-                (2, None, 0)
-            } else if options.c1_shared_recurrent_k8 {
-                (
-                    MAX_TOKENS,
-                    Some(1 + slots * MAX_TOKENS),
-                    max_decode_tokens - MAX_TOKENS,
-                )
-            } else {
-                (decode_slot_stride, None, 0)
-            };
+        let recurrent_slot_stride = if gdn_delta_replay {
+            2
+        } else {
+            decode_slot_stride
+        };
         let flat = options.effective_max_step_tokens()?;
-        if options.moe_gpu_layers.is_some() && !matches!(options.moe_backend, MoeBackend::Marlin) {
-            return Err(ExecutorError::Manifest(
-                "--moe-gpu-layers requires --moe-backend marlin (incompatible with triton and marlin-hybrid)"
-                    .to_owned(),
-            ));
-        }
         if let Some(cache_slots) = options.moe_expert_cache_slots {
-            if options.moe_gpu_layers.is_none() {
-                return Err(ExecutorError::Manifest(
-                    "--moe-expert-cache-slots requires --moe-gpu-layers".to_owned(),
-                ));
-            }
             if cache_slots < model.top_k {
                 return Err(ExecutorError::Manifest(format!(
                     "--moe-expert-cache-slots {cache_slots} must be at least model.top_k ({})",
@@ -4619,49 +2949,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .any(|layer| name.starts_with(&format!("layers.{layer}.")))
                 || (head
                     && (name.starts_with("hyper_connection_mixer.") || name == "lm_head.weight"))
-                || (options.mtp_head
-                    && matches!(name, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight"))
         };
         let is_offloaded_routed_expert = |name: &str| {
             moe_offload::parse_routed_expert_tensor_layer(name).is_some_and(is_moe_offloaded)
         };
         let bulk_upload_selected =
             |name: &str| selected(name) && !is_offloaded_routed_expert(name);
-        let uploaded_host_tensor = |name: &str| {
-            (is_device_host_tensor(name) && selected(name))
-                || (options.mtp_head
-                    && name == MTP_NORM_HIDDEN
-                    && options
-                        .host_tensors
-                        .as_deref()
-                        .is_some_and(|host| host.get(name).is_some()))
-        };
+        let uploaded_host_tensor = |name: &str| is_device_host_tensor(name) && selected(name);
         if head {
             for name in [
                 "hyper_connection_mixer.hc_norm.weight",
                 "hyper_connection_mixer.input_mix_weight_down.weight",
                 "hyper_connection_mixer.input_mix_weight_up.weight",
+                "lm_head.weight",
             ] {
-                package
-                    .tensor_metadata_with_host(name, options.host_tensors.as_deref())
-                    .ok_or_else(|| ExecutorError::MissingTensor(name.to_owned()))?;
-            }
-            let packaged_lm_head = package
-                .tensor_metadata_with_host("lm_head.weight", options.host_tensors.as_deref());
-            if options.external_lm_head && packaged_lm_head.is_some() {
-                return Err(ExecutorError::InvalidPackage(
-                    "external_lm_head with a packaged lm_head.weight would upload it twice"
-                        .to_owned(),
-                ));
-            }
-            if !options.external_lm_head && packaged_lm_head.is_none() {
-                return Err(ExecutorError::MissingTensor("lm_head.weight".to_owned()));
-            }
-            if options.mtp_head {
-                for name in ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"] {
-                    package
-                        .tensor_metadata_with_host(name, options.host_tensors.as_deref())
-                        .ok_or_else(|| ExecutorError::MissingTensor(name.to_owned()))?;
+                if !has_tensor(name) {
+                    return Err(ExecutorError::MissingTensor(name.to_owned()));
                 }
             }
         }
@@ -4684,8 +2987,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             _ => None,
         };
-        let qsa_count = layers.iter().filter(|&&layer| is_qsa(layer)).count();
-        let has_gdn = qsa_count < layers.len();
         // A valid opt-in manifest adds selector scratch. Keep a manifest error until
         // after the memory check so footprint-only callers can omit the kernel files.
         let qsa_manifest = (qsa_count > 0).then(|| -> Result<_, ExecutorError> {
@@ -4708,479 +3009,24 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        // Pure Marlin reserves the transient one-projection repack bound;
-        // the hybrid keeps a second full expert copy per layer resident,
-        // so its final (and peak) footprint grows by that copy per layer.
         let marlin_max_block = options.qwen_moe_block_size.max_block_size();
-        if marlin_max_block > 8 && !options.marlin_moe_fast {
-            return Err(ExecutorError::Manifest(
-                "--qwen-moe-block-size 16/32/64/auto/auto64 requires --marlin-moe-fast".to_owned(),
-            ));
-        }
-        if options.qwen_moe_m8_grid4 && !options.marlin_moe_fast {
-            return Err(ExecutorError::Manifest(
-                "--qwen-moe-m8-grid4 requires --marlin-moe-fast".to_owned(),
-            ));
-        }
-        if options.qwen_moe_m32_grid3 && !options.marlin_moe_fast {
-            return Err(ExecutorError::Manifest(
-                "--qwen-moe-m32-grid3 requires --marlin-moe-fast".to_owned(),
-            ));
-        }
-        if let Some(splits) = options.batch_topk_splits_override
-            && !(1..=topk_cuda::MAX_SPLITS as u32).contains(&splits)
-        {
-            return Err(ExecutorError::Manifest(format!(
-                "--batch-topk-splits must be in 1..={}, got {splits}",
-                topk_cuda::MAX_SPLITS
-            )));
-        }
-        if options.qwen_moe_m8_dp {
-            if !options.marlin_moe_fast {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-moe-m8-dp requires --marlin-moe-fast".to_owned(),
-                ));
-            }
-            if options
-                .marlin_moe_fast_config
-                .as_deref()
-                .is_some_and(|cfg| cfg != "auto")
-            {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-moe-m8-dp requires --marlin-moe-fast-config auto".to_owned(),
-                ));
-            }
-        }
-        if options.qwen_moe_w2_dp {
-            if !options.marlin_moe_fast {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-moe-w2-dp requires --marlin-moe-fast".to_owned(),
-                ));
-            }
-            if options
-                .marlin_moe_fast_config
-                .as_deref()
-                .is_some_and(|cfg| cfg != "auto")
-            {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-moe-w2-dp requires --marlin-moe-fast-config auto".to_owned(),
-                ));
-            }
-        }
-        if options.qwen_moe_w2_dp_batch && !options.qwen_moe_w2_dp {
-            return Err(ExecutorError::Manifest(
-                "--qwen-moe-w2-dp-batch requires --qwen-moe-w2-dp".to_owned(),
-            ));
-        }
-        if options.qwen_moe_m32_n256 && marlin_max_block < 32 {
-            return Err(ExecutorError::Manifest(
-                "--qwen-moe-m32-n256 requires --qwen-moe-block-size 32, 64, auto or auto64"
-                    .to_owned(),
-            ));
-        }
-        if options.qwen_moe_fused_swiglu {
-            if !matches!(options.moe_backend, MoeBackend::Marlin) {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-moe-fused-swiglu requires --moe-backend marlin".to_owned(),
-                ));
-            }
-            if !options.marlin_moe_fast {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-moe-fused-swiglu requires --marlin-moe-fast".to_owned(),
-                ));
-            }
-            if options
-                .marlin_moe_fast_config
-                .as_deref()
-                .is_some_and(|cfg| cfg != "auto")
-            {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-moe-fused-swiglu requires --marlin-moe-fast-config auto".to_owned(),
-                ));
-            }
-        }
-        if options.qwen_fast_moe_align && !options.moe_backend.uses_marlin() {
-            return Err(ExecutorError::Manifest(
-                "--qwen-fast-moe-align requires --moe-backend marlin or marlin-hybrid".to_owned(),
-            ));
-        }
-        if options.qwen_fast_moe_align_decode && !options.moe_backend.uses_marlin() {
-            return Err(ExecutorError::Manifest(
-                "--qwen-fast-moe-align-decode requires --moe-backend marlin or marlin-hybrid"
-                    .to_owned(),
-            ));
-        }
-        if options.qwen_fused_router_align {
-            if !options.moe_zero_copy_overlap {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-router-align requires --moe-zero-copy-overlap".to_owned(),
-                ));
-            }
-            if !matches!(options.moe_backend, MoeBackend::Marlin) {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-router-align requires --moe-backend marlin".to_owned(),
-                ));
-            }
-        }
-        if options.qwen_router_align_v2 {
-            if !options.moe_zero_copy_overlap {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-router-align-v2 requires --moe-zero-copy-overlap".to_owned(),
-                ));
-            }
-            if !matches!(options.moe_backend, MoeBackend::Marlin) {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-router-align-v2 requires --moe-backend marlin".to_owned(),
-                ));
-            }
-        }
-        if options.qwen_router_align_v2_batch {
-            if !options.moe_zero_copy_overlap {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-router-align-v2-batch requires --moe-zero-copy-overlap".to_owned(),
-                ));
-            }
-            if !matches!(options.moe_backend, MoeBackend::Marlin) {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-router-align-v2-batch requires --moe-backend marlin".to_owned(),
-                ));
-            }
-        }
-        if options.qwen_moe_reduce_v2_all_m && !options.moe_zero_copy_overlap {
-            return Err(ExecutorError::Manifest(
-                "--qwen-moe-reduce-v2-all-m requires --moe-zero-copy-overlap".to_owned(),
-            ));
-        }
-        if options.qwen_moe_silu_reduce_v2 && !options.moe_zero_copy_overlap {
-            return Err(ExecutorError::Manifest(
-                "--qwen-moe-silu-reduce-v2 requires --moe-zero-copy-overlap".to_owned(),
-            ));
-        }
-        if options.fast_gpu_embed_ple_upload
-            && (!options.moe_zero_copy_overlap || !options.fast_ple_stage)
-        {
-            return Err(ExecutorError::Manifest(
-                "--fast-gpu-embed-ple-upload requires --moe-zero-copy-overlap and --fast-ple-stage"
-                    .to_owned(),
-            ));
-        }
-        if options.ple_decode_cuda && !options.moe_zero_copy_overlap {
-            return Err(ExecutorError::Manifest(
-                "--ple-decode-cuda requires --moe-zero-copy-overlap".to_owned(),
-            ));
-        }
-        if options.ple_prefill_cuda && !options.moe_zero_copy_overlap {
-            return Err(ExecutorError::Manifest(
-                "--ple-prefill-cuda requires --moe-zero-copy-overlap".to_owned(),
-            ));
-        }
-        if options.pp_prefill_lossless_pack && !options.moe_zero_copy_overlap {
-            return Err(ExecutorError::Manifest(
-                "--pp-prefill-lossless-pack requires --moe-zero-copy-overlap".to_owned(),
-            ));
-        }
-        if options.gdn_prefill_chunk_v4
-            && (options.gdn_kernels != GdnKernels::CudaChunk || !options.gdn_prefill_conv_fused)
-        {
-            return Err(ExecutorError::Manifest(
-                "--gdn-prefill-chunk-v4 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
-                    .to_owned(),
-            ));
-        }
-        if options.gdn_prefill_chunk_v5
-            && (options.gdn_kernels != GdnKernels::CudaChunk || !options.gdn_prefill_conv_fused)
-        {
-            return Err(ExecutorError::Manifest(
-                "--gdn-prefill-chunk-v5 requires --gdn-kernels cuda-chunk and --gdn-prefill-conv-fused"
-                    .to_owned(),
-            ));
-        }
-        if options.qwen_moe_dp_v2 && (!options.marlin_moe_fast || !options.qwen_moe_fused_swiglu) {
-            return Err(ExecutorError::Manifest(
-                "--qwen-moe-dp-v2 requires --marlin-moe-fast and --qwen-moe-fused-swiglu"
-                    .to_owned(),
-            ));
-        }
-        if options.qwen_skip_prefill_final_hc && !options.qwen_prefill_last_logits {
-            return Err(ExecutorError::Manifest(
-                "--qwen-skip-prefill-final-hc requires --qwen-prefill-last-logits".to_owned(),
-            ));
-        }
-        if options.qwen_shared_mlp_overlap {
-            if !options.moe_zero_copy_overlap {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-shared-mlp-overlap requires --moe-zero-copy-overlap".to_owned(),
-                ));
-            }
-            if options.small_gemm == SmallGemm::Triton {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-shared-mlp-overlap conflicts with --small-gemm triton".to_owned(),
-                ));
-            }
-        }
-        if !(1..=HC_CUDA_MAX_M as usize).contains(&options.qwen_hc_cuda_max_m) {
-            return Err(ExecutorError::Manifest(format!(
-                "--qwen-hc-cuda-max-m must be in 1..={HC_CUDA_MAX_M}, got {}",
-                options.qwen_hc_cuda_max_m
-            )));
-        }
-        if options.qwen_hc_cuda_max_m > HC_CUDA_DEFAULT_MAX_M
-            && (!options.qwen_hc_cuda.uses_w8a16() || !options.qwen_hc_cuda_v5)
-        {
-            return Err(ExecutorError::Manifest(format!(
-                "--qwen-hc-cuda-max-m > {HC_CUDA_DEFAULT_MAX_M} requires --qwen-hc-cuda w8a16 and --qwen-hc-cuda-v5"
-            )));
-        }
-        if !options.qwen_hc_cuda.is_enabled() && options.qwen_hc_cuda_kernels.is_some() {
-            return Err(ExecutorError::Manifest(
-                "--qwen-hc-cuda-kernels requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
-            ));
-        }
-        if options.qwen_hc_up_repacked && !options.qwen_hc_cuda.uses_w8a16() {
-            return Err(ExecutorError::Manifest(
-                "--qwen-hc-up-repacked requires --qwen-hc-cuda w8a16".to_owned(),
-            ));
-        }
-        if options.qwen_hc_cuda_v5 && !options.qwen_hc_cuda.uses_w8a16() {
-            return Err(ExecutorError::Manifest(
-                "--qwen-hc-cuda-v5 requires --qwen-hc-cuda w8a16".to_owned(),
-            ));
-        }
-        if options.qwen_hc_down_epilogue_cuda && !options.qwen_hc_cuda.is_enabled() {
-            return Err(ExecutorError::Manifest(
-                "--qwen-hc-down-epilogue-cuda requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
-            ));
-        }
-        if options.qwen_hc_combine_160 && !options.qwen_hc_cuda.is_enabled() {
-            return Err(ExecutorError::Manifest(
-                "--qwen-hc-combine-160 requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
-            ));
-        }
-        if options.qwen_hc_down_n24_sk5
-            && (!options.qwen_hc_cuda.uses_w8a16() || !options.qwen_hc_cuda_v5)
-        {
-            return Err(ExecutorError::Manifest(
-                "--qwen-hc-down-n24-sk5 requires --qwen-hc-cuda w8a16 and --qwen-hc-cuda-v5"
-                    .to_owned(),
-            ));
-        }
-        if options.qwen_hc_gated_mix_cuda && !options.qwen_hc_cuda.is_enabled() {
-            return Err(ExecutorError::Manifest(
-                "--qwen-hc-gated-mix-cuda requires --qwen-hc-cuda bf16 or w8a16".to_owned(),
-            ));
-        }
-        if options.qwen_hc_cuda.is_enabled() {
-            if options.hc_kernels != HcKernels::FusedExact {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-hc-cuda requires --hc-kernels fused-exact".to_owned(),
-                ));
-            }
-            if options.int8_projections.contains(&Int8ProjectionFamily::Hc) {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-hc-cuda conflicts with --int8-projections hc".to_owned(),
-                ));
-            }
-        }
-        if !options.qwen_fused_mlp_tc
-            && !options.qwen_fused_shared_down
-            && !options.qwen_small_bf16_tc
-            && options.small_gemm_cuda_kernels.is_some()
-        {
-            return Err(ExecutorError::Manifest(
-                "--small-gemm-cuda-kernels requires --qwen-fused-mlp-tc, --qwen-fused-shared-down, or --qwen-small-bf16-tc"
-                    .to_owned(),
-            ));
-        }
-        if options.qwen_fused_mlp_tc {
-            if options.small_gemm != SmallGemm::Fused {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-mlp-tc requires --small-gemm fused".to_owned(),
-                ));
-            }
-            if matches!(options.gemm, GemmBackend::Triton) {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-mlp-tc requires --gemm cublas".to_owned(),
-                ));
-            }
-            if options.qwen_shared_mlp_overlap {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-mlp-tc conflicts with --qwen-shared-mlp-overlap".to_owned(),
-                ));
-            }
-            if options.gemm_triton_families.contains(&GemmFamily::Router)
-                || options
-                    .gemm_triton_families
-                    .contains(&GemmFamily::SharedExpert)
-            {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-mlp-tc conflicts with --gemm-triton-ops router/shared".to_owned(),
-                ));
-            }
-        }
-        options
-            .validate_int4_projections()
-            .map_err(ExecutorError::Manifest)?;
-        if options.qwen_fused_shared_down {
-            if matches!(options.gemm, GemmBackend::Triton) {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-shared-down requires --gemm cublas".to_owned(),
-                ));
-            }
-            if options.shared_int8 {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-shared-down conflicts with --shared-int8".to_owned(),
-                ));
-            }
-            if options
+        if options.shared_int8
+            && options
                 .int8_projections
                 .contains(&Int8ProjectionFamily::Shared)
-            {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-shared-down conflicts with --int8-projections shared".to_owned(),
-                ));
-            }
-            if options
-                .gemm_triton_families
-                .contains(&GemmFamily::SharedExpert)
-            {
-                return Err(ExecutorError::Manifest(
-                    "--qwen-fused-shared-down conflicts with --gemm-triton-ops shared".to_owned(),
-                ));
-            }
-        }
-        if options.qwen_fused_shared_down_n16 && !options.qwen_fused_shared_down {
-            return Err(ExecutorError::Manifest(
-                "--qwen-fused-shared-down-n16 requires --qwen-fused-shared-down".to_owned(),
-            ));
-        }
-        if options.qwen_small_bf16_tc && matches!(options.gemm, GemmBackend::Triton) {
-            return Err(ExecutorError::Manifest(
-                "--qwen-small-bf16-tc requires --gemm cublas".to_owned(),
-            ));
-        }
-        if options.small_gemm_prepack_b
-            && !options.qwen_fused_mlp_tc
-            && !options.qwen_fused_shared_down
         {
             return Err(ExecutorError::Manifest(
-                "--small-gemm-prepack-b requires --qwen-fused-mlp-tc or --qwen-fused-shared-down"
-                    .to_owned(),
+                "--int8-projections shared conflicts with --shared-int8".to_owned(),
             ));
         }
-        if !options.int8_projections.is_empty() {
-            if !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
-                return Err(ExecutorError::Manifest(
-                    "--int8-projections requires --w8a16-backend marlin".to_owned(),
-                ));
-            }
-            if options.shared_int8
-                && options
-                    .int8_projections
-                    .contains(&Int8ProjectionFamily::Shared)
-            {
-                return Err(ExecutorError::Manifest(
-                    "--int8-projections shared conflicts with --shared-int8".to_owned(),
-                ));
-            }
-            for &family in &options.int8_projections {
-                if options.gemm_triton_families.contains(&family.gemm_family()) {
-                    return Err(ExecutorError::Manifest(format!(
-                        "--int8-projections {} conflicts with --gemm-triton-ops on the same family",
-                        family.as_str()
-                    )));
-                }
+        for &family in &options.int8_projections {
+            if options.gemm_triton_families.contains(&family.gemm_family()) {
+                return Err(ExecutorError::Manifest(format!(
+                    "--int8-projections {} conflicts with --gemm-triton-ops on the same family",
+                    family.as_str()
+                )));
             }
         }
-        if options.marlin_dense_fast_decode
-            && !matches!(options.w8a16_backend, W8a16Backend::Marlin)
-        {
-            return Err(ExecutorError::Manifest(
-                "--marlin-dense-fast-decode requires --w8a16-backend marlin".to_owned(),
-            ));
-        }
-        if options.marlin_dense_n32_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin)
-        {
-            return Err(ExecutorError::Manifest(
-                "--marlin-dense-n32-decode requires --w8a16-backend marlin".to_owned(),
-            ));
-        }
-        if options.marlin_dense_sk4_decode && !matches!(options.w8a16_backend, W8a16Backend::Marlin)
-        {
-            return Err(ExecutorError::Manifest(
-                "--marlin-dense-sk4-decode requires --w8a16-backend marlin".to_owned(),
-            ));
-        }
-        if options.marlin_dense_batch_decode
-            && !matches!(options.w8a16_backend, W8a16Backend::Marlin)
-        {
-            return Err(ExecutorError::Manifest(
-                "--marlin-dense-batch-decode requires --w8a16-backend marlin".to_owned(),
-            ));
-        }
-        if options.marlin_dense_dequant_cublas {
-            if !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
-                return Err(ExecutorError::Manifest(
-                    "--marlin-dense-dequant-cublas requires --w8a16-backend marlin".to_owned(),
-                ));
-            }
-            if matches!(options.gemm, GemmBackend::Triton) {
-                return Err(ExecutorError::Manifest(
-                    "--marlin-dense-dequant-cublas requires --gemm cublas".to_owned(),
-                ));
-            }
-        }
-        if !options.marlin_dense_fast_decode && options.marlin_dense_decode_config.is_some() {
-            return Err(ExecutorError::Manifest(
-                "--marlin-dense-decode-config requires --marlin-dense-fast-decode".to_owned(),
-            ));
-        }
-        if let Some(config) = options.marlin_dense_decode_config.as_deref() {
-            marlin_dense::validate_decode_config(config).map_err(ExecutorError::Manifest)?;
-        }
-        if options.int8_projections_replace {
-            if options.int8_projections.is_empty() {
-                return Err(ExecutorError::Manifest(
-                    "--int8-projections-replace requires --int8-projections".to_owned(),
-                ));
-            }
-            if options.marlin_dense_tiles != MarlinDenseTiles::Wide {
-                return Err(ExecutorError::Manifest(
-                    "--int8-projections-replace requires --marlin-dense-tiles wide".to_owned(),
-                ));
-            }
-        }
-        let mtp_fc_w8a16 = options.mtp_head && options.mtp_fc_w8a16;
-        if mtp_fc_w8a16 && !matches!(options.w8a16_backend, W8a16Backend::Marlin) {
-            return Err(ExecutorError::Manifest(
-                "--mtp-fc-w8a16 requires --w8a16-backend marlin".to_owned(),
-            ));
-        }
-        let mtp_fc_overlap = options.mtp_head && options.mtp_fc_overlap;
-        if mtp_fc_overlap {
-            if !mtp_fc_w8a16 {
-                return Err(ExecutorError::Manifest(
-                    "--mtp-fc-overlap requires --mtp-fc-w8a16".to_owned(),
-                ));
-            }
-            if !options.moe_zero_copy_overlap {
-                return Err(ExecutorError::Manifest(
-                    "--mtp-fc-overlap requires --moe-zero-copy-overlap".to_owned(),
-                ));
-            }
-        }
-        let mtp_fc_plan: Vec<(String, usize, usize)> = if mtp_fc_w8a16 {
-            ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"]
-                .into_iter()
-                .filter(|name| {
-                    package
-                        .tensor_metadata_with_host(name, options.host_tensors.as_deref())
-                        .is_some()
-                })
-                .map(|name| (name.to_owned(), model.hidden_size, model.hidden_size))
-                .collect()
-        } else {
-            Vec::new()
-        };
         let mut projection_plan = Vec::new();
         for (format, families, replace) in [
             (
@@ -5194,15 +3040,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.int4_projections_replace,
             ),
         ] {
-            if options.mtp_head && format == DenseFormat::W4a16 {
-                continue;
-            }
-            let weights = int8_projection_plan(model, &layers, head, families, |name| {
-                !(options.mtp_head && name == "lm_head.weight")
-                    && package
-                        .tensor_metadata_with_host(name, options.host_tensors.as_deref())
-                        .is_some()
-            });
+            let weights = int8_projection_plan(model, &layers, head, families, has_tensor);
             projection_plan.extend(weights.into_iter().map(|(weight, n, k)| PackedProjection {
                 weight,
                 n,
@@ -5217,11 +3055,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &layers,
                 head,
                 &[Int8ProjectionFamily::Hc],
-                |name| {
-                    package
-                        .tensor_metadata_with_host(name, options.host_tensors.as_deref())
-                        .is_some()
-                },
+                has_tensor,
             )
         } else {
             Vec::new()
@@ -5236,8 +3070,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             && projection_plan
                 .iter()
                 .any(|p| p.replace && p.weight == "lm_head.weight");
-        let deferred_replaced_lm_head_bytes =
-            defer_lm_head.then_some(model.vocab_size * model.hidden_size * 2);
         let int8_padded_rows = projection_plan
             .iter()
             .filter(|p| marlin_dense::padded_n(p.n) != p.n)
@@ -5250,14 +3082,18 @@ impl<'ctx> Layer0Executor<'ctx> {
             })
             .max()
             .unwrap_or(0);
-        let marlin_dir = options.marlin_kernels.clone().unwrap_or_else(|| {
-            kernels_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("marlin_moe")
-        });
+        let pack_dir = |option: &Option<PathBuf>, name: &str| {
+            option.clone().unwrap_or_else(|| {
+                let parent = kernels_dir.parent().unwrap_or_else(|| Path::new("."));
+                parent.join(name)
+            })
+        };
+        let marlin_dir = pack_dir(&options.marlin_kernels, "marlin_moe");
         let marlin_dual_global_scale = options.moe_backend.uses_marlin()
             && marlin::MarlinBackend::peek_dual_w13_global_scale(&marlin_dir);
+        // Pure Marlin reserves the transient one-projection repack bound;
+        // the hybrid keeps a second full expert copy per layer resident,
+        // so its final (and peak) footprint grows by that copy per layer.
         let (marlin_repack, offload_post_replace_bytes, marlin_offload_repack_transient) =
             match options.moe_backend {
                 MoeBackend::Marlin if has_offloaded_layers => {
@@ -5323,61 +3159,39 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Triton-layout originals are dropped immediately after each layer's repack,
         // so only one layer's repacked copy is transient peak overhead (`+25 MiB`)
         // instead of holding all 30 GDN duplicates (`+755 MiB`) resident.
-        let w4_draft = options.mtp_head && options.draft_head == DraftHead::W4a16;
         let marlin_w8 = options.w8a16_backend == W8a16Backend::Marlin;
         let drop_triton_qkvz = marlin_w8 && options.w8a16_tuning.is_none();
-        let marlin_dense_sms = if marlin_w8 || w4_draft {
+        let marlin_dense_sms = if marlin_w8 {
             Some(ctx.multi_processor_count()?)
         } else {
             None
         };
         let (marlin_dense_repack, marlin_dense_repack_transient) = if marlin_w8 {
-            let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
             let qkvz_n = model.gdn_qkvz_width();
             let per_layer_repacked = marlin_dense::repacked_bytes(qkvz_n, model.hidden_size);
             let per_layer_packed_tmp = marlin_dense::padded_n(qkvz_n) * model.hidden_size;
             let per_layer_triton = qkvz_n * (model.hidden_size + 4);
-            let (mut resident_bytes, transient_bytes) = if drop_triton_qkvz {
+            if drop_triton_qkvz {
                 (
-                    gdn_layers * per_layer_repacked.saturating_sub(per_layer_triton),
-                    if gdn_layers > 0 {
+                    gdn_count * per_layer_repacked.saturating_sub(per_layer_triton),
+                    if has_gdn {
                         per_layer_repacked + per_layer_packed_tmp
                     } else {
                         0
                     },
                 )
             } else {
-                (gdn_layers * per_layer_repacked, 0)
-            };
-            if options.mtp_head && options.draft_head == DraftHead::W8a16 {
-                let rows = match &options.draft_vocab {
-                    Some(vocab) => vocab.len(),
-                    None => model.vocab_size,
-                };
-                if rows == marlin_dense::padded_n(rows) {
-                    resident_bytes += marlin_dense::repacked_bytes(rows, model.hidden_size);
-                }
+                (gdn_count * per_layer_repacked, 0)
             }
-            (resident_bytes, transient_bytes)
         } else {
             (0, 0)
         };
         let (projection_peak, projection_added, projection_dropped) =
             projection_memory(&projection_plan, defer_lm_head);
-        let qkvz_bf16 = options
-            .qkvz_bf16
-            .unwrap_or_else(|| std::env::var_os("SM80_QKVZ_BF16").is_some());
+        let qkvz_bf16 = std::env::var_os("SM80_QKVZ_BF16").is_some();
         let mut cache_plan = Vec::new();
-        let budget = options
-            .prefill_dequant_cache_mib
-            .saturating_mul(1 << 20)
-            .saturating_sub(already_cached_bytes);
+        let budget = options.prefill_dequant_cache_mib.saturating_mul(1 << 20);
         let mut cache_bytes = 0;
-        if options.prefill_dequant_cache_mib > 0 && !options.marlin_dense_dequant_cublas {
-            return Err(ExecutorError::Manifest(
-                "--prefill-dequant-cache-mib requires --marlin-dense-dequant-cublas".into(),
-            ));
-        }
         if budget > 0 && flat >= marlin_dense::DEQUANT_CUBLAS_MIN_M as usize {
             let mut consider =
                 |names: (String, String), n: usize, k: usize, format: DenseFormat| {
@@ -5390,38 +3204,30 @@ impl<'ctx> Layer0Executor<'ctx> {
                         cache_bytes += bytes;
                     }
                 };
-            for projection in &projection_plan {
-                if projection.replace
-                    && projection.format == DenseFormat::W4a16
-                    && matches!(
-                        int8_projection_shape_for(model, &projection.weight),
-                        Some((
-                            Int8ProjectionFamily::GdnOut | Int8ProjectionFamily::Qsa,
-                            _,
-                            _
-                        ))
-                    )
-                {
-                    consider(
-                        projection.names(),
-                        projection.n,
-                        projection.k,
-                        projection.format,
-                    );
-                }
+            let replaced_projections = |format| {
+                projection_plan.iter().filter(move |p| {
+                    let shape = int8_projection_shape_for(model, &p.weight);
+                    p.replace
+                        && p.format == format
+                        && matches!(
+                            shape,
+                            Some((
+                                Int8ProjectionFamily::GdnOut | Int8ProjectionFamily::Qsa,
+                                _,
+                                _
+                            ))
+                        )
+                })
+            };
+            for p in replaced_projections(DenseFormat::W4a16) {
+                consider(p.names(), p.n, p.k, p.format);
             }
             for &layer in &layers {
                 if !is_qsa(layer) && !qkvz_bf16 {
                     let stem = format!("layers.{layer}.linear_attn.in_proj_qkvz");
-                    if package
-                        .tensor_metadata_with_host(
-                            &format!("{stem}.sm80_w8a16_q"),
-                            options.host_tensors.as_deref(),
-                        )
-                        .is_some()
-                    {
+                    if has_tensor(&format!("{stem}.sm80_w8a16_q")) {
                         consider(
-                            w8a16_copy_names(&stem),
+                            copy_names(&stem, "sm80_w8a16"),
                             model.gdn_qkvz_width(),
                             model.hidden_size,
                             DenseFormat::W8a16,
@@ -5429,32 +3235,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     }
                 }
             }
-            for projection in &projection_plan {
-                if projection.replace
-                    && projection.format == DenseFormat::W8a16
-                    && matches!(
-                        int8_projection_shape_for(model, &projection.weight),
-                        Some((
-                            Int8ProjectionFamily::GdnOut | Int8ProjectionFamily::Qsa,
-                            _,
-                            _
-                        ))
-                    )
-                {
-                    consider(
-                        projection.names(),
-                        projection.n,
-                        projection.k,
-                        projection.format,
-                    );
-                }
+            for p in replaced_projections(DenseFormat::W8a16) {
+                consider(p.names(), p.n, p.k, p.format);
             }
         }
         let marlin_dense_dequant_elems =
             if options.marlin_dense_dequant_cublas && marlin_dense_sms.is_some() {
                 let mut max_elems = 0usize;
-                let gdn_layers = layers.iter().filter(|&&layer| !is_qsa(layer)).count();
-                if gdn_layers > 0 {
+                if has_gdn {
                     let elems = marlin_dense::padded_n(model.gdn_qkvz_width())
                         .saturating_mul(model.hidden_size);
                     if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
@@ -5473,46 +3261,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                         max_elems = max_elems.max(elems);
                     }
                 }
-                for (_, n, k) in &mtp_fc_plan {
-                    let elems = marlin_dense::padded_n(*n).saturating_mul(*k);
-                    if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
-                        max_elems = max_elems.max(elems);
-                    }
-                }
-                if options.mtp_head && options.draft_head == DraftHead::W8a16 {
-                    let rows = match &options.draft_vocab {
-                        Some(vocab) => vocab.len(),
-                        None => model.vocab_size,
-                    };
-                    if rows == marlin_dense::padded_n(rows) {
-                        let elems = rows.saturating_mul(model.hidden_size);
-                        if elems <= marlin_dense::DEQUANT_CUBLAS_MAX_ELEMS {
-                            max_elems = max_elems.max(elems);
-                        }
-                    }
-                }
                 max_elems
             } else {
                 0
             };
-        let marlin_dense_dequant_alloc_elems = if shared_marlin_dequant
-            .as_ref()
-            .and_then(|shared| shared.buffer.as_ref())
-            .is_some_and(|buf| buf.len() >= marlin_dense_dequant_elems)
-        {
-            0
-        } else {
-            marlin_dense_dequant_elems
-        };
         let marlin_dense_scratch = marlin_dense_sms
             .map(|sms| {
                 marlin_dense::MarlinDenseBackend::device_bytes_with_p1(
                     sms,
                     options.marlin_dense_tiles,
                     options.marlin_dense_fast_decode,
-                    mtp_fc_overlap,
                     options.marlin_dense_dequant_cublas,
-                    marlin_dense_dequant_alloc_elems,
+                    marlin_dense_dequant_elems,
                 )
             })
             .unwrap_or(0);
@@ -5522,16 +3282,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             &options.gemm_triton_families,
             options.qwen_shared_mlp_overlap,
         );
-        if small_gemm_fused
-            && options
-                .int8_projections
-                .contains(&Int8ProjectionFamily::Shared)
-        {
-            return Err(ExecutorError::InvalidPackage(
-                "--int8-projections shared conflicts with --small-gemm fused (shared gate_up_proj is concatenated into the fused MLP weight)"
-                    .to_owned(),
-            ));
-        }
         let splitk_partials_elems =
             if !options.qwen_slim_scratch || !options.moe_backend.uses_marlin() {
                 model.moe_splits() * flat * model.top_k * model.hidden_size
@@ -5563,20 +3313,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
                 elems
             };
-        let head_vocab_rows = if options.mtp_head
-            && options.draft_head != DraftHead::Bf16
-            && let Some(vocab) = &options.draft_vocab
-        {
-            vocab.len()
-        } else {
-            model.vocab_size
-        };
         let scratch_cfg = ScratchConfig {
             model,
             layers: layers.len(),
             final_head: head,
-            head_vocab_rows,
-            diagnostics: options.tensor_diagnostics,
             fused_gdn: has_gdn
                 && matches!(
                     options.gdn_kernels,
@@ -5590,8 +3330,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             gdn_chunk_v5: has_gdn
                 && options.gdn_kernels == GdnKernels::CudaChunk
                 && options.gdn_prefill_chunk_v5,
-            #[cfg(test)]
-            gdn_fused_norm: false,
             small_gemm_fused,
             flat,
             decode_slot_stride,
@@ -5599,47 +3337,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             slim: options.qwen_slim_scratch,
             splitk_partials_elems,
             prefill_last_logits_compact: options.qwen_prefill_last_logits
-                && !options.head_margins
                 && !options.head_topk_check,
             int8_padded_rows,
-            peer_recv_staging: options.pp_prefill_async_dma
-                && options.final_head
-                && !options.mtp_head,
-            mtp_embed_staging: options.pp_prefill_async_dma && options.mtp_head,
         };
-        let tree_enabled = false;
         let qsa_cache_bytes = if qsa_count == 0 {
             0
         } else if options.qwen_slim_scratch {
-            qsa_count
-                * QsaCaches::slot_bytes_with_tree(
-                    slots,
-                    max_context,
-                    decode_slot_stride,
-                    tree_enabled,
-                )
-                + if shared_qsa_step.is_some() {
-                    0
-                } else {
-                    QsaCaches::step_scratch_bytes(model, max_context, flat)
-                }
+            qsa_count * QsaCaches::slot_bytes(slots, max_context, decode_slot_stride)
+                + QsaCaches::step_scratch_bytes(model, max_context, flat)
         } else {
-            qsa_count
-                * QsaCaches::device_bytes_with_tree(
-                    model,
-                    slots,
-                    max_context,
-                    decode_slot_stride,
-                    flat,
-                    tree_enabled,
-                )
-        };
-        let draft_head_bytes = if options.mtp_head {
-            options
-                .draft_head
-                .device_bytes_for(model, options.draft_vocab.as_deref())
-        } else {
-            0
+            qsa_count * QsaCaches::device_bytes(model, slots, max_context, decode_slot_stride, flat)
         };
         let raw_weights_bytes = package
             .manifest()
@@ -5660,14 +3367,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .device_tensors
                 .iter()
                 .filter(|descriptor| bulk_upload_selected(&descriptor.name))
-                .map(|descriptor| {
-                    descriptor.zero_tail_bytes as usize
-                        + descriptor
-                            .ranges
-                            .iter()
-                            .map(|range| range.byte_length as usize)
-                            .sum::<usize>()
-                })
+                .map(|descriptor| device_tensor_bytes(descriptor) as usize)
                 .sum::<usize>()
             + marlin_repack
             + marlin_dense_repack
@@ -5695,8 +3395,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     })
             } else {
                 0
-            }
-            + draft_head_bytes;
+            };
         let repack_hc_up = options.qwen_hc_up_repacked || options.qwen_hc_cuda_v5;
         let hc_up_repack_transient = if repack_hc_up
             && hc_w8a16_plan
@@ -5707,78 +3406,40 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             0
         };
-        let mtp_fc_repack = if mtp_fc_plan.is_empty() {
-            0
-        } else {
-            int8_projection_replace_peak_overhead(&mtp_fc_plan, false)
-        };
-        let mtp_fc_resident = int8_projection_resident_bytes(&mtp_fc_plan);
-        let mtp_fc_replaced_bf16 = int8_projection_replaced_bf16_bytes(&mtp_fc_plan);
-        let resident_weights_bytes = (raw_weights_bytes + projection_added + mtp_fc_resident)
-            .saturating_sub(projection_dropped + mtp_fc_replaced_bf16);
-        let draft_staging = if w4_draft {
-            DenseFormat::W4a16.packed_bytes(head_vocab_rows, model.hidden_size)
-        } else {
-            0
-        };
-        options
-            .validate_qsa_score_options()
-            .map_err(ExecutorError::Manifest)?;
+        let resident_weights_bytes =
+            (raw_weights_bytes + projection_added).saturating_sub(projection_dropped);
         // Peak weights across the three sequential load phases:
         // 1. Offloaded MoE repack: raw layer `tmp_tensors` (~staging_bytes) + `w13_out`.
         // 2. Dense repack / projection replacement (before offload staging + LRU cache allocate).
-        // 3. Post-replace resident weights (including offload staging + LRU cache) + draft head.
-        let before_draft = raw_weights_bytes - if w4_draft { draft_head_bytes } else { 0 };
-        let base_before_offload = before_draft.saturating_sub(offload_post_replace_bytes);
+        // 3. Post-replace resident weights (including offload staging + LRU cache).
+        let base_before_offload = raw_weights_bytes.saturating_sub(offload_post_replace_bytes);
         let peak_moe_offload_repack = base_before_offload + marlin_offload_repack_transient;
         let peak_dense_replace = base_before_offload
             + projection_peak
             + marlin_dense_repack_transient
-            + hc_up_repack_transient
-            + mtp_fc_repack;
+            + hc_up_repack_transient;
         let peak_weights_bytes = peak_moe_offload_repack
             .max(peak_dense_replace)
-            .max(resident_weights_bytes + draft_staging);
-        if options.qsa_cuda_select_split && !options.qsa_cuda_select {
-            return Err(ExecutorError::Manifest(
-                "--qsa-cuda-select-split requires --qsa-cuda-select".to_owned(),
-            ));
-        }
-        if options.qsa_scores_cuda_decode && !options.qsa_scores_cuda {
-            return Err(ExecutorError::Manifest(
-                "--qsa-scores-cuda-decode requires --qsa-scores-cuda".to_owned(),
-            ));
-        }
-        if options.qsa_scores_prefill_m32 && !options.qsa_scores_cuda {
-            return Err(ExecutorError::Manifest(
-                "--qsa-scores-prefill-m32 requires --qsa-scores-cuda".to_owned(),
-            ));
-        }
-        if options.qsa_decode_splits_v2 && !options.qsa_decode_cuda {
-            return Err(ExecutorError::Manifest(
-                "--qsa-decode-splits-v2 requires --qsa-decode-cuda".to_owned(),
-            ));
-        }
+            .max(resident_weights_bytes);
+        let qsa_split_max_rows = if options.qsa_scores_fused_hist {
+            qsa_cuda::MAX_SPLIT_ROWS
+        } else if options.qsa_cuda_select_split {
+            qsa_cuda::LEGACY_MAX_SPLIT_ROWS
+        } else {
+            0
+        };
         let footprint = DeviceFootprint {
             weights: resident_weights_bytes + cache_bytes,
-            gdn_state: (layers.len() - qsa_count)
+            gdn_state: gdn_count
                 * StatePools::device_bytes(
                     model,
                     slots,
                     decode_slot_stride,
                     recurrent_slot_stride,
-                    recurrent_extra_shared,
                     gdn_delta_replay,
                 ),
             qsa_cache: qsa_cache_bytes,
             qsa_scratch: if qsa_count > 0 {
-                let qsa_split_max_rows = if options.qsa_scores_fused_hist {
-                    qsa_cuda::MAX_SPLIT_ROWS
-                } else if options.qsa_cuda_select_split {
-                    qsa_cuda::LEGACY_MAX_SPLIT_ROWS
-                } else {
-                    0
-                };
                 QsaScratch::device_bytes(
                     model,
                     max_context,
@@ -5795,14 +3456,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 0
             } else {
                 PleState::device_bytes(model, slots, decode_slot_stride, flat)
-                    + if options.fast_packed_lookahead
-                        && embedding.is_some()
-                        && !options.fast_gpu_embed_ple_upload
-                    {
-                        size_of::<[u16; 256]>()
-                    } else {
-                        0
-                    }
             },
             step_scratch: Scratch::device_bytes(scratch_cfg)
                 + marlin_scratch
@@ -5817,11 +3470,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     0
                 },
-            layer_inputs: if options.layer_inputs {
-                LayerInputs::device_bytes(model, layers.len(), flat)
-            } else {
-                0
-            },
             cublas_workspace: if matches!(options.gemm, GemmBackend::Triton) {
                 0
             } else if options.moe_zero_copy_overlap {
@@ -5831,22 +3479,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             },
             reserve: DEVICE_RESERVE_BYTES,
         };
-        let slot_pool_bytes = (layers.len() - qsa_count)
+        let slot_pool_bytes = gdn_count
             * StatePools::slot_bytes(
                 model,
                 slots,
                 decode_slot_stride,
                 recurrent_slot_stride,
-                recurrent_extra_shared,
                 gdn_delta_replay,
             )
-            + qsa_count
-                * QsaCaches::slot_bytes_with_tree(
-                    slots,
-                    max_context,
-                    decode_slot_stride,
-                    tree_enabled,
-                )
+            + qsa_count * QsaCaches::slot_bytes(slots, max_context, decode_slot_stride)
             + if ple_layers.is_empty() {
                 0
             } else {
@@ -5877,13 +3518,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         for &layer in &layers {
             if is_qsa(layer) {
                 let shared = if options.qwen_slim_scratch {
-                    shared_qsa_step
-                        .as_ref()
-                        .map(SharedQsaStepScratch::step_buffers)
-                        .or_else(|| {
-                            first_qsa_index
-                                .and_then(|idx| states[idx].qsa().map(QsaCaches::step_buffers))
-                        })
+                    first_qsa_index.and_then(|idx| states[idx].qsa().map(QsaCaches::step_buffers))
                 } else {
                     None
                 };
@@ -5894,7 +3529,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                     max_context,
                     decode_slot_stride,
                     flat,
-                    tree_enabled,
                     shared,
                 )?;
                 if first_qsa_index.is_none() {
@@ -5908,19 +3542,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     slots,
                     decode_slot_stride,
                     recurrent_slot_stride,
-                    recurrent_extra_shared,
                     gdn_delta_replay,
                 )?));
             }
         }
         let qsa = if states.iter().any(|pool| pool.qsa().is_some()) {
-            let qsa_split_max_rows = if options.qsa_scores_fused_hist {
-                qsa_cuda::MAX_SPLIT_ROWS
-            } else if options.qsa_cuda_select_split {
-                qsa_cuda::LEGACY_MAX_SPLIT_ROWS
-            } else {
-                0
-            };
             Some(QsaScratch::new(
                 ctx,
                 &stream,
@@ -5974,34 +3600,21 @@ impl<'ctx> Layer0Executor<'ctx> {
         let upload_started = Instant::now();
         let single_pass_inline = matches!(package, LoadPackage::SinglePass(_));
         let (inline_total, inline_largest) = if single_pass_inline {
-            package
-                .manifest()
-                .tensors
-                .iter()
-                .filter(|descriptor| bulk_upload_selected(&descriptor.name))
-                .fold((0_u64, 0_u64), |(total, largest), descriptor| {
-                    (
-                        total + descriptor.byte_length,
-                        largest.max(descriptor.byte_length),
-                    )
-                })
+            let inline = package.manifest().tensors.iter();
+            total_and_largest(
+                inline
+                    .filter(|descriptor| bulk_upload_selected(&descriptor.name))
+                    .map(|descriptor| descriptor.byte_length),
+            )
         } else {
             (0, 0)
         };
-        let (device_total, device_largest) = package
-            .manifest()
-            .device_tensors
-            .iter()
-            .filter(|descriptor| bulk_upload_selected(&descriptor.name))
-            .fold((0_u64, 0_u64), |(total, largest), descriptor| {
-                let bytes = descriptor.zero_tail_bytes
-                    + descriptor
-                        .ranges
-                        .iter()
-                        .map(|range| range.byte_length)
-                        .sum::<u64>();
-                (total + bytes, largest.max(bytes))
-            });
+        let device_tensors = package.manifest().device_tensors.iter();
+        let (device_total, device_largest) = total_and_largest(
+            device_tensors
+                .filter(|descriptor| bulk_upload_selected(&descriptor.name))
+                .map(device_tensor_bytes),
+        );
         let staging_cap = if options.fast_startup_single_pass {
             FAST_STARTUP_STAGED_BYTES
         } else {
@@ -6025,6 +3638,27 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut inline_mismatch: Option<usize> = None;
         let upload_result: Result<(), ExecutorError> = (|| {
             if let LoadPackage::SinglePass(ref structural) = package {
+                let capacity = device_uploader.staging_capacity();
+                // False when a tensor of the batch does not match its hash.
+                let mut enqueue = |batch| -> Result<bool, ExecutorError> {
+                    match device_uploader.enqueue_inline_group(
+                        ctx,
+                        &stream,
+                        batch,
+                        &mut tensors,
+                        &mut verified_inline,
+                    ) {
+                        Ok(times) => {
+                            timing.add_upload(times);
+                            Ok(true)
+                        }
+                        Err(InlineUploadError::HashMismatch(idx)) => {
+                            inline_mismatch = Some(idx);
+                            Ok(false)
+                        }
+                        Err(InlineUploadError::Executor(err)) => Err(err),
+                    }
+                };
                 let mut pending_inline_bytes = 0usize;
                 let mut pending_inline = Vec::new();
                 for (inline_idx, descriptor) in structural.manifest().tensors.iter().enumerate() {
@@ -6032,75 +3666,33 @@ impl<'ctx> Layer0Executor<'ctx> {
                         continue;
                     }
                     let byte_length = descriptor.byte_length as usize;
-                    if !pending_inline.is_empty()
-                        && pending_inline_bytes + byte_length > device_uploader.staging_capacity()
-                    {
-                        let batch = std::mem::take(&mut pending_inline);
-                        match device_uploader.enqueue_inline_group(
-                            ctx,
-                            &stream,
-                            batch,
-                            &mut tensors,
-                            &mut verified_inline,
-                        ) {
-                            Ok((staged, hashed, uploaded)) => {
-                                timing.pinned_staging_seconds += staged.as_secs_f64();
-                                timing.device_range_hash_seconds += hashed.as_secs_f64();
-                                timing.h2d_upload_seconds += uploaded.as_secs_f64();
-                                pending_inline_bytes = 0;
-                            }
-                            Err(InlineUploadError::HashMismatch(idx)) => {
-                                inline_mismatch = Some(idx);
-                                return Ok(());
-                            }
-                            Err(InlineUploadError::Executor(err)) => return Err(err),
+                    if !pending_inline.is_empty() && pending_inline_bytes + byte_length > capacity {
+                        if !enqueue(std::mem::take(&mut pending_inline))? {
+                            return Ok(());
                         }
+                        pending_inline_bytes = 0;
                     }
                     let (desc, bytes) = structural.inline_tensor_by_index(inline_idx);
                     pending_inline.push((inline_idx, desc, bytes));
                     pending_inline_bytes += byte_length;
                 }
-                if !pending_inline.is_empty() {
-                    match device_uploader.enqueue_inline_group(
-                        ctx,
-                        &stream,
-                        pending_inline,
-                        &mut tensors,
-                        &mut verified_inline,
-                    ) {
-                        Ok((staged, hashed, uploaded)) => {
-                            timing.pinned_staging_seconds += staged.as_secs_f64();
-                            timing.device_range_hash_seconds += hashed.as_secs_f64();
-                            timing.h2d_upload_seconds += uploaded.as_secs_f64();
-                        }
-                        Err(InlineUploadError::HashMismatch(idx)) => {
-                            inline_mismatch = Some(idx);
-                            return Ok(());
-                        }
-                        Err(InlineUploadError::Executor(err)) => return Err(err),
-                    }
+                if !pending_inline.is_empty() && !enqueue(pending_inline)? {
+                    return Ok(());
                 }
             }
 
-            let selected_non_single_pass: Vec<_> = if single_pass_inline {
-                Vec::new()
-            } else {
-                package
-                    .manifest()
-                    .tensors
-                    .iter()
-                    .filter(|descriptor| bulk_upload_selected(&descriptor.name))
-                    .map(|descriptor| {
-                        (
-                            descriptor.name.clone(),
-                            descriptor.dtype,
-                            descriptor.byte_length,
-                        )
-                    })
-                    .collect()
-            };
-            let selected_tensors = selected_non_single_pass
-                .into_iter()
+            let selected_tensors = package
+                .manifest()
+                .tensors
+                .iter()
+                .filter(|descriptor| !single_pass_inline && bulk_upload_selected(&descriptor.name))
+                .map(|descriptor| {
+                    (
+                        descriptor.name.clone(),
+                        descriptor.dtype,
+                        descriptor.byte_length,
+                    )
+                })
                 .chain(
                     package
                         .manifest()
@@ -6125,12 +3717,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                             (
                                 descriptor.name.clone(),
                                 descriptor.dtype,
-                                descriptor.zero_tail_bytes
-                                    + descriptor
-                                        .ranges
-                                        .iter()
-                                        .map(|range| range.byte_length)
-                                        .sum::<u64>(),
+                                device_tensor_bytes(descriptor),
                             )
                         }),
                 );
@@ -6146,15 +3733,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     if !pending.is_empty()
                         && pending_bytes + byte_length as usize > device_uploader.staging_capacity()
                     {
-                        let (staged, hashed, uploaded) = device_uploader.enqueue_group(
+                        timing.add_upload(device_uploader.enqueue_group(
                             ctx,
                             &stream,
                             std::mem::take(&mut pending),
                             &mut tensors,
-                        )?;
-                        timing.pinned_staging_seconds += staged.as_secs_f64();
-                        timing.device_range_hash_seconds += hashed.as_secs_f64();
-                        timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                        )?);
                         pending_bytes = 0;
                     }
                     pending.push((descriptor.clone(), ranges));
@@ -6166,8 +3750,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
                 let (staged, uploaded) =
                     upload_tensor(ctx, &stream, &name, dtype, &bytes, &mut tensors)?;
-                timing.pinned_staging_seconds += staged.as_secs_f64();
-                timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                timing.add_upload((staged, Duration::ZERO, uploaded));
                 staged_bytes += byte_length as usize;
                 if staged_bytes >= MAX_STAGED_BYTES {
                     let started = Instant::now();
@@ -6177,11 +3760,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 }
             }
             if !pending.is_empty() {
-                let (staged, hashed, uploaded) =
-                    device_uploader.enqueue_group(ctx, &stream, pending, &mut tensors)?;
-                timing.pinned_staging_seconds += staged.as_secs_f64();
-                timing.device_range_hash_seconds += hashed.as_secs_f64();
-                timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                timing.add_upload(device_uploader.enqueue_group(
+                    ctx,
+                    &stream,
+                    pending,
+                    &mut tensors,
+                )?);
             }
             let drain_wait = device_uploader.finish(&stream)?;
             timing.h2d_upload_seconds += drain_wait.as_secs_f64();
@@ -6216,8 +3800,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if strict_shapes {
             for pool in states.iter().filter_map(LayerPools::gdn) {
                 let (staged, uploaded) = pool.queue_zero_initialization(ctx, &stream)?;
-                timing.pinned_staging_seconds += staged.as_secs_f64();
-                timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                timing.add_upload((staged, Duration::ZERO, uploaded));
             }
             if let Some(ple) = &ple {
                 let mut host = ctx.allocate_pinned::<u16>(model.ple_state_elements())?;
@@ -6230,18 +3813,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         timing.h2d_upload_seconds += started.elapsed().as_secs_f64();
 
         let kernel_started = Instant::now();
-        let manifest_path = kernels_dir.join("manifest.json");
-        let manifest_text =
-            std::fs::read_to_string(&manifest_path).map_err(|source| ExecutorError::Io {
-                path: manifest_path.clone(),
-                source,
-            })?;
-        let manifest = KernelManifest::parse(&manifest_text)?;
+        let manifest = KernelManifest::parse(&read_text(&kernels_dir.join("manifest.json"))?)?;
         manifest.validate_device(&ctx.device_info())?;
         let triton_dual_w13_global_scale = manifest.triton_gate_up_dual_w13_global_scale()?;
         let mut functions = HashMap::new();
         let mut kernels = HashMap::new();
         for spec in manifest.kernels {
+            if abi::IGNORED_KERNELS.contains(&spec.name.as_str()) {
+                continue;
+            }
             let expected = expected_arguments(&spec.name)
                 .ok_or_else(|| ExecutorError::Manifest(format!("unknown kernel {}", spec.name)))?;
             let actual: Vec<_> = spec
@@ -6328,34 +3908,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                         .to_owned(),
                 ));
             }
-            if has_gdn {
-                for name in K8_GDN_KERNEL_NAMES {
-                    if !kernels.contains_key(name) {
-                        return Err(ExecutorError::Manifest(format!(
-                            "max_decode_tokens > 5 requires {name} in the layer-0 kernel set \
-                             (rebuild with tools/build_kernels.py --set layer0)"
-                        )));
-                    }
-                }
-            }
-            if ple.is_some() {
-                for name in K8_PLE_KERNEL_NAMES {
-                    if !kernels.contains_key(name) {
-                        return Err(ExecutorError::Manifest(format!(
-                            "max_decode_tokens > 5 requires {name} in the layer-0 kernel set \
-                             (rebuild with tools/build_kernels.py --set layer0)"
-                        )));
-                    }
-                }
-            }
-            if qsa_count > 0 {
-                for name in K8_QSA_RING_KERNEL_NAMES {
-                    if !kernels.contains_key(name) {
-                        return Err(ExecutorError::Manifest(format!(
-                            "max_decode_tokens > 5 with QSA layers requires {name} in the layer-0 \
-                             kernel set (rebuild with tools/build_kernels.py --set layer0)"
-                        )));
-                    }
+            for (used, names, with) in [
+                (has_gdn, &K8_GDN_KERNEL_NAMES[..], ""),
+                (ple.is_some(), &K8_PLE_KERNEL_NAMES, ""),
+                (qsa_count > 0, &K8_QSA_RING_KERNEL_NAMES, " with QSA layers"),
+            ] {
+                let missing = names.iter().find(|name| !kernels.contains_key(**name));
+                if used && let Some(name) = missing {
+                    return Err(ExecutorError::Manifest(format!(
+                        "max_decode_tokens > 5{with} requires {name} in the layer-0 kernel set \
+                         (rebuild with tools/build_kernels.py --set layer0)"
+                    )));
                 }
             }
         }
@@ -6366,18 +3929,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .to_owned(),
             ));
         }
-        if options.mtp_head && !kernels.contains_key("mtp_hidden_norm") {
-            return Err(ExecutorError::Manifest(
-                "the kernel set has no mtp_hidden_norm (drafter hidden norm); rebuild the layer-0 \
-                 kernel set"
-                    .to_owned(),
-            ));
-        }
         if options.gdn_kernels == GdnKernels::FusedBatch
-            && !kernels["gdn_recurrent_prepared"]
-                .variants
-                .iter()
-                .any(|build| build.name == "batch")
+            && kernels["gdn_recurrent_prepared"].variant("batch").is_none()
         {
             return Err(ExecutorError::Manifest(
                 "gdn_recurrent_prepared has no batch build; rebuild the layer-0 kernel set"
@@ -6389,7 +3942,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             for variant in &spec.variants {
                 if variant.name.starts_with("splitk") && !variant.name.ends_with("_fin") {
                     let finalize = format!("{}_fin", variant.name);
-                    if !spec.variants.iter().any(|build| build.name == finalize) {
+                    if spec.variant(&finalize).is_none() {
                         return Err(ExecutorError::Manifest(format!(
                             "{name} variant {} has no {finalize} build",
                             variant.name
@@ -6423,15 +3976,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .set(kernels.contains_key(qsa::FULL80_ATTENTION));
             }
             if parallel && std::env::var_os("SM80_QSA_PARALLEL_DIAGNOSTIC").is_some() {
-                let role = if options.mtp_head {
-                    "drafter"
-                } else {
-                    "target"
-                };
                 let scratch = qsa.as_ref().expect("QSA scratch");
                 let enabled = !scratch.select_runs.is_empty();
                 eprintln!(
-                    "qsa-parallel: {role} layers {}-{} loaded, enabled={enabled}, context={max_context}, workspace_bytes={}, max_decode_rows={}",
+                    "qsa-parallel: target layers {}-{} loaded, enabled={enabled}, context={max_context}, workspace_bytes={}, max_decode_rows={}",
                     layers[0],
                     layers[layers.len() - 1],
                     parallel_elements.iter().sum::<usize>() * size_of::<i64>(),
@@ -6442,12 +3990,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let qsa_cuda = if (options.qsa_cuda_select || options.qsa_prep_fused_cuda) && qsa.is_some()
         {
-            let directory = options.qsa_cuda_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("qsa_cuda")
-            });
+            let directory = pack_dir(&options.qsa_cuda_kernels, "qsa_cuda");
             let loaded = qsa_cuda::QsaCudaBackend::load_for_with_spec(
                 ctx,
                 &directory,
@@ -6465,50 +4008,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        if !(options.qsa_prefill_fast || options.qsa_decode_cuda || options.qsa_prefill_attn_tc)
-            && options.qsa_prefill_cuda_kernels.is_some()
+        let qsa_prefill_cuda = if (options.qsa_prefill_fast || options.qsa_decode_cuda)
+            && qsa.is_some()
         {
-            return Err(ExecutorError::Manifest(
-                "--qsa-prefill-cuda-kernels requires --qsa-prefill-fast, --qsa-prefill-attn-tc or --qsa-decode-cuda"
-                    .to_owned(),
-            ));
-        }
-        if !options.qsa_decode_cuda && options.qsa_decode_cuda_splits.is_some() {
-            return Err(ExecutorError::Manifest(
-                "--qsa-decode-cuda-splits requires --qsa-decode-cuda".to_owned(),
-            ));
-        }
-        if let Some(mode) = options.qsa_decode_cuda_splits {
-            mode.validate()?;
-        }
-        let qsa_prefill_cuda =
-            if (options.qsa_prefill_fast || options.qsa_decode_cuda || options.qsa_prefill_attn_tc)
-                && qsa.is_some()
-            {
-                let directory = options.qsa_prefill_cuda_kernels.clone().unwrap_or_else(|| {
-                    kernels_dir
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join("qsa_prefill_cuda")
-                });
-                let loaded =
-                    qsa_prefill_cuda::QsaPrefillCudaBackend::load_with_spec(ctx, &directory, model)?;
-                Some(loaded)
-            } else {
-                None
-            };
-        if !options.qsa_scores_cuda && options.qsa_scores_cuda_kernels.is_some() {
-            return Err(ExecutorError::Manifest(
-                "--qsa-scores-cuda-kernels requires --qsa-scores-cuda".to_owned(),
-            ));
-        }
+            let directory = pack_dir(&options.qsa_prefill_cuda_kernels, "qsa_prefill_cuda");
+            let loaded =
+                qsa_prefill_cuda::QsaPrefillCudaBackend::load_with_spec(ctx, &directory, model)?;
+            Some(loaded)
+        } else {
+            None
+        };
         let qsa_scores_cuda = if options.qsa_scores_cuda && qsa.is_some() {
-            let directory = options.qsa_scores_cuda_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("qsa_scores_cuda")
-            });
+            let directory = pack_dir(&options.qsa_scores_cuda_kernels, "qsa_scores_cuda");
             Some(qsa_scores_cuda::QsaScoresCudaBackend::load_for(
                 ctx,
                 &directory,
@@ -6528,25 +4039,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             .as_deref()
             .map(|path| load_moe_tuning(path, &kernels["nvfp4_gate_up"], &kernels["nvfp4_down"]))
             .transpose()?;
-        if options.save_cublaslt_tuning.is_some() && !options.cublaslt_autotune_startup {
-            return Err(ExecutorError::Manifest(
-                "--save-cublaslt-tuning requires --cublaslt-autotune-startup".to_owned(),
-            ));
-        }
-        if options.cublaslt_autotune_startup && matches!(options.gemm, GemmBackend::Triton) {
-            return Err(ExecutorError::Manifest(
-                "--cublaslt-autotune-startup requires --gemm cublas (cannot combine with --gemm triton)"
-                    .to_owned(),
-            ));
-        }
-        if (options.cublaslt_tuning.is_some() || options.cublaslt_seed_tuning.is_some())
-            && matches!(options.gemm, GemmBackend::Triton)
-        {
-            return Err(ExecutorError::Manifest(
-                "--cublaslt-tuning requires --gemm cublas (cannot combine with --gemm triton)"
-                    .to_owned(),
-            ));
-        }
         let blas = match &options.gemm {
             GemmBackend::Triton => None,
             GemmBackend::Cublas { library } => Some(Blas::new(ctx, library.as_deref())?),
@@ -6559,52 +4051,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut blas = blas
             .map(|blas| Ok::<_, CudaError>((blas, ctx.allocate(CUBLAS_WORKSPACE_BYTES)?)))
             .transpose()?;
-        if options.moe_align == MoeAlign::Warp && !options.moe_backend.uses_marlin() {
-            return Err(ExecutorError::Manifest(
-                "--moe-align warp requires a Marlin MoE backend".to_owned(),
-            ));
-        }
-        if !options.gdn_kernels.uses_gdn_cuda() && options.gdn_cuda_kernels.is_some() {
-            return Err(ExecutorError::Manifest(
-                "--gdn-cuda-kernels requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
-                    .to_owned(),
-            ));
-        }
-        if options.gdn_decode_fast && !options.gdn_kernels.uses_gdn_cuda() {
-            return Err(ExecutorError::Manifest(
-                "--gdn-decode-fast requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
-                    .to_owned(),
-            ));
-        }
-        if options.gdn_linear_conv_window_commit && !options.gdn_decode_fast {
-            return Err(ExecutorError::Manifest(
-                "--gdn-linear-conv-window-commit requires --gdn-decode-fast".to_owned(),
-            ));
-        }
-        if options.gdn_prefill_conv_fused && options.gdn_kernels != GdnKernels::CudaChunk {
-            return Err(ExecutorError::Manifest(
-                "--gdn-prefill-conv-fused requires --gdn-kernels cuda-chunk".to_owned(),
-            ));
-        }
-        if options.gdn_prefill_norm_cuda && !options.gdn_kernels.uses_gdn_cuda() {
-            return Err(ExecutorError::Manifest(
-                "--gdn-prefill-norm-cuda requires --gdn-kernels cuda-warp, cuda-hybrid, or cuda-chunk"
-                    .to_owned(),
-            ));
-        }
-        if options.gdn_kernels != GdnKernels::CudaChunk && options.gdn_chunk_cuda_kernels.is_some()
-        {
-            return Err(ExecutorError::Manifest(
-                "--gdn-chunk-cuda-kernels requires --gdn-kernels cuda-chunk".to_owned(),
-            ));
-        }
         let gdn_cuda = if has_gdn && options.gdn_kernels.uses_gdn_cuda() {
-            let directory = options.gdn_cuda_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("gdn_cuda")
-            });
+            let directory = pack_dir(&options.gdn_cuda_kernels, "gdn_cuda");
             let loaded = gdn_cuda::GdnCudaBackend::load_with_spec(
                 ctx,
                 &directory,
@@ -6630,12 +4078,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             None
         };
         let gdn_chunk_cuda = if has_gdn && options.gdn_kernels == GdnKernels::CudaChunk {
-            let directory = options.gdn_chunk_cuda_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("gdn_chunk_cuda")
-            });
+            let directory = pack_dir(&options.gdn_chunk_cuda_kernels, "gdn_chunk_cuda");
             let loaded = gdn_chunk_cuda::GdnChunkCudaBackend::load_with_spec(
                 ctx,
                 &directory,
@@ -6661,50 +4104,19 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        if !options.marlin_moe_fast && options.marlin_moe_fast_kernels.is_some() {
-            return Err(ExecutorError::Manifest(
-                "--marlin-moe-fast-kernels requires --marlin-moe-fast".to_owned(),
-            ));
-        }
-        if !options.marlin_moe_fast && options.marlin_moe_fast_config.is_some() {
-            return Err(ExecutorError::Manifest(
-                "--marlin-moe-fast-config requires --marlin-moe-fast".to_owned(),
-            ));
-        }
-        if options.marlin_moe_fast && !options.moe_backend.uses_marlin() {
-            return Err(ExecutorError::Manifest(
-                "--marlin-moe-fast requires --moe-backend marlin or marlin-hybrid".to_owned(),
-            ));
-        }
         if matches!(options.moe_backend, MoeBackend::Marlin) && options.moe_tuning.is_some() {
             return Err(ExecutorError::Tuning(
                 "--moe-tuning applies only to the Triton and marlin-hybrid MoE backends".to_owned(),
             ));
         }
         let marlin_fast = if options.marlin_moe_fast {
-            let directory = options.marlin_moe_fast_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("marlin_moe_fast")
-            });
+            let directory = pack_dir(&options.marlin_moe_fast_kernels, "marlin_moe_fast");
             let mut backend = marlin_fast::MarlinFastBackend::load_with_spec(
                 ctx,
                 &directory,
                 options.marlin_moe_fast_config.as_deref(),
                 model,
             )?;
-            if options.qwen_moe_block_size != QwenMoeBlockSize::M8
-                && options
-                    .marlin_moe_fast_config
-                    .as_deref()
-                    .is_some_and(|cfg| cfg != "auto")
-            {
-                return Err(ExecutorError::Manifest(
-                    "--marlin-moe-fast-config cannot pin a single kernel when --qwen-moe-block-size switches block sizes (use auto or omit)"
-                        .to_owned(),
-                ));
-            }
             if options.qwen_moe_fused_swiglu && !backend.has_qwen_fused_swiglu() {
                 return Err(ExecutorError::Manifest(
                     "--qwen-moe-fused-swiglu requires interleaved repack and _swiglu GEMM kernels in marlin_moe_fast; rebuild marlin_moe_fast"
@@ -6802,37 +4214,36 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        if matches!(
-            options.moe_backend,
-            MoeBackend::Triton | MoeBackend::MarlinHybrid
-        ) && !triton_dual_w13_global_scale
-        {
+        let layer_with_unequal_w13_scales = || -> Result<Option<u32>, ExecutorError> {
             for &layer in &layers {
                 let name = format!("layers.{layer}.mlp.experts.w13_weight_scale_2");
                 let (_, shape, _, bytes) = package
                     .tensor_with_host(&name, options.host_tensors.as_deref())
                     .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
                 if has_unequal_w13_global_scales(shape, &bytes) {
-                    return Err(ExecutorError::Manifest(format!(
-                        "layer {layer} has unequal gate/up w13_weight_scale_2 values, which \
-                         requires a dual-scale layer0 Triton kernel pack \
-                         (dual_w13_global_scale=1 on nvfp4_gate_up); rebuild the layer0 Triton \
-                         kernel pack with tools/build_kernels.py --set layer0"
-                    )));
+                    return Ok(Some(layer));
                 }
             }
+            Ok(None)
+        };
+        if matches!(
+            options.moe_backend,
+            MoeBackend::Triton | MoeBackend::MarlinHybrid
+        ) && !triton_dual_w13_global_scale
+            && let Some(layer) = layer_with_unequal_w13_scales()?
+        {
+            return Err(ExecutorError::Manifest(format!(
+                "layer {layer} has unequal gate/up w13_weight_scale_2 values, which \
+                 requires a dual-scale layer0 Triton kernel pack \
+                 (dual_w13_global_scale=1 on nvfp4_gate_up); rebuild the layer0 Triton \
+                 kernel pack with tools/build_kernels.py --set layer0"
+            )));
         }
         let (marlin, pending_offloaded_layers) = if options.moe_backend.uses_marlin() {
-            let directory = options.marlin_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("marlin_moe")
-            });
             let backend = marlin::MarlinBackend::load_with_spec(
                 ctx,
                 &stream,
-                &directory,
+                &marlin_dir,
                 options.moe_align,
                 flat,
                 marlin_max_block,
@@ -6849,20 +4260,14 @@ impl<'ctx> Layer0Executor<'ctx> {
                     fast.has_dual_w13_global_scale(),
                 )));
             }
-            if !backend.has_dual_w13_global_scale() {
-                for &layer in &layers {
-                    let name = format!("layers.{layer}.mlp.experts.w13_weight_scale_2");
-                    let (_, shape, _, bytes) = package
-                        .tensor_with_host(&name, options.host_tensors.as_deref())
-                        .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
-                    if has_unequal_w13_global_scales(shape, &bytes) {
-                        return Err(ExecutorError::Manifest(format!(
-                            "layer {layer} has unequal gate/up w13_weight_scale_2 values, which \
-                             requires a dual-scale marlin_moe kernel pack (dual_w13_global_scale=1); \
-                             rebuild marlin_moe and marlin_moe_fast or re-export the package"
-                        )));
-                    }
-                }
+            if !backend.has_dual_w13_global_scale()
+                && let Some(layer) = layer_with_unequal_w13_scales()?
+            {
+                return Err(ExecutorError::Manifest(format!(
+                    "layer {layer} has unequal gate/up w13_weight_scale_2 values, which \
+                     requires a dual-scale marlin_moe kernel pack (dual_w13_global_scale=1); \
+                     rebuild marlin_moe and marlin_moe_fast or re-export the package"
+                )));
             }
             let keep_original = matches!(options.moe_backend, MoeBackend::MarlinHybrid);
             let interleaved_w13 = if options.qwen_moe_fused_swiglu {
@@ -6873,22 +4278,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             let mut offloaded_layers: HashMap<u32, moe_offload::HostMarlinLayer<'ctx>> =
                 HashMap::with_capacity(offloaded_layer_count);
             let mut offload_uploader = if has_offloaded_layers {
-                let (offload_dev_total, offload_dev_largest) = package
-                    .manifest()
-                    .device_tensors
-                    .iter()
-                    .filter(|descriptor| {
-                        selected(&descriptor.name) && is_offloaded_routed_expert(&descriptor.name)
-                    })
-                    .fold((0_u64, 0_u64), |(total, largest), descriptor| {
-                        let bytes = descriptor.zero_tail_bytes
-                            + descriptor
-                                .ranges
-                                .iter()
-                                .map(|range| range.byte_length)
-                                .sum::<u64>();
-                        (total + bytes, largest.max(bytes))
-                    });
+                let device_tensors = package.manifest().device_tensors.iter();
+                let (offload_dev_total, offload_dev_largest) = total_and_largest(
+                    device_tensors
+                        .filter(|descriptor| {
+                            selected(&descriptor.name)
+                                && is_offloaded_routed_expert(&descriptor.name)
+                        })
+                        .map(device_tensor_bytes),
+                );
                 if offload_dev_total > 0 {
                     // Use a single reusable pinned staging buffer for offloaded device-ref layers;
                     // fall back cleanly to verified pageable reads if `cuMemAllocHost` fails.
@@ -6956,13 +4354,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         let mut prefill_dequant_cache = HashMap::new();
         let marlin_dense = if marlin_dense_sms.is_some() {
-            let directory = options.marlin_dense_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("marlin_dense")
-            });
-            let shared_dequant_bf16 = shared_marlin_dequant.and_then(|shared| shared.buffer);
+            let directory = pack_dir(&options.marlin_dense_kernels, "marlin_dense");
             let backend = marlin_dense::MarlinDenseBackend::load_with_p1_options(
                 ctx,
                 &stream,
@@ -6972,23 +4364,19 @@ impl<'ctx> Layer0Executor<'ctx> {
                 options.marlin_dense_decode_config.as_deref(),
                 options.marlin_dense_n32_decode,
                 options.marlin_dense_sk4_decode,
-                mtp_fc_overlap,
                 options.marlin_dense_batch_decode,
                 options.marlin_dense_dequant_cublas,
                 marlin_dense_dequant_elems,
-                shared_dequant_bf16,
-                w4_draft
-                    || projection_plan
-                        .iter()
-                        .any(|p| p.format == DenseFormat::W4a16),
+                projection_plan
+                    .iter()
+                    .any(|p| p.format == DenseFormat::W4a16),
             )?;
             for &layer in &layers {
-                if !marlin_w8 || is_qsa(layer) {
+                if is_qsa(layer) {
                     continue;
                 }
-                let weight_name = format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_q");
-                let scale_name =
-                    format!("layers.{layer}.linear_attn.in_proj_qkvz.sm80_w8a16_scale");
+                let stem = format!("layers.{layer}.linear_attn.in_proj_qkvz");
+                let (weight_name, scale_name) = copy_names(&stem, "sm80_w8a16");
                 if !tensors.contains_key(&weight_name) {
                     continue;
                 }
@@ -7014,17 +4402,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } = projection;
                 let (q_name, scale_name) = projection.names();
                 if projection.format == DenseFormat::W4a16 {
-                    let Some(TensorBuffer::Bf16(weight)) = tensors.get(name) else {
-                        return Err(ExecutorError::MissingTensor(name.clone()));
-                    };
-                    let (q, s) = backend.quantize_u4(&stream, weight, None, *n, *k)?;
+                    let weight = bf16_tensor(&tensors, name)?;
+                    let (q, s) = backend.quantize_u4(&stream, weight, *n, *k)?;
                     tensors.insert(format!("{q_name}.marlin"), TensorBuffer::U8(q));
                     tensors.insert(format!("{scale_name}.marlin"), TensorBuffer::Bf16(s));
                 } else if backend.has_quantize_bf16_rows() {
-                    let weight_buf = match tensors.get(name) {
-                        Some(TensorBuffer::Bf16(buf)) => buf.share(),
-                        _ => return Err(ExecutorError::MissingTensor(name.clone())),
-                    };
+                    let weight_buf = bf16_tensor(&tensors, name)?.share();
                     backend.quantize_and_repack_bf16_tensor(
                         &stream,
                         &mut tensors,
@@ -7045,6 +4428,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         *n,
                         *k,
                     )?;
+                    stream.record_event()?.synchronize()?;
                     backend.repack_tensor(&stream, &mut tensors, &q_name, &scale_name, *n, *k)?;
                     tensors.remove(&q_name);
                     tensors.remove(&scale_name);
@@ -7052,41 +4436,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if projection.replace && !(defer_lm_head && name == "lm_head.weight") {
                     tensors.remove(name);
                 }
-            }
-            // Wave Q24 (`--mtp-fc-w8a16`): quantize and repack `mtp.fc_embedding.weight`
-            // and `mtp.fc_hidden.weight` to Marlin dense W8A16 and drop their BF16 originals.
-            for (name, n, k) in &mtp_fc_plan {
-                let (q_name, scale_name) = w8a16_copy_names(name);
-                if backend.has_quantize_bf16_rows() {
-                    let weight_buf = match tensors.get(name) {
-                        Some(TensorBuffer::Bf16(buf)) => buf.share(),
-                        _ => return Err(ExecutorError::MissingTensor(name.clone())),
-                    };
-                    backend.quantize_and_repack_bf16_tensor(
-                        &stream,
-                        &mut tensors,
-                        &weight_buf,
-                        &q_name,
-                        &scale_name,
-                        *n,
-                        *k,
-                    )?;
-                } else {
-                    quantize_bf16_tensor(
-                        ctx,
-                        &stream,
-                        &mut tensors,
-                        name,
-                        &q_name,
-                        &scale_name,
-                        *n,
-                        *k,
-                    )?;
-                    backend.repack_tensor(&stream, &mut tensors, &q_name, &scale_name, *n, *k)?;
-                    tensors.remove(&q_name);
-                    tensors.remove(&scale_name);
-                }
-                tensors.remove(name);
             }
             for ((q, scales), n, k, format) in cache_plan {
                 let repacked = |name: String| {
@@ -7152,12 +4501,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             || options.qwen_fused_shared_down
             || options.qwen_small_bf16_tc
         {
-            let directory = options.small_gemm_cuda_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("small_gemm_cuda")
-            });
+            let directory = pack_dir(&options.small_gemm_cuda_kernels, "small_gemm_cuda");
             let loaded = small_gemm_cuda::SmallGemmCudaBackend::load(ctx, &directory)?;
             if options.qwen_fused_shared_down && !loaded.has_fused_shared_down() {
                 return Err(ExecutorError::Manifest(format!(
@@ -7199,12 +4543,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             None
         };
         let hc_cuda = if options.qwen_hc_cuda.is_enabled() {
-            let directory = options.qwen_hc_cuda_kernels.clone().unwrap_or_else(|| {
-                kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("hc_cuda")
-            });
+            let directory = pack_dir(&options.qwen_hc_cuda_kernels, "hc_cuda");
             let loaded = hc_cuda::HcCudaBackend::load_with_spec(
                 ctx,
                 &stream,
@@ -7245,22 +4584,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             let gpu_quantizer = marlin_dense
                 .as_ref()
                 .filter(|backend| backend.has_quantize_bf16_rows());
-            let mut up_repack_scratch = if repack_hc_up
-                && hc_w8a16_plan
-                    .iter()
-                    .any(|(name, _, _)| name.ends_with("input_mix_weight_up.weight"))
-            {
-                Some(ctx.allocate::<i8>(model.hc_up_repack_elements())?)
-            } else {
-                None
-            };
+            let mut up_repack_scratch = (hc_up_repack_transient > 0)
+                .then(|| ctx.allocate::<i8>(hc_up_repack_transient))
+                .transpose()?;
             let mut needs_sync = false;
             for (name, n, k) in &hc_w8a16_plan {
-                let (q_name, scale_name) = hc_w8a16_copy_names(name);
-                let weight_buf = match tensors.get(name) {
-                    Some(TensorBuffer::Bf16(buf)) => buf.share(),
-                    _ => return Err(ExecutorError::MissingTensor(name.clone())),
-                };
+                let (q_name, scale_name) = copy_names(name, "hc_w8a16");
+                let weight_buf = bf16_tensor(&tensors, name)?.share();
                 if let Some(backend) = gpu_quantizer
                     && weight_buf.len() == n * k
                 {
@@ -7280,6 +4610,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         *n,
                         *k,
                     )?;
+                    stream.record_event()?.synchronize()?;
                 }
                 if repack_hc_up && name.ends_with("input_mix_weight_up.weight") {
                     let hc = hc_cuda
@@ -7321,11 +4652,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if options.shared_int8 {
             for variant in [W8A16_GEMV_VARIANT, W8A16_GEMV_SILU_VARIANT] {
-                if !kernels["w8a16_gemm"]
-                    .variants
-                    .iter()
-                    .any(|build| build.name == variant)
-                {
+                if kernels["w8a16_gemm"].variant(variant).is_none() {
                     return Err(ExecutorError::Manifest(format!(
                         "--shared-int8 needs the w8a16_gemm/{variant} build"
                     )));
@@ -7341,12 +4668,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Build the fused weights only when a step can take the fused
         // route (`fused_mlp_enabled`); otherwise steps keep the three
         // per-family GEMMs and nothing is charged or built.
-        if fused_mlp_enabled(
-            options.small_gemm,
-            !matches!(options.gemm, GemmBackend::Triton),
-            &options.gemm_triton_families,
-            options.qwen_shared_mlp_overlap,
-        ) {
+        if small_gemm_fused {
             for &layer in &layers {
                 concat_fused_mlp_weight(ctx, &stream, &mut tensors, layer, model)?;
             }
@@ -7354,50 +4676,27 @@ impl<'ctx> Layer0Executor<'ctx> {
         if options.small_gemm_prepack_b
             && let Some(sg) = small_gemm_cuda.as_ref()
         {
-            let mut needs_sync = false;
+            let mut prepacks = Vec::new();
             if options.qwen_fused_mlp_tc && scratch_cfg.small_gemm_fused {
-                for &layer in &layers {
-                    let src_name = fused_mlp_weight_name(layer);
-                    let src = match tensors.get(&src_name) {
-                        Some(TensorBuffer::Bf16(buf)) => buf.share(),
-                        _ => return Err(ExecutorError::MissingTensor(src_name)),
-                    };
-                    let dst = ctx.allocate::<u16>(model.fused_mlp_n() * model.hidden_size)?;
-                    sg.launch_repack_b(
-                        &stream,
-                        &src,
-                        &dst,
-                        model.fused_mlp_n() as u32,
-                        model.hidden_size as u32,
-                    )?;
-                    tensors.insert(
-                        fused_mlp_prepacked_weight_name(layer),
-                        TensorBuffer::Bf16(dst),
-                    );
-                    needs_sync = true;
-                }
+                prepacks.extend(layers.iter().map(|&layer| {
+                    let target = fused_mlp_prepacked_weight_name(layer);
+                    let (n, k) = (model.fused_mlp_n(), model.hidden_size);
+                    (fused_mlp_weight_name(layer), target, n, k)
+                }));
             }
             if options.qwen_fused_shared_down {
-                for &layer in &layers {
-                    let src_name = format!("layers.{layer}.mlp.shared_expert.down_proj.weight");
-                    let src = match tensors.get(&src_name) {
-                        Some(TensorBuffer::Bf16(buf)) => buf.share(),
-                        _ => return Err(ExecutorError::MissingTensor(src_name)),
-                    };
-                    let dst = ctx.allocate::<u16>(model.hidden_size * model.shared_down_k())?;
-                    sg.launch_repack_b(
-                        &stream,
-                        &src,
-                        &dst,
-                        model.hidden_size as u32,
-                        model.shared_down_k() as u32,
-                    )?;
-                    tensors.insert(
-                        shared_down_prepacked_weight_name(layer),
-                        TensorBuffer::Bf16(dst),
-                    );
-                    needs_sync = true;
-                }
+                prepacks.extend(layers.iter().map(|&layer| {
+                    let source = format!("layers.{layer}.mlp.shared_expert.down_proj.weight");
+                    let target = shared_down_prepacked_weight_name(layer);
+                    (source, target, model.hidden_size, model.shared_down_k())
+                }));
+            }
+            let needs_sync = !prepacks.is_empty();
+            for (source, target, n, k) in prepacks {
+                let src = bf16_tensor(&tensors, &source)?;
+                let dst = ctx.allocate::<u16>(n * k)?;
+                sg.launch_repack_b(&stream, src, &dst, n as u32, k as u32)?;
+                tensors.insert(target, TensorBuffer::Bf16(dst));
             }
             if needs_sync {
                 stream.synchronize()?;
@@ -7408,36 +4707,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 || marlin_max_block > 8
                 || options.qwen_fast_moe_align
                 || options.qwen_fast_moe_align_decode);
-        let allow_router_cuda = options.moe_zero_copy_overlap
-            || (flat > MAX_STEP_TOKENS && options.moe_backend.uses_marlin())
-            || need_fast_align;
-        if !allow_router_cuda
-            && !options.fast_packed_lookahead
-            && options.router_cuda_kernels.is_some()
-        {
-            return Err(ExecutorError::Manifest(
-                "--router-cuda-kernels requires --moe-zero-copy-overlap or large/fast Marlin MoE alignment"
-                    .to_owned(),
-            ));
-        }
         let need_router_cuda_for_align = need_fast_align
             || (flat > MAX_STEP_TOKENS
                 && marlin
                     .as_ref()
                     .is_some_and(|backend| !backend.has_align_chunk256()));
         let router_cuda = if options.moe_zero_copy_overlap || need_router_cuda_for_align {
-            let sibling = kernels_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("router_cuda");
-            options
-                .router_cuda_kernels
-                .as_deref()
-                .or_else(|| sibling.exists().then_some(sibling.as_path()))
-                .map(|directory| {
+            let directory = pack_dir(&options.router_cuda_kernels, "router_cuda");
+            (options.router_cuda_kernels.is_some() || directory.exists())
+                .then(|| {
                     router_cuda::RouterCudaBackend::load_with_spec(
                         ctx,
-                        directory,
+                        &directory,
                         options.qwen_moe_silu_reduce_v2,
                         options.ple_decode_cuda,
                         model,
@@ -7480,10 +4761,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )));
             }
         }
+        let router_has = |has: fn(&router_cuda::RouterCudaBackend<'ctx>) -> bool| {
+            router_cuda.as_ref().is_some_and(has)
+        };
         if options.qwen_fused_router_align
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_fused_router_align8)
+            && !router_has(router_cuda::RouterCudaBackend::has_fused_router_align8)
         {
             return Err(ExecutorError::Manifest(format!(
                 "--qwen-fused-router-align requires `{}` in router_cuda (rebuild router_cuda)",
@@ -7491,9 +4773,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             )));
         }
         if options.qwen_router_align_v2
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_fused_router_align8_m8_v2)
+            && !router_has(router_cuda::RouterCudaBackend::has_fused_router_align8_m8_v2)
         {
             return Err(ExecutorError::Manifest(format!(
                 "--qwen-router-align-v2 requires `{}` in router_cuda (rebuild router_cuda)",
@@ -7501,9 +4781,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             )));
         }
         if options.qwen_router_align_v2_batch
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_fused_router_align8_m64_v2)
+            && !router_has(router_cuda::RouterCudaBackend::has_fused_router_align8_m64_v2)
         {
             return Err(ExecutorError::Manifest(format!(
                 "--qwen-router-align-v2-batch requires `{}` in router_cuda (rebuild router_cuda)",
@@ -7511,9 +4789,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             )));
         }
         if options.qwen_moe_reduce_v2_all_m
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_moe_reduce_shared_gate_v2)
+            && !router_has(router_cuda::RouterCudaBackend::has_moe_reduce_shared_gate_v2)
         {
             return Err(ExecutorError::Manifest(format!(
                 "--qwen-moe-reduce-v2-all-m requires `{}` in router_cuda (rebuild router_cuda)",
@@ -7521,91 +4797,35 @@ impl<'ctx> Layer0Executor<'ctx> {
             )));
         }
         if options.fast_gpu_embed_ple_upload
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_embed_broadcast_ple_fp8_lut)
+            && !router_has(router_cuda::RouterCudaBackend::has_embed_broadcast_ple_fp8_lut)
         {
             return Err(ExecutorError::Manifest(format!(
                 "--fast-gpu-embed-ple-upload requires `{}` in router_cuda (rebuild router_cuda)",
                 router_cuda::EMBED_BROADCAST_PLE_FP8_LUT_KERNEL
             )));
         }
-        if options.ple_decode_cuda
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_ple_decode)
-        {
+        if options.ple_decode_cuda && !router_has(router_cuda::RouterCudaBackend::has_ple_decode) {
             return Err(ExecutorError::Manifest(
                 "--ple-decode-cuda requires ple_gate_cuda and ple_short_conv_decode_k8_cuda in router_cuda (rebuild router_cuda)".to_owned(),
             ));
         }
         if options.qwen_moe_silu_reduce_v2
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_silu_reduce_v2)
+            && !router_has(router_cuda::RouterCudaBackend::has_silu_reduce_v2)
         {
             return Err(ExecutorError::Manifest(
                 "--qwen-moe-silu-reduce-v2 requires silu_and_mul_strided_bf16_v2 and moe_reduce_shared_gate_strided_bf16_v4 in router_cuda (rebuild router_cuda)".to_owned(),
             ));
         }
         if options.ple_prefill_cuda
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_ple_short_conv_prefill)
+            && !router_has(router_cuda::RouterCudaBackend::has_ple_short_conv_prefill)
         {
             return Err(ExecutorError::Manifest(format!(
                 "--ple-prefill-cuda requires `{}` in router_cuda (rebuild router_cuda)",
                 router_cuda::PLE_SHORT_CONV_PREFILL_KERNEL
             )));
         }
-        if options.pp_prefill_lossless_pack
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_bf16_pp_pack)
-        {
-            return Err(ExecutorError::Manifest(format!(
-                "--pp-prefill-lossless-pack requires `{}` and `{}` in router_cuda (rebuild router_cuda)",
-                router_cuda::BF16_PP_PACK_KERNEL,
-                router_cuda::BF16_PP_UNPACK_KERNEL
-            )));
-        }
-        let packed_enabled = options.fast_packed_lookahead && embedding.is_some();
-        let packed_lookahead_router = if packed_enabled
-            && !router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_embed_broadcast_ple_fp8_lut)
-        {
-            let sibling = kernels_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("router_cuda");
-            let directory = options.router_cuda_kernels.as_deref().unwrap_or(&sibling);
-            let router = router_cuda::RouterCudaBackend::load_with_spec(
-                ctx, directory, false, false, model,
-            )?;
-            if !router.has_embed_broadcast_ple_fp8_lut() {
-                return Err(ExecutorError::Manifest(format!(
-                    "--fast-packed-lookahead requires `{}` in router_cuda (rebuild router_cuda)",
-                    router_cuda::EMBED_BROADCAST_PLE_FP8_LUT_KERNEL
-                )));
-            }
-            Some(Box::new(router))
-        } else {
-            None
-        };
         let mut ple = ple;
-        let packed_lookahead = if packed_enabled {
-            let len = packed_embed_ple_len_for(model, flat, ple.is_some());
-            Some(Box::new(RefCell::new(PackedLookahead {
-                buffers: [ctx.allocate_pinned(len)?, ctx.allocate_pinned(len)?],
-                generations: [0; 2],
-                next: 0,
-                ple_ids: Vec::new(),
-            })))
-        } else {
-            None
-        };
-        if (options.fast_gpu_embed_ple_upload || packed_enabled)
+        if options.fast_gpu_embed_ple_upload
             && let Some(ple_state) = &mut ple
         {
             let mut lut_host = ctx.allocate_pinned::<u16>(256)?;
@@ -7640,53 +4860,15 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             (None, None)
         };
-        if !options.fast_draft_sampling && options.topk_cuda_kernels.is_some() {
-            return Err(ExecutorError::Manifest(
-                "--topk-cuda-kernels requires --fast-draft-sampling".to_owned(),
-            ));
-        }
-        if options.fast_argmax_cuda && !options.fast_draft_sampling {
-            return Err(ExecutorError::Manifest(
-                "--fast-argmax-cuda requires --fast-draft-sampling".to_owned(),
-            ));
-        }
-        if options.fast_presence_topk20 && !options.fast_draft_sampling {
-            return Err(ExecutorError::Manifest(
-                "--fast-presence-topk20 requires --fast-draft-sampling".to_owned(),
-            ));
-        }
-        if options.fast_batch_topk && !options.fast_draft_sampling {
-            return Err(ExecutorError::Manifest(
-                "--fast-batch-topk requires --fast-draft-sampling".to_owned(),
-            ));
-        }
-        if options.mtp_batch_fast && !options.fast_draft_sampling {
-            return Err(ExecutorError::Manifest(
-                "--mtp-batch-fast requires --fast-draft-sampling".to_owned(),
-            ));
-        }
         let topk_cuda = if options.fast_draft_sampling && head {
-            if let Some(directory) = &options.topk_cuda_kernels {
-                Some(topk_cuda::TopkCudaBackend::load_with_spec(
-                    ctx, directory, model,
-                )?)
-            } else {
-                let sibling = kernels_dir
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("topk_cuda");
-                if sibling.join("manifest.json").exists() {
-                    Some(topk_cuda::TopkCudaBackend::load_with_spec(
-                        ctx, &sibling, model,
-                    )?)
-                } else {
-                    None
-                }
-            }
+            let directory = pack_dir(&options.topk_cuda_kernels, "topk_cuda");
+            (options.topk_cuda_kernels.is_some() || directory.join("manifest.json").exists())
+                .then(|| topk_cuda::TopkCudaBackend::load(ctx, &directory))
+                .transpose()?
         } else {
             None
         };
-        if options.fast_presence_topk20 && head && !options.mtp_head {
+        if options.fast_presence_topk20 && head {
             if !topk_cuda
                 .as_ref()
                 .is_some_and(topk_cuda::TopkCudaBackend::has_penalized_topk20)
@@ -7698,7 +4880,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )));
             }
         }
-        if options.fast_batch_topk && head && !options.mtp_head {
+        if options.fast_batch_topk && head {
             if !topk_cuda
                 .as_ref()
                 .is_some_and(|topk| topk.has_argmax() && topk.has_penalized_batch_topk20())
@@ -7709,17 +4891,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                     topk_cuda::ARGMAX_MERGE_KERNEL,
                     topk_cuda::SPLIT20_PENALIZED_BATCH_KERNEL,
                     topk_cuda::MERGE20_PENALIZED_KERNEL,
-                )));
-            }
-        }
-        if options.mtp_batch_fast && options.mtp_head {
-            if !topk_cuda
-                .as_ref()
-                .is_some_and(topk_cuda::TopkCudaBackend::has_gather_last_rows)
-            {
-                return Err(ExecutorError::Manifest(format!(
-                    "--mtp-batch-fast requires `{}` in topk_cuda (rebuild topk_cuda)",
-                    topk_cuda::GATHER_LAST_ROWS_KERNEL,
                 )));
             }
         }
@@ -7736,8 +4907,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         timing.kernel_load_seconds = kernel_started.elapsed().as_secs_f64();
-        let tolerances = package.manifest().tolerances.iter().cloned().collect();
-        let layers_len = layers.len();
         debug_assert_eq!(has_gdn, states.iter().any(|pool| pool.gdn().is_some()));
         let embed_ref = embedding
             .as_ref()
@@ -7751,7 +4920,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             None
         };
-        let mut scratch = Scratch::new(ctx, scratch_cfg)?;
+        let scratch = Scratch::new(ctx, scratch_cfg)?;
         let mut staging = Staging::new(ctx, model, flat, decode_slot_stride)?;
         if options.fast_pipeline_stage {
             // Initialize constant `ones` and default all-zero `has_pending` once on device.
@@ -7760,15 +4929,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             stream.copy_from_host_async(&staging.ones, &scratch.ones)?;
             stream.copy_from_host_async(&staging.has_pending, &scratch.has_pending)?;
             stream.synchronize()?;
-            scratch.device_has_pending = DeviceHasPending::AllZero;
         }
         if let Some((blas_handle, blas_workspace)) = blas.as_mut() {
             if let Some(path) = options.cublaslt_tuning.as_deref() {
-                let text = std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                let table = CublasLtTuning::parse(&text).map_err(ExecutorError::Tuning)?;
+                let table =
+                    CublasLtTuning::parse(&read_text(path)?).map_err(ExecutorError::Tuning)?;
                 let report = blas_handle.load_tuning(&table, blas_workspace.byte_len())?;
                 eprintln!(
                     "cublaslt tuning loaded from {}: {} loaded, {} skipped (metadata), {} skipped (algo_check)",
@@ -7778,23 +4943,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     report.skipped_check
                 );
             }
-            if let Some(seed) = options.cublaslt_seed_tuning.as_ref() {
-                let report = blas_handle.load_tuning(seed, blas_workspace.byte_len())?;
-                if report.loaded > 0 || report.skipped_metadata > 0 || report.skipped_check > 0 {
-                    eprintln!(
-                        "cublaslt tuning seeded in-memory: {} loaded, {} skipped (metadata), {} skipped (algo_check)",
-                        report.loaded, report.skipped_metadata, report.skipped_check
-                    );
-                }
-            }
             if options.cublaslt_autotune_startup {
                 let started = Instant::now();
-                let fused_mlp = fused_mlp_enabled(
-                    options.small_gemm,
-                    true,
-                    &options.gemm_triton_families,
-                    options.qwen_shared_mlp_overlap,
-                );
                 let non_vocab_nk = startup_cublaslt_non_vocab_shapes(
                     model,
                     !layers.is_empty(),
@@ -7802,10 +4952,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     qsa.is_some(),
                     ple.is_some(),
                     qkvz_bf16,
-                    fused_mlp,
+                    small_gemm_fused,
                     options.shared_int8,
                     head,
-                    options.mtp_head,
                     &options.gemm_triton_families,
                 );
                 let mut startup_m: Vec<u32> = CUBLASLT_STARTUP_M.to_vec();
@@ -7821,9 +4970,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                             n,
                             k,
                             options.small_gemm,
-                            fused_mlp,
+                            small_gemm_fused,
                             options.shared_int8,
-                            options.mtp_head,
                         ) && !blas_handle.has_plan(m, n, k)
                         {
                             non_vocab_todo.push((m, n, k));
@@ -7929,15 +5077,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "cublaslt startup autotune: {tuned_count} shapes tuned in {elapsed_ms} ms, mean speedup {mean_speedup:.2}x"
                 );
             }
-            if let Some(save_path) = options.save_cublaslt_tuning.as_deref() {
-                let table = blas_handle.export_tuning();
-                table
-                    .write_atomic(save_path)
-                    .map_err(|source| ExecutorError::Io {
-                        path: save_path.to_path_buf(),
-                        source,
-                    })?;
-            }
         }
         let gdn_delta_replay_scratch = if gdn_delta_replay {
             if !gdn_cuda
@@ -7975,7 +5114,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 stream,
                 moe_aux,
                 graphs: HashMap::new(),
-                graph_nodes: HashMap::new(),
                 eager_only: HashSet::new(),
                 graph_steps: BTreeMap::new(),
                 cuda_graph: effective_cuda_graph,
@@ -8006,11 +5144,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa_coarse_graph_buckets: options.qsa_coarse_graph_buckets,
                 qsa_scores_cuda_decode: options.qsa_scores_cuda_decode,
                 qsa_scores_prefill_m32: options.qsa_scores_prefill_m32,
-                mtp_prefill_cache_only: options.mtp_head && options.mtp_prefill_cache_only,
                 gdn_cuda,
                 gdn_chunk_cuda,
                 qkvz_bf16,
-                last_graph: RefCell::new(GraphStepInfo::default()),
                 blas,
                 moe_aux_blas_workspace,
                 gemm_triton_families: options.gemm_triton_families.clone(),
@@ -8022,7 +5158,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .into_iter()
                     .map(|p| (p.weight.clone(), p))
                     .collect(),
-                deferred_replaced_lm_head_bytes,
                 small_gemm_cuda,
                 small_n_bf16_scratch,
                 qwen_fused_mlp_tc: options.qwen_fused_mlp_tc,
@@ -8048,24 +5183,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qwen_moe_reduce_v2_all_m: options.qwen_moe_reduce_v2_all_m,
                 qwen_moe_silu_reduce_v2: options.qwen_moe_silu_reduce_v2,
                 fast_gpu_embed_ple_upload: options.fast_gpu_embed_ple_upload,
-                packed_lookahead,
-                packed_lookahead_router,
                 fast_host_stage: options.fast_host_stage,
                 flat_token_ids: Vec::new(),
-                host_mtp_embed_staged: false,
                 ple_prefill_cuda: options.ple_prefill_cuda,
                 ple_decode_cuda: options.ple_decode_cuda,
                 gdn_prefill_chunk_v4: options.gdn_prefill_chunk_v4,
                 gdn_prefill_chunk_v5: options.gdn_prefill_chunk_v5,
                 qwen_prefill_last_logits: options.qwen_prefill_last_logits,
                 qwen_skip_prefill_final_hc: options.qwen_skip_prefill_final_hc,
-                qwen_slim_scratch: options.qwen_slim_scratch,
                 moe_zero_copy_overlap: options.moe_zero_copy_overlap,
                 qwen_shared_mlp_overlap: options.qwen_shared_mlp_overlap,
                 router_cuda,
                 moe_align: options.moe_align,
-                perf_routing_probe: false,
-                perf_router_logits: Vec::new(),
                 moe_backend: options.moe_backend,
                 marlin,
                 marlin_fast,
@@ -8079,9 +5208,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 fast_batch_topk: options.fast_batch_topk,
                 batch_topk_splits_override: options.batch_topk_splits_override,
                 topk_cuda,
-                mtp_fc_w8a16,
-                mtp_fc_overlap,
-                mtp_batch_fast: options.mtp_batch_fast,
                 tensors,
                 functions,
                 kernels,
@@ -8096,35 +5222,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                 embedding,
                 embed_ref,
                 dflash2_taps: None,
-                layer_inputs: if options.layer_inputs {
-                    Some(LayerInputs::new(ctx, model, layers_len, flat)?)
-                } else {
-                    None
-                },
+                #[cfg(test)]
                 footprint,
                 max_flat_rows: flat,
                 max_decode_tokens,
                 decode_slot_stride,
                 recurrent_slot_stride,
-                c1_shared_recurrent_base,
                 staging,
-                generation_payload: if options.pipeline_payload {
-                    Some(ctx.allocate_pinned(flat * model.hc_width())?)
-                } else {
-                    None
-                },
                 generation_argmax: if head {
                     Some(ctx.allocate_pinned(flat)?)
-                } else {
-                    None
-                },
-                generation_multi: if head && (options.head_multi || options.mtp_head) {
-                    Some(ctx.allocate_pinned(flat * model.hc_width())?)
-                } else {
-                    None
-                },
-                generation_logits: if head && options.head_margins {
-                    Some(ctx.allocate_pinned(flat * model.vocab_size)?)
                 } else {
                     None
                 },
@@ -8137,42 +5243,24 @@ impl<'ctx> Layer0Executor<'ctx> {
                     None
                 },
                 samplers: vec![None; slots].into_boxed_slice(),
-                draft_confidence: false,
                 slots: (0..slots)
                     .map(|_| Slot::free(flat))
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
-                slot_pool_bytes,
-                #[cfg(test)]
-                prefetch_calls: RefCell::new(Vec::new()),
                 generations: [1; MAX_REQUESTS],
-                tolerances,
                 initialize_states: strict_shapes,
                 kernel_timing: options.kernel_timing,
                 final_head: options.final_head,
-                mtp_head: options.mtp_head,
-                draft_head: options.draft_head,
-                draft_vocab: options.draft_vocab.clone(),
-                head_multi: options.head_multi,
-                pipeline_payload: options.pipeline_payload,
                 record_kernel_timing: Cell::new(false),
-                mtp_step: Cell::new(false),
-                mtp_device_embed: Cell::new(false),
-                active_device_input_slot: Cell::new(0),
                 head_topk: Cell::new(false),
                 head_topk_fast20: Cell::new(false),
                 head_topk_presence20: Cell::new(false),
-                last_step_presence_applied: Cell::new(false),
                 head_topk_batch_presence20: Cell::new(false),
-                head_last_row_only: Cell::new(false),
-                step_kind: Cell::new(StepKind::Reference),
+                step_kind: Cell::new(StepKind::GenerationDecode),
                 skip_prefill_lm_head: Cell::new(false),
-                qsa_skip_ring_write: Cell::new(false),
-                reuse_batch_draft_selection: false,
-                prefill_last_rows: RefCell::new(PrefillLastRows::default()),
+                prefill_last_rows: RefCell::default(),
                 timed_kernels: RefCell::new(Vec::new()),
-                timing_stamp: Cell::new(TimingStamp::default()),
-                stage_timing: StageTiming::default(),
+                timing_section: Cell::default(),
             },
             timing,
         ))
@@ -8188,23 +5276,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         &self.layers
     }
 
-    /// Number of executed layers whose routed MoE experts are offloaded to host RAM.
-    pub fn moe_offloaded_layers(&self) -> usize {
-        self.moe_offload
-            .as_ref()
-            .map_or(0, moe_offload::MarlinOffloadState::offloaded_layer_count)
-    }
-
     /// Cumulative `(hits, misses)` across all per-layer offloaded MoE expert LRU caches.
     pub fn moe_expert_cache_stats(&self) -> (u64, u64) {
         self.moe_offload
             .as_ref()
             .map_or((0, 0), moe_offload::MarlinOffloadState::cache_stats)
-    }
-
-    /// Whether whole-step CUDA graph capture is active on this executor.
-    pub fn cuda_graph_enabled(&self) -> bool {
-        self.cuda_graph
     }
 
     fn is_moe_offloaded(&self, layer: u32) -> bool {
@@ -8213,32 +5289,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             .is_some_and(|offload| offload.contains_layer(layer))
     }
 
-    /// Per executed layer, in range order: whether it is a QSA layer.
-    pub fn layer_kinds(&self) -> impl Iterator<Item = bool> + '_ {
-        self.states.iter().map(|pool| pool.qsa().is_some())
-    }
-
-    /// Device bytes by component, as checked against free memory at load.
-    pub fn footprint(&self) -> &DeviceFootprint {
-        &self.footprint
-    }
-
     /// Requests this executor can hold at once (`ExecutorOptions::slots`).
     pub fn slot_count(&self) -> usize {
         self.slots.len()
     }
 
-    /// Device bytes of the pools that hold one region per slot; part of [`Self::footprint`].
-    pub fn slot_pool_bytes(&self) -> usize {
-        self.slot_pool_bytes
-    }
-
     pub fn has_final_head(&self) -> bool {
         self.final_head
-    }
-
-    pub fn has_mtp_head(&self) -> bool {
-        self.mtp_head
     }
 
     /// Exports this executor's cached cuBLASLt BF16 GEMM plans as a static JSON table.
@@ -8246,25 +5303,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.blas.as_ref().map(|(blas, _)| blas.export_tuning())
     }
 
-    /// A shared handle to this executor's uploaded `lm_head.weight`, for an
-    /// executor on the same context loaded with `external_lm_head` (the MTP
-    /// drafter sharing rank 1's head, docs/mtp.md). None without one.
-    #[cfg(test)]
-    pub(crate) fn load_non_strict_for_test(
-        ctx: &'ctx Context,
-        package: ExecutionPackage<'_>,
-        kernels_dir: &Path,
-        options: &ExecutorOptions,
-    ) -> Result<Self, ExecutorError> {
-        let (exec, _) = Self::load_timed_impl(ctx, package, kernels_dir, false, options)?;
-        Ok(exec)
-    }
-
     #[cfg(test)]
     pub(crate) fn head_argmax_address(&self) -> u64 {
         self.scratch.head_argmax.address()
     }
 
+    /// A shared handle to this executor's uploaded `lm_head.weight`, for the
+    /// DFlash2 drafter on the same context. None without one.
     pub fn shared_lm_head(&self) -> Option<SharedLmHead<'ctx>> {
         match self.tensors.get("lm_head.weight") {
             Some(TensorBuffer::Bf16(buffer)) => Some(SharedLmHead {
@@ -8310,273 +5355,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.embedding.clone()
     }
 
-    pub fn stream(&self) -> &Stream<'ctx> {
-        &self.stream
-    }
-
-    /// A shared handle to this executor's `--qwen-slim-scratch` QSA step-scratch
-    /// buffers (`gated`, `selection`, `scores`), for a co-resident sequential
-    /// executor on the same CUDA context (e.g., the GPU-1 MTP drafter sharing
-    /// rank 1's QSA step scratch). Returns `None` unless `--qwen-slim-scratch`
-    /// is enabled and this range contains at least one QSA layer.
-    pub fn shared_qsa_step_scratch(&self) -> Option<SharedQsaStepScratch<'ctx>> {
-        if !self.qwen_slim_scratch {
-            return None;
-        }
-        let qsa = self.qsa.as_ref()?;
-        let caches = self.states.iter().find_map(LayerPools::qsa)?;
-        Some(SharedQsaStepScratch {
-            gated: caches.gated.share(),
-            selection: caches.selection.share(),
-            scores: caches.scores.share(),
-            context_raw: self.context.raw_handle(),
-            max_context: qsa.max_context,
-            max_flat_rows: self.max_flat_rows,
-        })
-    }
-
     /// Drops the BF16 `lm_head.weight` tensor that was temporarily retained via
-    /// [`ExecutorOptions::defer_replaced_lm_head_drop`] so an MTP drafter could
-    /// share or quantize from it during startup. Returns `true` if dropped.
-    pub fn drop_replaced_bf16_lm_head(&mut self) -> bool {
-        if !self
+    /// [`ExecutorOptions::defer_replaced_lm_head_drop`] so a drafter could
+    /// share or quantize from it during startup.
+    pub fn drop_replaced_bf16_lm_head(&mut self) {
+        if self
             .projections
             .get("lm_head.weight")
             .is_some_and(|p| p.replace)
         {
-            return false;
+            self.tensors.remove("lm_head.weight");
         }
-        if let Some(removed) = self.tensors.remove("lm_head.weight") {
-            let actually_freed = matches!(&removed, TensorBuffer::Bf16(buf) if buf.is_unique());
-            drop(removed);
-            if actually_freed && let Some(bytes) = self.deferred_replaced_lm_head_bytes.take() {
-                self.footprint.weights = self.footprint.weights.saturating_sub(bytes);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Quantizes this executor's uploaded BF16 head for a drafter on the same context.
-    pub fn quantized_lm_head(&self) -> Result<QuantizedLmHead<'ctx>, ExecutorError> {
-        let Some(TensorBuffer::Bf16(buffer)) = self.tensors.get("lm_head.weight") else {
-            return Err(ExecutorError::MissingTensor("lm_head.weight".to_owned()));
-        };
-        let expected_elems = self.model.vocab_size * self.model.hidden_size;
-        if self.initialize_states && buffer.len() != expected_elems {
-            return Err(ExecutorError::InvalidPackage(
-                "lm_head has the wrong element count".to_owned(),
-            ));
-        }
-        let columns = if self.initialize_states || buffer.len() == expected_elems {
-            self.model.hidden_size
-        } else {
-            buffer.len()
-        };
-        QuantizedLmHead::from_bf16(self.context, &self.stream, buffer, columns)
-    }
-
-    /// The pruned variant of [`Self::quantized_lm_head`]: gathers and
-    /// quantizes only `vocab`'s rows of this executor's BF16 head.
-    pub fn quantized_lm_head_pruned(
-        &self,
-        vocab: &DraftVocab,
-    ) -> Result<QuantizedLmHead<'ctx>, ExecutorError> {
-        let Some(TensorBuffer::Bf16(buffer)) = self.tensors.get("lm_head.weight") else {
-            return Err(ExecutorError::MissingTensor("lm_head.weight".to_owned()));
-        };
-        let expected_elems = self.model.vocab_size * self.model.hidden_size;
-        if self.initialize_states && buffer.len() != expected_elems {
-            return Err(ExecutorError::InvalidPackage(
-                "lm_head has the wrong element count".to_owned(),
-            ));
-        }
-        let columns = if self.initialize_states || buffer.len() == expected_elems {
-            self.model.hidden_size
-        } else {
-            buffer.len()
-        };
-        QuantizedLmHead::from_bf16_pruned(self.context, &self.stream, buffer, columns, vocab)
-    }
-
-    /// Logit rows this executor's head produces: the pruned row
-    /// count for a pruned quantized drafter, else the full vocabulary. The
-    /// verify head (`final_head`) always takes the full width.
-    fn head_vocab_rows(&self) -> usize {
-        if self.mtp_head
-            && self.draft_head != DraftHead::Bf16
-            && let Some(vocab) = &self.draft_vocab
-        {
-            return vocab.len();
-        }
-        self.model.vocab_size
-    }
-
-    /// Installs a shared `lm_head.weight` from another executor on this
-    /// context. Only for a head executor whose package carried none
-    /// (`external_lm_head`); steps before installation fail with
-    /// `MissingTensor`, never a wrong buffer.
-    pub fn install_shared_lm_head(
-        &mut self,
-        shared: SharedLmHead<'ctx>,
-    ) -> Result<(), ExecutorError> {
-        if !self.head_active() {
-            return Err(ExecutorError::InvalidPackage(
-                "only a head executor takes a shared lm_head".to_owned(),
-            ));
-        }
-        if self.mtp_head && self.draft_head != DraftHead::Bf16 {
-            return Err(ExecutorError::InvalidPackage(
-                "this drafter requires a quantized lm_head".to_owned(),
-            ));
-        }
-        // Strict loads (production) enforce the real head size; non-strict
-        // mock loads carry dummy 1-element tensors throughout.
-        if self.initialize_states
-            && shared.buffer.len() != self.model.vocab_size * self.model.hidden_size
-        {
-            return Err(ExecutorError::InvalidPackage(
-                "shared lm_head has the wrong element count".to_owned(),
-            ));
-        }
-        if self.tensors.contains_key("lm_head.weight") {
-            return Err(ExecutorError::InvalidPackage(
-                "this executor already has an lm_head.weight".to_owned(),
-            ));
-        }
-        self.tensors.insert(
-            "lm_head.weight".to_owned(),
-            TensorBuffer::Bf16(shared.buffer),
-        );
-        Ok(())
-    }
-
-    pub fn install_w4_lm_head(&mut self, source: SharedLmHead<'ctx>) -> Result<(), ExecutorError> {
-        let rows = self.head_vocab_rows();
-        if !self.mtp_head
-            || self.draft_head != DraftHead::W4a16
-            || self.tensors.contains_key("lm_head.sm80_w4a16_q.marlin")
-            || source.buffer.len() != self.model.vocab_size * self.model.hidden_size
-        {
-            return Err(ExecutorError::InvalidPackage(
-                "W4A16 draft head needs the full BF16 donor and an empty W4A16 drafter".into(),
-            ));
-        }
-        let ids = if let Some(vocab) = &self.draft_vocab {
-            let map = self.context.allocate::<i32>(rows)?;
-            let mut pinned = self.stream.allocate_pinned::<i32>(rows)?;
-            pinned.as_mut_slice()?.copy_from_slice(vocab.ids());
-            self.stream.copy_from_host_async(&pinned, &map)?;
-            self.stream.synchronize()?;
-            Some(map)
-        } else {
-            None
-        };
-        let dense = self
-            .marlin_dense
-            .as_ref()
-            .expect("W4A16 drafter loads dense Marlin");
-        let (q, s) = dense.quantize_u4(
-            &self.stream,
-            &source.buffer,
-            ids.as_ref(),
-            rows,
-            self.model.hidden_size,
-        )?;
-        self.tensors
-            .insert("lm_head.sm80_w4a16_q.marlin".into(), TensorBuffer::U8(q));
-        self.tensors.insert(
-            "lm_head.sm80_w4a16_scale.marlin".into(),
-            TensorBuffer::Bf16(s),
-        );
-        if let Some(map) = ids {
-            self.tensors
-                .insert("lm_head.sm80_w8a16_id_map".into(), TensorBuffer::I32(map));
-        }
-        Ok(())
-    }
-
-    pub fn install_quantized_lm_head(
-        &mut self,
-        head: QuantizedLmHead<'ctx>,
-    ) -> Result<(), ExecutorError> {
-        if !self.mtp_head || self.draft_head != DraftHead::W8a16 {
-            return Err(ExecutorError::InvalidPackage(
-                "only a W8A16 MTP drafter takes a quantized lm_head".to_owned(),
-            ));
-        }
-        // A pruned head and a pruned-vocabulary drafter must agree: a
-        // mismatch would either read a missing id map or silently run
-        // the full head the footprint never budgeted.
-        if self.draft_vocab.is_some() != head.id_map.is_some() {
-            return Err(ExecutorError::InvalidPackage(
-                "quantized lm_head pruning does not match the drafter's draft vocabulary"
-                    .to_owned(),
-            ));
-        }
-        let rows = self.head_vocab_rows();
-        if self.initialize_states
-            && (head.quantized.len() != rows * self.model.hidden_size
-                || head.scales.len() != rows
-                || head.rows != rows
-                || head.id_map.as_ref().is_some_and(|map| map.len() != rows))
-        {
-            return Err(ExecutorError::InvalidPackage(
-                "quantized lm_head has the wrong shape".to_owned(),
-            ));
-        }
-        if self.tensors.contains_key("lm_head.weight")
-            || self.tensors.contains_key("lm_head.sm80_w8a16_q")
-            || self.tensors.contains_key("lm_head.sm80_w8a16_id_map")
-        {
-            return Err(ExecutorError::InvalidPackage(
-                "this executor already has an lm_head".to_owned(),
-            ));
-        }
-        self.tensors.insert(
-            "lm_head.sm80_w8a16_q".to_owned(),
-            TensorBuffer::I8(head.quantized),
-        );
-        self.tensors.insert(
-            "lm_head.sm80_w8a16_scale".to_owned(),
-            TensorBuffer::F32(head.scales),
-        );
-        if let Some(id_map) = head.id_map {
-            self.tensors.insert(
-                "lm_head.sm80_w8a16_id_map".to_owned(),
-                TensorBuffer::I32(id_map),
-            );
-        }
-        // Dense Marlin serves the draft head only when its rows are
-        // already a multiple of Marlin's largest N tile (full vocab
-        // and the 65536-row pruned head both are): the repacked copy
-        // then has exactly `rows` rows, so the argmax's logit stride
-        // and id map stay valid. Padded shapes keep the Triton GEMV.
-        let marlin_head = self.marlin_dense.is_some() && rows == marlin_dense::padded_n(rows);
-        if self.marlin_dense.is_some() {
-            eprintln!(
-                "draft head: {rows} rows served by {}",
-                if marlin_head {
-                    "dense Marlin"
-                } else {
-                    "the Triton GEMV (rows not a multiple of 128)"
-                }
-            );
-        }
-        if let Some(dense) = &self.marlin_dense
-            && marlin_head
-        {
-            dense.repack_tensor(
-                &self.stream,
-                &mut self.tensors,
-                "lm_head.sm80_w8a16_q",
-                "lm_head.sm80_w8a16_scale",
-                rows,
-                self.model.hidden_size,
-            )?;
-        }
-        Ok(())
     }
 
     /// The slot's PLE n-gram context (the two tokens before its next step).
@@ -8584,20 +5373,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(self.slots[self.validate_request(request)?].ngram_context)
     }
 
-    pub fn fast_commit(&self) -> bool {
-        self.fast_commit
-    }
-
-    /// Starts paging in the host rows a step of `token_ids` for `request`
-    /// would gather — its PLE n-gram rows (hashed against the slot's
-    /// committed context) and its embedding rows — without touching any
-    /// executor state, stream or staging buffer. Callers run it early
-    /// (MTP: while the drafter produces the verify tokens on the other
-    /// rank) so `stage_inputs` finds the pages resident. Ids for a
-    /// prefix of the step's tokens are the same ids the full step
-    /// computes, so a partial list (drafts known so far) is exact, not
-    /// speculative. `stage_inputs` issues the same hints again; repeats
-    /// are harmless.
     /// Maximum flattened rows / prefill chunk tokens this executor was allocated for (`80..=4096`).
     pub fn max_step_tokens(&self) -> usize {
         self.max_flat_rows
@@ -8608,102 +5383,17 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.max_decode_tokens
     }
 
-    pub fn prefetch_token_inputs(
-        &self,
-        request: Request,
-        token_ids: &[i64],
-    ) -> Result<(), ExecutorError> {
-        let index = self.validate_request(request)?;
-        if token_ids.is_empty() || token_ids.len() > self.max_flat_rows {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "prefetch takes 1..={} token ids",
-                self.max_flat_rows
-            )));
-        }
-        #[cfg(test)]
-        self.prefetch_calls
-            .borrow_mut()
-            .push((request, token_ids.to_vec()));
-        if let Some(pool) = &self.ple_pool {
-            pool.prefetch_async(vec![PrefetchRequest {
-                context: self.slots[index].ngram_context.to_vec(),
-                tokens: token_ids.to_vec(),
-            }]);
-            return Ok(());
-        }
-        if self.fast_ple_stage {
-            return Ok(());
-        }
-        if let Some(ple) = &self.ple {
-            let ids = ple
-                .host
-                .hash
-                .ids(token_ids, &self.slots[index].ngram_context);
-            ple.host.prefetch(&ids);
-        }
-        if let Some((_, table)) = self.embedding.as_ref().and_then(|host| host.get(EMBEDDING)) {
-            for &id in token_ids {
-                prefetch_embedding_row(table, id, self.model.hidden_size);
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether steps run the mixer + lm_head + argmax tail (rank 1 or the MTP drafter).
-    fn head_active(&self) -> bool {
-        self.final_head || self.mtp_head
-    }
-
-    /// Whether head outputs include per-token multi rows and all argmax ids.
-    fn wants_multi(&self) -> bool {
-        self.head_multi || self.mtp_head
-    }
-
-    pub fn has_pipeline_payload(&self) -> bool {
-        self.pipeline_payload
-    }
-
     /// Whether requests may omit streams and pass token ids for the executor to embed.
     pub fn has_embedding(&self) -> bool {
         self.embedding.is_some()
     }
 
-    /// The HC streams `[tokens, 4, H]` the executor stages for `ids`, when it can embed.
-    pub fn embed(&self, ids: &[i64]) -> Option<Vec<u16>> {
-        let (descriptor, table) = self.embedding.as_ref()?.get(EMBEDDING)?;
-        let vocab = descriptor.shape[0].get() as i64;
-        if ids.iter().any(|id| !(0..vocab).contains(id)) {
-            return None;
-        }
-        let hc_w = self.model.hc_width();
-        let mut streams = vec![0; ids.len() * hc_w];
-        for (&id, target) in ids.iter().zip(streams.chunks_exact_mut(hc_w)) {
-            embed_token(table, id, self.model.hidden_size, target);
-        }
-        Some(streams)
-    }
-
-    pub fn has_ple(&self) -> bool {
-        self.ple.is_some()
-    }
-
-    /// The PLE layer's index and host lookup, when the range has one.
-    pub fn ple_host(&self) -> Option<(u32, &PleHost)> {
-        self.ple
-            .as_ref()
-            .map(|ple| (self.layers[ple.position], ple.host.as_ref()))
-    }
-
     /// Lightweight cloneable handle to submit asynchronous speculative PLE/embedding
-    /// prefetches from GPU 1's verify/draft thread when `--fast-ple-stage` is active.
+    /// prefetches from another thread when `--fast-ple-stage` is active.
     pub fn ple_prefetcher(&self) -> Option<PlePrefetcher> {
         self.ple_pool
             .as_ref()
             .map(|pool| PlePrefetcher::from_pool(Arc::clone(pool)))
-    }
-
-    pub fn tolerance(&self, name: &str) -> Option<Tolerance> {
-        self.tolerances.get(name).copied()
     }
 
     pub fn acquire(&mut self) -> Result<Request, ExecutorError> {
@@ -8747,33 +5437,25 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         // A fresh request has no tokens before position 0 (model_state.py:95-121).
         let eos = self.ple.as_ref().map_or(0, |ple| ple.host.hash.eos());
-        let slot = &mut self.slots[index];
+        let slot = self.reset_slot(index);
         slot.state = SlotState::Ready;
-        slot.recurrent_index = 0;
-        slot.position = 0;
         slot.ngram_context = [eos; 2];
-        slot.step_tokens.fill(0);
-        slot.used_qsa_ring_snapshot = false;
-        slot.uses_c1_shared_recurrent = false;
-        slot.qsa_ring_max_written = -1;
-        slot.delta_write_bank = 0;
-        slot.delta_pending = None;
-        slot.delta_step_base_row = 0;
-        slot.delta_step_write_bank = 0;
-        slot.conv_offset = 0;
-        slot.used_conv_window_commit = false;
-        slot.conv_invalidated = false;
+        Ok(Request {
+            slot: index as u8,
+            generation: self.generations[index],
+        })
+    }
+
+    /// Puts slot `index` back to `Slot::free` and forgets what its last request uploaded.
+    fn reset_slot(&mut self, index: usize) -> &mut Slot {
         self.scratch.output_tokens[index] = 0;
-        self.scratch.latest_step[index] = false;
         if let Some(bp) = &mut self.batch_presence_topk {
             bp.uploaded_mask_version[index] = 0;
             bp.uploaded_slot_generation[index] = 0;
         }
-        let generation = self.generations[index];
-        Ok(Request {
-            slot: index as u8,
-            generation,
-        })
+        let slot = &mut self.slots[index];
+        *slot = Slot::free(slot.step_tokens.len());
+        slot
     }
 
     /// Acquires a free slot holding a copy of `source`'s committed state
@@ -8791,7 +5473,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.slots[from].conv_invalidated {
             return Err(ExecutorError::InvalidBatch(
                 "cannot fork slot whose GDN conv state was invalidated by an aborted \
-                 window-commit step; reinitialize or release the slot"
+                 window-commit step; release the slot"
                     .to_owned(),
             ));
         }
@@ -8833,7 +5515,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         conv_len,
                     )?;
                     let src_row =
-                        self.physical_recurrent_row(from, from_recurrent_index) * rec_elems;
+                        (1 + from * self.recurrent_slot_stride + from_recurrent_index) * rec_elems;
                     let dst_recurrent_index = if from_recurrent_index >= MAX_TOKENS {
                         0
                     } else {
@@ -8886,7 +5568,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ple_elems,
             )?;
         }
-        let dst = &mut self.slots[index];
+        let dst = self.reset_slot(index);
         dst.state = SlotState::Ready;
         dst.recurrent_index = if from_recurrent_index >= MAX_TOKENS {
             0
@@ -8895,209 +5577,23 @@ impl<'ctx> Layer0Executor<'ctx> {
         };
         dst.position = from_position;
         dst.ngram_context = from_ngram_context;
-        dst.step_tokens.fill(0);
-        dst.used_qsa_ring_snapshot = false;
-        dst.uses_c1_shared_recurrent = false;
         dst.qsa_ring_max_written = from_qsa_ring_max_written;
-        dst.delta_write_bank = 0;
-        dst.delta_pending = None;
-        dst.delta_step_base_row = 0;
-        dst.delta_step_write_bank = 0;
         dst.conv_offset = from_conv_offset;
-        dst.used_conv_window_commit = false;
-        self.scratch.output_tokens[index] = 0;
-        self.scratch.latest_step[index] = false;
-        if let Some(bp) = &mut self.batch_presence_topk {
-            bp.uploaded_mask_version[index] = 0;
-            bp.uploaded_slot_generation[index] = 0;
-        }
         Ok(Request {
             slot: index as u8,
             generation: self.generations[index],
         })
     }
 
-    /// Starts a newly acquired, zeroed request at position -1 without uploading reference state.
+    /// Starts a newly acquired, zeroed request at position -1.
     pub fn initialize_fresh(&mut self, request: Request) -> Result<(), ExecutorError> {
-        self.initialize_fresh_at(request, -1)
-    }
-
-    fn initialize_fresh_at(
-        &mut self,
-        request: Request,
-        initial_position: i64,
-    ) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = self.validate_request(request)?;
         if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
-        if initial_position < -1
-            || self
-                .qsa
-                .as_ref()
-                .is_some_and(|qsa| initial_position >= qsa.max_context as i64)
-        {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "initial position {initial_position} is outside the request context"
-            )));
-        }
-        self.slots[index].position = initial_position;
-        self.slots[index].qsa_ring_max_written = initial_position;
-        Ok(())
-    }
-
-    pub fn initialize(
-        &mut self,
-        request: Request,
-        initial: &InitialState,
-    ) -> Result<(), ExecutorError> {
-        self.context.make_current()?;
-        let index = self.validate_request(request)?;
-        if self.slots[index].is_pending() {
-            return Err(ExecutorError::StepPending);
-        }
-        let conv_hist_elems = self.model.gdn_conv_history_elements();
-        let rec_elems = self.model.gdn_recurrent_elements();
-        if initial.layers.len() != self.layers.len()
-            || self
-                .states
-                .iter()
-                .zip(&initial.layers)
-                .any(|(pool, layer)| {
-                    pool.gdn().is_some()
-                        && (layer.conv_history_bf16.len() != conv_hist_elems
-                            || layer.recurrent_f32.len() != rec_elems)
-                })
-        {
-            return Err(ExecutorError::InvalidBatch(
-                "initial state needs one GDN conv/recurrent state per layer".to_owned(),
-            ));
-        }
-        if let Some(qsa) = &self.qsa {
-            let before = initial.position + 1;
-            if before < 0 || before as usize >= qsa.max_context {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "position {} is outside the QSA context of {}",
-                    initial.position, qsa.max_context
-                )));
-            }
-            let before = before as usize;
-            for (pool, layer) in self.states.iter().zip(&initial.layers) {
-                let Some(caches) = pool.qsa() else {
-                    continue;
-                };
-                let empty = QsaHistory::default();
-                let history = layer.qsa.as_ref().unwrap_or(&empty);
-                // An open compression group (before % 4 != 0) is read back from the ring when it
-                // closes, so its rows must be supplied; a slot reused from another request
-                // still holds that request's ring otherwise.
-                let open_group = !before.is_multiple_of(COMPRESS_RATIO);
-                if layer.qsa.is_none() && before > 0
-                    || history.key_bf16.len() != before * QSA_ROW
-                    || history.value_bf16.len() != before * QSA_ROW
-                    || !(history.ring_bf16.is_empty() && !open_group
-                        || history.ring_bf16.len() == RING * INDEX_DIM)
-                    || history.compressed_bf16.len() != before / COMPRESS_RATIO * INDEX_DIM
-                {
-                    return Err(ExecutorError::InvalidBatch(
-                        "QSA history must cover positions 0..=position, with the ring rows of \
-                         an open compression group"
-                            .to_owned(),
-                    ));
-                }
-                let zero_ring = vec![0; RING * INDEX_DIM];
-                let ring = if history.ring_bf16.is_empty() {
-                    &zero_ring
-                } else {
-                    &history.ring_bf16
-                };
-                for (values, target, offset) in [
-                    (
-                        &history.key_bf16,
-                        &caches.key,
-                        index * qsa.max_context * QSA_ROW,
-                    ),
-                    (
-                        &history.value_bf16,
-                        &caches.value,
-                        index * qsa.max_context * QSA_ROW,
-                    ),
-                    (ring, &caches.ring, index * RING * INDEX_DIM),
-                    (
-                        &history.compressed_bf16,
-                        &caches.compressed,
-                        index * qsa.max_context / COMPRESS_RATIO * INDEX_DIM,
-                    ),
-                ] {
-                    if values.is_empty() {
-                        continue;
-                    }
-                    let mut host = self.stream.allocate_pinned::<u16>(values.len())?;
-                    host.as_mut_slice()?.copy_from_slice(values);
-                    self.stream.copy_from_host_range(&host, target, offset)?;
-                }
-            }
-        }
-        let mut ngram_context = self.slots[index].ngram_context;
-        if let Some(ple) = &self.ple {
-            let ple_elems = self.model.ple_state_elements();
-            if initial.ngram_context.len() != 2
-                || !(initial.ple_conv_bf16.is_empty() || initial.ple_conv_bf16.len() == ple_elems)
-            {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "initial PLE state needs 2 context tokens and a [{},{PLE_STATE_LEN}] history",
-                    self.model.hc_width()
-                )));
-            }
-            ngram_context.copy_from_slice(&initial.ngram_context);
-            let mut history = self.stream.allocate_pinned::<u16>(ple_elems)?;
-            history.as_mut_slice()?.fill(0);
-            if !initial.ple_conv_bf16.is_empty() {
-                history
-                    .as_mut_slice()?
-                    .copy_from_slice(&initial.ple_conv_bf16);
-            }
-            self.stream.copy_from_host_range(
-                &history,
-                &ple.state,
-                (index + 1) * ple_elems,
-            )?;
-        }
-        let conv_dim = self.model.gdn_conv_dim();
-        for (pool, layer) in self.states.iter().zip(&initial.layers) {
-            let Some(pool) = pool.gdn() else {
-                continue;
-            };
-            let mut conv = self.stream.allocate_pinned::<u16>(conv_dim * 7)?;
-            conv.as_mut_slice()?.fill(0);
-            for channel in 0..conv_dim {
-                conv.as_mut_slice()?[channel * 7..channel * 7 + 3]
-                    .copy_from_slice(&layer.conv_history_bf16[channel * 3..(channel + 1) * 3]);
-            }
-            let mut recurrent = self.stream.allocate_pinned::<f32>(rec_elems)?;
-            recurrent
-                .as_mut_slice()?
-                .copy_from_slice(&layer.recurrent_f32);
-            self.stream
-                .copy_from_host_range(&conv, &pool.conv, (index + 1) * conv_dim * 7)?;
-            self.stream.copy_from_host_range(
-                &recurrent,
-                &pool.recurrent,
-                (1 + index * self.recurrent_slot_stride) * rec_elems,
-            )?;
-        }
-        self.slots[index].recurrent_index = 0;
-        self.slots[index].position = initial.position;
-        self.slots[index].ngram_context = ngram_context;
-        self.slots[index].qsa_ring_max_written = initial.position;
-        self.slots[index].delta_write_bank = 0;
-        self.slots[index].delta_pending = None;
-        self.slots[index].delta_step_base_row = 0;
-        self.slots[index].delta_step_write_bank = 0;
-        self.slots[index].conv_offset = 0;
-        self.slots[index].used_conv_window_commit = false;
-        self.slots[index].conv_invalidated = false;
+        self.slots[index].position = -1;
+        self.slots[index].qsa_ring_max_written = -1;
         Ok(())
     }
 
@@ -9170,24 +5666,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if self.slots[index].is_pending() {
             return Err(ExecutorError::StepPending);
         }
-        self.slots[index].state = SlotState::Free;
-        self.slots[index].recurrent_index = 0;
-        self.slots[index].used_qsa_ring_snapshot = false;
-        self.slots[index].uses_c1_shared_recurrent = false;
-        self.slots[index].qsa_ring_max_written = -1;
-        self.slots[index].delta_write_bank = 0;
-        self.slots[index].delta_pending = None;
-        self.slots[index].delta_step_base_row = 0;
-        self.slots[index].delta_step_write_bank = 0;
-        self.slots[index].conv_offset = 0;
-        self.slots[index].used_conv_window_commit = false;
-        self.slots[index].conv_invalidated = false;
-        self.scratch.output_tokens[index] = 0;
-        self.scratch.latest_step[index] = false;
-        if let Some(bp) = &mut self.batch_presence_topk {
-            bp.uploaded_mask_version[index] = 0;
-            bp.uploaded_slot_generation[index] = 0;
-        }
+        self.reset_slot(index);
         self.samplers[index] = None;
         self.generations[index] = self.generations[index]
             .checked_add(1)
@@ -9199,10 +5678,6 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// (docs/sampling.md): every generation step that includes it also
     /// launches `lm_topk`, and its output tokens are drawn on the host. A
     /// greedy `sampling` changes nothing. A fork does not inherit it.
-    ///
-    /// On the MTP drafter (`--draft-sampling`) the token drawn is the last
-    /// row's draft, from the drafter's own candidates without penalties,
-    /// and the step reports the [`sample::Proposal`] behind it.
     pub fn set_sampling(
         &mut self,
         request: Request,
@@ -9211,9 +5686,9 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         self.context.make_current()?;
         let index = self.validate_request(request)?;
-        if !self.head_active() || !self.kernels.contains_key("lm_topk") {
+        if !self.final_head || !self.kernels.contains_key("lm_topk") {
             return Err(ExecutorError::InvalidBatch(
-                "sampling needs a final_head or mtp_head executor and a kernel set with lm_topk"
+                "sampling needs a final_head executor and a kernel set with lm_topk"
                     .to_owned(),
             ));
         }
@@ -9225,7 +5700,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut sampler = sample::SlotSampler::new(sampling, reply_start as u64);
         if self.fast_presence_topk20
             && self.final_head
-            && !self.mtp_head
             && sampling.fits_presence_topk_fast(topk_cuda::TOPK_FAST as u32)
         {
             if self.presence_topk.is_none() {
@@ -9246,7 +5720,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if self.fast_batch_topk
             && self.final_head
-            && !self.mtp_head
             && sampling.fits_batch_presence_topk_fast(topk_cuda::TOPK_FAST as u32)
         {
             if self.batch_presence_topk.is_none() {
@@ -9264,11 +5737,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    /// Enables or disables per-step draft confidence on an `mtp_head` executor
     fn ensure_topk_buffers(&mut self) -> Result<(), ExecutorError> {
         // Allocated on first use and then kept (graph nodes name the device pair), so a
-        // server that never samples or uses tree top-k makes the driver calls it made
-        // before sampling existed.
+        // server that never samples makes the driver calls it made before sampling existed.
         if self.topk.is_none() {
             let rows = self.max_flat_rows * sample::TOP_K_MAX;
             self.topk = Some(TopkBuffers {
@@ -9278,28 +5749,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 host_ids: self.context.allocate_pinned(rows)?,
             });
         }
-        Ok(())
-    }
-
-    /// Enables reporting `draft_confidence` (`proposal.drawn_prob()`) from
-    /// sampled MTP draft steps (`--adaptive-mtp`, Unit P13). Greedy slots
-    /// (`sampler == None`) keep `draft_confidence = None` and never launch
-    /// `lm_topk` or early-exit unless `--mtp-tree` is also enabled, guaranteeing
-    /// zero greedy overhead and bit-exact greedy outputs when `--mtp-tree` is off.
-    pub fn set_draft_confidence(&mut self, enabled: bool) -> Result<(), ExecutorError> {
-        self.context.make_current()?;
-        if !enabled {
-            self.draft_confidence = false;
-            return Ok(());
-        }
-        if !self.mtp_head || !self.kernels.contains_key("lm_topk") {
-            return Err(ExecutorError::InvalidBatch(
-                "adaptive MTP draft confidence needs an mtp_head executor and a kernel set with \
-                 lm_topk"
-                    .to_owned(),
-            ));
-        }
-        self.draft_confidence = true;
         Ok(())
     }
 
@@ -9316,20 +5765,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             sampler.set_proposals(proposals);
         }
         Ok(())
-    }
-
-    /// One drafter head row's `lm_topk` candidates as token ids: a pruned
-    /// head's rows map through the draft vocabulary.
-    fn draft_candidates(&self, logits: &[f32], rows: &[i32]) -> (Vec<f32>, Vec<i32>) {
-        let vocab = self
-            .draft_vocab
-            .as_ref()
-            .filter(|_| self.draft_head != DraftHead::Bf16);
-        let ids = rows
-            .iter()
-            .map(|row| vocab.map_or(*row, |vocab| vocab.ids()[*row as usize]))
-            .collect();
-        (logits.to_vec(), ids)
     }
 
     pub fn committed_position(&self, request: Request) -> Result<i64, ExecutorError> {
@@ -9350,47 +5785,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.commit(request, accepted)
     }
 
-    /// Moves a slot's committed position back to `position` (docs/mtp.md).
-    /// Only for executors whose state is position-indexed — no GDN pools, no
-    /// PLE (the MTP drafter): speculative QSA rows past the new position are
-    /// overwritten by later steps and never read, exactly vLLM's seq_len
-    /// truncation after rejection. Requires no step in flight.
-    pub fn rewind(&mut self, request: Request, position: i64) -> Result<(), ExecutorError> {
-        self.context.make_current()?;
-        if self.states.iter().any(|pool| pool.gdn().is_some()) || self.ple.is_some() {
-            return Err(ExecutorError::InvalidPackage(
-                "rewind needs position-indexed state only (no GDN pools, no PLE)".to_owned(),
-            ));
-        }
-        let index = self.validate_request(request)?;
-        if self.slots[index].is_pending() {
-            return Err(ExecutorError::StepPending);
-        }
-        if position < -1 || position > self.slots[index].position {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "rewind to {position} from committed position {}",
-                self.slots[index].position
-            )));
-        }
-        if self.qsa.is_some() && position >= 0 {
-            let ratio = qsa::COMPRESS_RATIO as i64;
-            if (position + 1) % ratio != 0 {
-                let open_start = position - (position % ratio);
-                let max_written = self.slots[index].qsa_ring_max_written;
-                if max_written >= open_start + qsa::RING as i64 {
-                    return Err(ExecutorError::InvalidBatch(format!(
-                        "QSA ring clobber on rewind to {position}: open compression group starts \
-                         at {open_start}, ring size {} was overwritten by position {max_written}",
-                        qsa::RING
-                    )));
-                }
-            }
-        }
-        self.slots[index].position = position;
-        self.slots[index].qsa_ring_max_written = position;
-        Ok(())
-    }
-
     fn validate_request(&self, request: Request) -> Result<usize, ExecutorError> {
         let index = request.slot_index();
         let slot = self.slots.get(index).ok_or(ExecutorError::InvalidRequest)?;
@@ -9403,120 +5797,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(index)
     }
 
-    pub fn step(&mut self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
-        self.context.make_current()?;
-        self.validate_batch(batch)?;
-        self.materialize_other_c1_shared_recurrent_owners(batch)?;
-        let has_c1_shared = self.c1_shared_recurrent_base.is_some();
-        for (begun, decode) in batch.iter().enumerate() {
-            let index = decode.request.slot_index();
-            if let Err(error) = self.slots[index].begin_step(StepKind::Reference) {
-                for prev in &batch[..begun] {
-                    let _ = self.slots[prev.request.slot_index()].abort_step();
-                }
-                return Err(error);
-            }
-            self.slots[index].uses_c1_shared_recurrent =
-                has_c1_shared && decode.token_count_for(self.model) > MAX_TOKENS;
-        }
-        let mut step_launched = false;
-        let outcome = self.step_inner(batch, &mut step_launched).and_then(|()| {
-            self.stream.synchronize()?;
-            self.collect_outputs(batch)
-        });
-        if let Err(error) = outcome {
-            let _ = self.context.make_current();
-            let _ = self.stream.synchronize();
-            for decode in batch {
-                let slot = &mut self.slots[decode.request.slot_index()];
-                if step_launched && (slot.used_conv_window_commit || slot.conv_offset > 0) {
-                    slot.conv_invalidated = true;
-                }
-                let _ = slot.abort_step();
-            }
-            return Err(error);
-        }
-        outcome
-    }
-
-    pub fn step_timed(
-        &mut self,
-        batch: &[DecodeRequest],
-    ) -> Result<(StepOutput, StepTiming), ExecutorError> {
-        let mut timing = self.run_timed(batch)?;
-        let started = Instant::now();
-        let output = self.collect_outputs(batch)?;
-        timing.output_download_seconds = started.elapsed().as_secs_f64();
-        Ok((output, timing))
-    }
-
     pub fn step_generation_timed(
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, true, true, StepKind::GenerationDecode)
-    }
-
-    /// A generation step (final-state-only with `prefill`) that leaves the
-    /// pre-mixer multi rows on device: outputs carry every row's argmax and
-    /// an empty `multi_bf16`, and [`Self::device_multi_rows`] names the rows
-    /// for a drafter step in the same CUDA context.
-    pub fn step_generation_keep_multi(
-        &mut self,
-        batch: &[DecodeRequest],
-        prefill: bool,
-    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        let kind = if prefill {
-            StepKind::GenerationPrefill
-        } else {
-            StepKind::GenerationDecode
-        };
-        self.step_generation_inner(batch, true, false, kind)
-    }
-
-    /// `request`'s multi rows from this executor's latest generation step.
-    /// A request that was not in that step is rejected: its rows have been
-    /// overwritten. A handle is only good until this executor steps again;
-    /// callers take it after a step and consume it before the next one.
-    pub fn device_multi_rows(&self, request: Request) -> Result<DeviceMultiRows, ExecutorError> {
-        let slot = self.validate_request(request)?;
-        let rows = self.scratch.output_tokens[slot];
-        if !self.wants_multi()
-            || rows == 0
-            || !self.scratch.latest_step[slot]
-            || self.scratch.output_generation[slot] != request.generation
-        {
-            return Err(ExecutorError::InvalidBatch(
-                "no multi rows on device for this request (needs a head_multi or mtp_head \
-                 executor whose latest step included it)"
-                    .to_owned(),
-            ));
-        }
-        if self.scratch.last_step_head_compacted {
-            return Ok(DeviceMultiRows {
-                buffer: self.scratch.streams_a.raw_address(),
-                context: self.context.raw_handle(),
-                first_row: self.scratch.output_compacted_row[slot],
-                rows: 1,
-            });
-        }
-        Ok(DeviceMultiRows {
-            buffer: self.scratch.streams_a.raw_address(),
-            context: self.context.raw_handle(),
-            first_row: self.scratch.output_compact[slot][0],
-            rows,
-        })
-    }
-
-    /// Like [`Self::step_generation_timed`] but leaves the PP payload on
-    /// device (in `scratch.streams_a`) instead of downloading it: the peer
-    /// payload path copies it straight into the next rank's inputs
-    /// (`copy_peer_payload_into_inputs`). Outputs carry empty payloads.
-    pub fn step_generation_timed_keep_payload(
-        &mut self,
-        batch: &[DecodeRequest],
-    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, false, true, StepKind::GenerationDecode)
+        self.step_generation(batch, StepKind::GenerationDecode)
     }
 
     /// Explicit final-state-only prefill, including a multi-request batch
@@ -9525,726 +5810,84 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, true, true, StepKind::GenerationPrefill)
-    }
-
-    /// [`Self::step_generation_prefill_timed`] with the payload left on device.
-    pub fn step_generation_prefill_timed_keep_payload(
-        &mut self,
-        batch: &[DecodeRequest],
-    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(batch, false, true, StepKind::GenerationPrefill)
+        self.step_generation(batch, StepKind::GenerationPrefill)
     }
 
     /// Prompt chunks that retain the legacy decode-shaped launches when short.
     fn step_generation_prompt(
         &mut self,
         batch: &[DecodeRequest],
-        download_payload: bool,
-        download_multi: bool,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner(
-            batch,
-            download_payload,
-            download_multi,
-            StepKind::GenerationPrompt,
-        )
-    }
-
-    pub fn fast_pipeline_stage(&self) -> bool {
-        self.fast_pipeline_stage
-    }
-
-    pub fn fast_ple_stage(&self) -> bool {
-        self.fast_ple_stage
-    }
-
-    /// Prepares pure-host staging buffers (PLE n-gram ids, embed/PLE gather,
-    /// QSA positions/page-tables, metadata) without issuing any CUDA calls or
-    /// touching device buffers, so callers can overlap host staging with a peer
-    /// payload copy wait before launching the step.
-    #[cfg(test)]
-    pub(crate) fn prepare_generation_staging(
-        &mut self,
-        batch: &[DecodeRequest],
-        kind: StepKind,
-    ) -> Result<PreparedHostStaging, ExecutorError> {
-        self.prepare_generation_staging_with_lookahead(batch, kind, None)
-            .map(|(prepared, _)| prepared)
+        self.step_generation(batch, StepKind::GenerationPrompt)
     }
 
     fn resolve_generation_step_kind(&self, batch: &[DecodeRequest], kind: StepKind) -> StepKind {
-        if batch.len() == 1
-            && (batch[0].token_count_for(self.model) > self.max_decode_tokens
-                || (self.has_gdn
-                    && self.c1_shared_recurrent_base.is_some()
-                    && kind == StepKind::GenerationPrompt
-                    && batch[0].token_count_for(self.model) > MAX_TOKENS))
-        {
+        if batch.len() == 1 && batch[0].token_count_for(self.model) > self.max_decode_tokens {
             StepKind::GenerationPrefill
         } else {
             kind
         }
     }
 
-    fn has_other_pending_c1_shared_recurrent_owner(&self, batch: &[DecodeRequest]) -> bool {
-        self.slots.iter().enumerate().any(|(slot_index, slot)| {
-            slot.is_pending()
-                && (slot.uses_c1_shared_recurrent || slot.recurrent_index >= MAX_TOKENS)
-                && !batch
-                    .iter()
-                    .any(|decode| decode.request.slot_index() == slot_index)
-        })
-    }
-
-    /// Physical row index in `pool.recurrent` for `(slot_index, recurrent_index)`.
-    fn physical_recurrent_row(&self, slot_index: usize, recurrent_index: usize) -> usize {
-        if let Some(shared_base) = self.c1_shared_recurrent_base
-            && recurrent_index >= MAX_TOKENS
-        {
-            shared_base + (recurrent_index - MAX_TOKENS)
-        } else {
-            1 + slot_index * self.recurrent_slot_stride + recurrent_index
-        }
-    }
-
-    /// Lazily copies `slot_index`'s active committed recurrent row from `c1_shared_recurrent_base`
-    /// back to its private row 0 (`1 + slot_index * MAX_TOKENS`) and resets `recurrent_index = 0`.
-    fn materialize_c1_shared_recurrent_slot(
-        &mut self,
-        slot_index: usize,
-    ) -> Result<(), ExecutorError> {
-        let Some(shared_base) = self.c1_shared_recurrent_base else {
-            return Ok(());
-        };
-        let recurrent_index = self.slots[slot_index].recurrent_index;
-        if recurrent_index < MAX_TOKENS {
-            return Ok(());
-        }
-        let rec_elems = self.model.gdn_recurrent_elements();
-        let src = (shared_base + (recurrent_index - MAX_TOKENS)) * rec_elems;
-        let dst = (1 + slot_index * MAX_TOKENS) * rec_elems;
-        for pool in self.states.iter().filter_map(LayerPools::gdn) {
-            self.stream
-                .copy_device_range(&pool.recurrent, src, &pool.recurrent, dst, rec_elems)?;
-        }
-        self.slots[slot_index].recurrent_index = 0;
-        Ok(())
-    }
-
-    /// Before a `> MAX_TOKENS` decode step writes `c1_shared_recurrent_base`, lazily copy any
-    /// other ready slot's retained shared recurrent row back to its private row 0 so zero-copy
-    /// solo ownership transfers cleanly across requests.
-    fn materialize_other_c1_shared_recurrent_owners(
+    fn step_generation(
         &mut self,
         batch: &[DecodeRequest],
-    ) -> Result<(), ExecutorError> {
-        if self.step_kind.get().is_prefill()
-            || self.c1_shared_recurrent_base.is_none()
-            || !batch
-                .iter()
-                .any(|decode| decode.token_count_for(self.model) > MAX_TOKENS)
-        {
-            return Ok(());
-        }
-        for slot_index in 0..self.slots.len() {
-            if self.slots[slot_index].recurrent_index >= MAX_TOKENS
-                && !self.slots[slot_index].is_pending()
-                && !batch
-                    .iter()
-                    .any(|decode| decode.request.slot_index() == slot_index)
-            {
-                self.materialize_c1_shared_recurrent_slot(slot_index)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// [`Self::prepare_generation_staging`], consuming a pure-CPU
-    /// [`PreparedPleAndEmbed`] lookahead when `(request, position,
-    /// ngram_context, token_ids)` match 100% identically. Returns
-    /// `(prepared, lookahead_hit)`.
-    #[cfg(test)]
-    pub(crate) fn prepare_generation_staging_with_lookahead(
-        &mut self,
-        batch: &[DecodeRequest],
-        kind: StepKind,
-        lookahead: Option<PreparedPleAndEmbed>,
-    ) -> Result<(PreparedHostStaging, bool), ExecutorError> {
-        let resolved = self.resolve_generation_step_kind(batch, kind);
-        let previous = self.step_kind.replace(resolved);
-        let result = self
-            .validate_batch(batch)
-            .and_then(|()| self.prepare_host_staging_with(batch, lookahead));
-        self.step_kind.set(previous);
-        result
-    }
-
-    /// Gathers the next single-request prefill's embedding and PLE rows from the host.
-    /// The packed path writes only to an idle lookahead buffer. Neither path submits
-    /// CUDA work, so the gather can run while the current chunk executes.
-    #[cfg(test)]
-    pub(crate) fn prepare_ple_and_embed_lookahead(
-        &self,
-        request: Request,
-        token_ids: &[i64],
-        position_delta: usize,
-        ple_context_override: Option<[i64; 2]>,
-        kind: StepKind,
-    ) -> Result<Option<PreparedPleAndEmbed>, ExecutorError> {
-        let slot_index = self.validate_request(request)?;
-        if token_ids.is_empty() || token_ids.len() > self.max_flat_rows {
-            return Ok(None);
-        }
-        let Some(table) = self
-            .embedding
-            .as_ref()
-            .zip(self.embed_ref)
-            .map(|(host, r)| host.bytes_at(r))
-        else {
-            return Ok(None);
-        };
-        let h = self.model.hidden_size;
-        let vocab = (table.len() / (h * 2)) as i64;
-        if token_ids.iter().any(|&id| !(0..vocab).contains(&id)) {
-            return Ok(None);
-        }
-        let slot = &self.slots[slot_index];
-        let expected_position = slot.position + position_delta as i64;
-        let expected_ngram_context = if self.ple.is_some() {
-            ple_context_override.unwrap_or(slot.ngram_context)
-        } else {
-            slot.ngram_context
-        };
-        let fast_ple = self.fast_ple_stage;
-        let prefill_madvise = kind.is_prefill()
-            || token_ids.len() > self.max_decode_tokens
-            || (self.has_gdn
-                && self.c1_shared_recurrent_base.is_some()
-                && kind == StepKind::GenerationPrompt
-                && token_ids.len() > MAX_TOKENS);
-        if matches!(
-            kind,
-            StepKind::GenerationPrefill | StepKind::GenerationPrompt
-        ) && let Some(packed) = &self.packed_lookahead
-        {
-            let mut packed = packed.borrow_mut();
-            let next = packed.next;
-            let Some(buffer_slot) = [next, 1 - next]
-                .into_iter()
-                .find(|&index| packed.buffers[index].as_slice().is_ok())
-            else {
-                // Both buffers are still owned by the stream. A missing hint uses
-                // ordinary staging, and cannot invalidate an in-flight transfer.
-                return Ok(None);
-            };
-            packed.next = 1 - buffer_slot;
-            packed.generations[buffer_slot] += 1;
-            let key = PackedLookaheadKey {
-                slot: buffer_slot,
-                generation: packed.generations[buffer_slot],
-            };
-            let PackedLookahead {
-                buffers, ple_ids, ..
-            } = &mut *packed;
-            ple_ids.clear();
-            if let Some(ple) = &self.ple {
-                ple.host
-                    .hash
-                    .ids_into(token_ids, &expected_ngram_context, ple_ids);
-            }
-            let len = packed_embed_ple_len_for(self.model, token_ids.len(), self.ple.is_some());
-            let (embed, raw_ple) = packed_embed_ple_slices_for(
-                self.model,
-                &mut buffers[buffer_slot].as_mut_slice()?[..len],
-                token_ids.len(),
-            );
-            if let Some(pool) = self.ple_pool.as_ref() {
-                pool.stage_embed_1x_and_ple_raw_fp8_parallel(
-                    token_ids,
-                    table,
-                    h,
-                    embed,
-                    self.ple
-                        .as_ref()
-                        .map(|ple| (ple.host.as_ref(), ple_ids.as_slice(), raw_ple)),
-                    true,
-                )
-                .map_err(ExecutorError::Ple)?;
-            } else {
-                for (&id, row) in token_ids.iter().zip(embed.chunks_exact_mut(h)) {
-                    crate::ple::embed_token_row(table, id, h, row);
-                }
-                if let Some(ple) = &self.ple {
-                    ple.host
-                        .gather(ple_ids, raw_ple)
-                        .map_err(ExecutorError::Ple)?;
-                }
-            }
-            return Ok(Some(PreparedPleAndEmbed {
-                request,
-                expected_position,
-                expected_ngram_context,
-                token_ids: token_ids.to_vec(),
-                packed: Some(key),
-                embed_bf16: Vec::new(),
-                ple_bf16: None,
-            }));
-        }
-        let mut ple_ids = Vec::new();
-        if let Some(ple) = &self.ple {
-            ple_ids.reserve(token_ids.len() * ple.host.hash.heads());
-            ple.host
-                .hash
-                .ids_into(token_ids, &expected_ngram_context, &mut ple_ids);
-            if !fast_ple {
-                ple.host.prefetch(&ple_ids);
-            }
-        }
-        if !fast_ple {
-            for &id in token_ids {
-                prefetch_embedding_row(table, id, h);
-            }
-        }
-        let mut embed_bf16 = vec![0u16; token_ids.len() * h];
-        let mut ple_bf16 = self
-            .ple
-            .as_ref()
-            .map(|_| vec![0u16; token_ids.len() * self.model.ple_embed]);
-        if fast_ple && let Some(pool) = self.ple_pool.as_ref() {
-            let ple_arg = self
-                .ple
-                .as_ref()
-                .zip(ple_bf16.as_deref_mut())
-                .map(|(ple, ple_out)| (ple.host.as_ref(), ple_ids.as_slice(), ple_out));
-            pool.stage_embed_and_ple_parallel(
-                token_ids,
-                table,
-                h,
-                1,
-                &mut embed_bf16,
-                ple_arg,
-                prefill_madvise,
-            )
-            .map_err(ExecutorError::Ple)?;
-        } else {
-            for (&id, dst) in token_ids.iter().zip(embed_bf16.chunks_exact_mut(h)) {
-                crate::ple::embed_token_row(table, id, h, dst);
-            }
-            if let (Some(ple), Some(ple_out)) = (&self.ple, ple_bf16.as_deref_mut()) {
-                if let Some(pool) = self.ple_pool.as_ref() {
-                    pool.gather_dequant_parallel_with(
-                        ple.host.as_ref(),
-                        &ple_ids,
-                        ple_out,
-                        prefill_madvise,
-                    )
-                    .map_err(ExecutorError::Ple)?;
-                } else {
-                    ple.host
-                        .gather_dequant_into(&ple_ids, ple_out)
-                        .map_err(ExecutorError::Ple)?;
-                }
-            }
-        }
-        Ok(Some(PreparedPleAndEmbed {
-            request,
-            expected_position,
-            expected_ngram_context,
-            token_ids: token_ids.to_vec(),
-            packed: None,
-            embed_bf16,
-            ple_bf16,
-        }))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn step_generation_prefill_prepared(
-        &mut self,
-        batch: &[DecodeRequest],
-        prepared: PreparedHostStaging,
-    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner_with(
-            batch,
-            true,
-            true,
-            StepKind::GenerationPrefill,
-            Some(prepared),
-        )
-    }
-
-    fn step_generation_inner(
-        &mut self,
-        batch: &[DecodeRequest],
-        download_payload: bool,
-        download_multi: bool,
         kind: StepKind,
     ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner_with(batch, download_payload, download_multi, kind, None)
-    }
-
-    fn step_generation_inner_with(
-        &mut self,
-        batch: &[DecodeRequest],
-        download_payload: bool,
-        download_multi: bool,
-        kind: StepKind,
-        prepared: Option<PreparedHostStaging>,
-    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        self.step_generation_inner_with_post_launch(
-            batch,
-            download_payload,
-            download_multi,
-            kind,
-            prepared,
-            false,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn step_generation_inner_with_post_launch(
-        &mut self,
-        batch: &[DecodeRequest],
-        download_payload: bool,
-        download_multi: bool,
-        kind: StepKind,
-        prepared: Option<PreparedHostStaging>,
-        sync_after_post_launch: bool,
-        mut extra_post_launch: Option<&mut dyn FnMut(&Self) -> Result<(), ExecutorError>>,
-    ) -> Result<(GenerationStepOutput, StepTiming), ExecutorError> {
-        if !self.pipeline_payload && !self.head_active() {
-            self.skip_prefill_lm_head.set(false);
-            self.qsa_skip_ring_write.set(false);
-            self.head_last_row_only.set(false);
-            self.active_device_input_slot.set(0);
-            self.mtp_device_embed.set(false);
-            return Err(ExecutorError::InvalidBatch(
-                "generation steps need pipeline_payload or a head".to_owned(),
-            ));
-        }
         let kind = self.resolve_generation_step_kind(batch, kind);
-        let skip_drafter_head = self.mtp_head
-            && (self.qwen_prefill_last_logits || self.mtp_prefill_cache_only)
-            && kind == StepKind::GenerationPrefill
-            && self.skip_prefill_lm_head.get()
-            && self.generation_logits.is_none()
-            && self.topk_check_logits.is_none();
         self.step_kind.set(kind);
-        if download_multi && batch.len() > 1 {
-            self.head_last_row_only.set(false);
-        }
+        // `--fast-draft-sampling` queues the downloads before the step's one wait.
         let fast_d2h = self.fast_draft_sampling;
-        let has_extra_post_launch = extra_post_launch.is_some();
-        let batched = batch.len() > 1;
-        let all_argmax_rows =
-            self.generation_multi.is_some() || self.dflash2_taps.is_some() || batched;
-        let total_rows = batch
-            .iter()
-            .map(|decode| decode.token_count_for(self.model))
-            .sum::<usize>();
-        let batch_head_compacted =
-            batched && self.head_last_row_only_active(batch.len() as u32, total_rows as u32);
-        let argmax_len = if batch_head_compacted {
-            batch.len()
-        } else if all_argmax_rows {
-            total_rows
-        } else {
-            1
-        };
         let mut argmax_first = 0usize;
-        let timed = if fast_d2h || has_extra_post_launch {
-            self.run_timed_with_post_launch(batch, None, prepared, sync_after_post_launch, |exec| {
-                if fast_d2h {
-                    argmax_first = if batch_head_compacted {
-                        0
-                    } else if all_argmax_rows {
-                        exec.scratch.output_compact[batch[0].request.slot_index()][0]
-                    } else {
-                        let decode = &batch[0];
-                        exec.scratch.output_compact[decode.request.slot_index()]
-                            [decode.token_count_for(exec.model) - 1]
-                    };
-                    if let Some(host) = &exec.generation_argmax {
-                        exec.stream.copy_to_host_range_len_async(
-                            &exec.scratch.head_argmax,
-                            argmax_first,
-                            host,
-                            argmax_len,
-                        )?;
-                        if exec.head_topk.get()
-                            && let Some(topk) = &exec.topk
-                        {
-                            let any_sampled = batch
-                                .iter()
-                                .any(|decode| exec.samplers[decode.request.slot_index()].is_some());
-                            let (first, len) = (
-                                argmax_first * sample::TOP_K_MAX,
-                                argmax_len * sample::TOP_K_MAX,
-                            );
-                            exec.stream.copy_to_host_range_len_async(
-                                &topk.logits,
-                                first,
-                                &topk.host_logits,
-                                len,
-                            )?;
-                            if any_sampled {
-                                exec.stream.copy_to_host_range_len_async(
-                                    &topk.ids,
-                                    first,
-                                    &topk.host_ids,
-                                    len,
-                                )?;
-                            }
-                        }
-                    }
-                    let hc_w = exec.model.hc_width();
-                    if download_payload && let Some(host) = &exec.generation_payload {
-                        let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
-                        exec.stream.copy_to_host_range_len_async(
-                            &exec.scratch.streams_a,
-                            first * hc_w,
-                            host,
-                            total_rows * hc_w,
-                        )?;
-                    }
-                    if download_multi && let Some(multi) = &exec.generation_multi {
-                        let first = exec.scratch.output_compact[batch[0].request.slot_index()][0];
-                        exec.stream.copy_to_host_range_len_async(
-                            &exec.scratch.streams_a,
-                            first * hc_w,
-                            multi,
-                            total_rows * hc_w,
-                        )?;
-                    }
-                }
-                if let Some(hook) = extra_post_launch.as_deref_mut() {
-                    hook(exec)?;
-                }
-                Ok(())
-            })
-        } else {
-            self.run_timed_inner_with(batch, None, prepared)
-        };
-        self.step_kind.set(StepKind::Reference);
+        let timed = self.run_timed_with_post_launch(batch, |exec| {
+            if fast_d2h {
+                argmax_first = exec.download_argmax_and_topk(batch, false)?;
+            }
+            Ok(())
+        });
         self.skip_prefill_lm_head.set(false);
-        self.qsa_skip_ring_write.set(false);
-        self.head_last_row_only.set(false);
-        self.active_device_input_slot.set(0);
-        self.mtp_device_embed.set(false);
         let presence_already_applied = self.head_topk_presence20.replace(false)
             || self.head_topk_batch_presence20.replace(false);
-        self.last_step_presence_applied
-            .set(presence_already_applied);
-        let mut timing = timed?;
-        let started = Instant::now();
+        let timing = timed?;
         if !fast_d2h {
-            argmax_first = if batch_head_compacted {
-                0
-            } else if all_argmax_rows {
-                self.scratch.output_compact[batch[0].request.slot_index()][0]
-            } else {
-                let decode = &batch[0];
-                self.scratch.output_compact[decode.request.slot_index()]
-                    [decode.token_count_for(self.model) - 1]
-            };
-        }
-        let mut argmax_download_seconds = 0.0;
-        if !fast_d2h && let Some(host) = &self.generation_argmax {
-            let download_started = Instant::now();
-            self.stream.copy_to_host_range_len(
-                &self.scratch.head_argmax,
-                argmax_first,
-                host,
-                argmax_len,
-            )?;
-            // A sampled step's candidates cover the same rows as its argmax ids.
-            // Greedy --adaptive-mtp steps only need topk.logits for top-1 softmax
-            // confidence, avoiding an extra blocking D2H sync for unused topk.ids.
-            if self.head_topk.get()
-                && let Some(topk) = &self.topk
-            {
-                let any_sampled = batch
-                    .iter()
-                    .any(|decode| self.samplers[decode.request.slot_index()].is_some());
-                let (first, len) = (
-                    argmax_first * sample::TOP_K_MAX,
-                    argmax_len * sample::TOP_K_MAX,
-                );
-                self.stream
-                    .copy_to_host_range_len(&topk.logits, first, &topk.host_logits, len)?;
-                if any_sampled {
-                    self.stream
-                        .copy_to_host_range_len(&topk.ids, first, &topk.host_ids, len)?;
-                }
-            }
-            argmax_download_seconds = download_started.elapsed().as_secs_f64();
-        }
-        // Multi-request rows are compact and contiguous. Download each payload
-        // kind once, then split the pinned host slice per request below; one
-        // request keeps its original copy sequence.
-        let mut payload_download_seconds = 0.0;
-        // The folded copies land device rows [first(batch[0])..] at host[0..] and
-        // each request reads host[first*HC..]: correct only because stage_inputs
-        // numbers compact rows from 0.
-        debug_assert!(
-            !batched || self.scratch.output_compact[batch[0].request.slot_index()][0] == 0,
-            "folded downloads assume compact rows start at 0"
-        );
-        let hc_w = self.model.hc_width();
-        if !fast_d2h
-            && batched
-            && download_payload
-            && let Some(host) = &self.generation_payload
-        {
-            let download_started = Instant::now();
-            let first = self.scratch.output_compact[batch[0].request.slot_index()][0];
-            self.stream.copy_to_host_range_len(
-                &self.scratch.streams_a,
-                first * hc_w,
-                host,
-                total_rows * hc_w,
-            )?;
-            payload_download_seconds = download_started.elapsed().as_secs_f64();
-        }
-        let mut multi_download_seconds = 0.0;
-        if !fast_d2h
-            && batched
-            && download_multi
-            && let Some(multi) = &self.generation_multi
-        {
-            let download_started = Instant::now();
-            let first = self.scratch.output_compact[batch[0].request.slot_index()][0];
-            self.stream.copy_to_host_range_len(
-                &self.scratch.streams_a,
-                first * hc_w,
-                multi,
-                total_rows * hc_w,
-            )?;
-            multi_download_seconds = download_started.elapsed().as_secs_f64();
+            argmax_first = self.download_argmax_and_topk(batch, true)?;
         }
         let mut requests = Vec::with_capacity(batch.len());
-        if batch_head_compacted {
-            self.scratch.last_step_head_compacted = true;
-        }
-        for (req_idx, decode) in batch.iter().enumerate() {
+        for decode in batch {
             let slot = decode.request.slot_index();
-            if batch_head_compacted {
-                self.scratch.output_compacted_row[slot] = req_idx;
-            }
             let token_count = decode.token_count_for(self.model);
-            let mut payload_bf16 = Vec::new();
-            if download_payload && let Some(host) = &self.generation_payload {
-                let first = self.scratch.output_compact[slot][0];
-                let len = token_count * hc_w;
-                if !fast_d2h && !batched {
-                    let download_started = Instant::now();
-                    self.stream.copy_to_host_range_len(
-                        &self.scratch.streams_a,
-                        first * hc_w,
-                        host,
-                        len,
-                    )?;
-                    payload_download_seconds += download_started.elapsed().as_secs_f64();
-                }
-                payload_bf16
-                    .extend_from_slice(&host.as_slice()?[first * hc_w..first * hc_w + len]);
-            }
-            // MTP (docs/mtp.md): every row's argmax verifies drafts, and the
-            // pre-mixer multi rows in streams_a feed the drafter.
+            // Every row's argmax verifies the drafts.
             let mut argmax = Vec::new();
-            let mut multi_bf16 = Vec::new();
             if let Some(ids) = &self.generation_argmax
-                && (self.generation_multi.is_some() || self.dflash2_taps.is_some())
+                && self.dflash2_taps.is_some()
             {
-                if batch_head_compacted {
-                    argmax.resize(token_count, 0);
-                    argmax[token_count - 1] = ids.as_slice()?[req_idx];
-                } else {
-                    let first = self.scratch.output_compact[slot][0];
-                    argmax.extend_from_slice(
-                        &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
-                    );
-                    if let Some(multi) = &self.generation_multi {
-                        let len = token_count * hc_w;
-                        if !fast_d2h && download_multi && !batched {
-                            let download_started = Instant::now();
-                            self.stream.copy_to_host_range_len(
-                                &self.scratch.streams_a,
-                                first * hc_w,
-                                multi,
-                                len,
-                            )?;
-                            multi_download_seconds += download_started.elapsed().as_secs_f64();
-                        }
-                        if download_multi {
-                            multi_bf16.extend_from_slice(
-                                &multi.as_slice()?[first * hc_w..first * hc_w + len],
-                            );
-                        }
-                    }
-                }
-            }
-            // Near-tie margins (docs/mtp.md): full-logits download + host
-            // top-2 scan, only with head_margins (diagnostic mode).
-            let mut margins = Vec::new();
-            if let Some(logits) = &self.generation_logits {
-                // Prefill emits only its last row, so only that row's logits
-                // come down (80 full rows cost ~70 ms per chunk).
-                let rows = if self.slots[slot].pending_kind()?.is_prefill() {
-                    1
-                } else {
-                    token_count
-                };
-                let first = self.scratch.output_compact[slot][token_count - rows];
-                let len = rows * VOCAB_SIZE;
-                self.stream.copy_to_host_range_len(
-                    &self.scratch.head_logits,
-                    first * VOCAB_SIZE,
-                    logits,
-                    len,
-                )?;
-                margins = logits.as_slice()?[..len]
-                    .as_chunks::<VOCAB_SIZE>()
-                    .0
-                    .iter()
-                    .map(|row| top2_margin(row))
-                    .collect();
+                let first = self.scratch.output_compact[slot][0];
+                argmax.extend_from_slice(
+                    &ids.as_slice()?[first - argmax_first..first - argmax_first + token_count],
+                );
             }
             let mut next_token = if let Some(last) = argmax.last() {
                 Some(*last)
             } else if let Some(host) = &self.generation_argmax {
-                if batch_head_compacted {
-                    Some(host.as_slice()?[req_idx])
-                } else {
-                    let compact = self.scratch.output_compact[slot][token_count - 1];
-                    Some(host.as_slice()?[compact - argmax_first])
-                }
+                let compact = self.scratch.output_compact[slot][token_count - 1];
+                Some(host.as_slice()?[compact - argmax_first])
             } else {
                 None
             };
             // A sampled request's tokens replace its argmax ids here, the one
             // place every token source reads them from (docs/sampling.md).
-            let mut proposal = None;
-            let mut draft_confidence = None;
-            if !skip_drafter_head
-                && let (Some(sampler), Some(greedy), Some(topk)) =
-                    (&self.samplers[slot], &self.generation_argmax, &self.topk)
+            if let (Some(sampler), Some(greedy), Some(topk)) =
+                (&self.samplers[slot], &self.generation_argmax, &self.topk)
             {
                 let prefill = self.slots[slot].pending_kind()?.is_prefill();
-                // Prefill emits only its last row; so does a step without multi rows,
-                // and only a drafter step's last row is ever a draft.
-                let rows = if prefill || argmax.is_empty() || self.mtp_head {
+                // Prefill emits only its last row; so does a step that verifies no drafts.
+                let rows = if prefill || argmax.is_empty() {
                     1
                 } else {
                     token_count
                 };
                 let first = token_count - rows;
-                let row = if batch_head_compacted {
-                    req_idx
-                } else {
-                    self.scratch.output_compact[slot][first] - argmax_first
-                };
+                let row = self.scratch.output_compact[slot][first] - argmax_first;
                 let candidates = row * sample::TOP_K_MAX..(row + rows) * sample::TOP_K_MAX;
                 let (logits, ids) = (
                     &topk.host_logits.as_slice()?[candidates.clone()],
@@ -10253,60 +5896,73 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if self.topk_check_logits.is_some() {
                     self.check_topk(slot, first, rows, logits, ids)?;
                 }
-                let sampled = if self.mtp_head {
-                    // A drafter row at position p holds the target's hidden row of p and
-                    // the token at p + 1, so it drafts the token at p + 2: the index the
-                    // target's verify row draws that token at.
-                    let (logits, ids) = self.draft_candidates(logits, ids);
-                    proposal = sample::draft(
-                        &logits,
-                        &ids,
-                        sampler.sampling(),
-                        (self.slots[slot].position + token_count as i64 + 2) as u64,
-                    );
-                    if self.draft_confidence {
-                        draft_confidence =
-                            Some(proposal.as_ref().map_or(0.0, sample::Proposal::drawn_prob));
-                    }
-                    vec![
-                        proposal
-                            .as_ref()
-                            .map_or(greedy.as_slice()?[row], |p| p.token),
-                    ]
-                } else {
-                    // Row r's input sits at absolute index position + 1 + r; it yields the
-                    // next one.
-                    sampler.rows_with_presence_applied(
-                        logits,
-                        ids,
-                        &greedy.as_slice()?[row..row + rows],
-                        &self.slots[slot].step_tokens[..token_count],
-                        (self.slots[slot].position + 1) as u64,
-                        first,
-                        presence_already_applied,
-                    )
-                };
+                // Row r's input sits at absolute index position + 1 + r; it yields the
+                // next one.
+                let sampled = sampler.rows_with_presence_applied(
+                    logits,
+                    ids,
+                    &greedy.as_slice()?[row..row + rows],
+                    &self.slots[slot].step_tokens[..token_count],
+                    (self.slots[slot].position + 1) as u64,
+                    first,
+                    presence_already_applied,
+                );
                 next_token = sampled.last().copied();
                 if !argmax.is_empty() {
                     argmax[first..].copy_from_slice(&sampled);
                 }
             }
-            requests.push(GenerationRequestOutput {
-                request: decode.request,
-                payload_bf16,
-                next_token,
-                argmax,
-                multi_bf16,
-                margins,
-                proposal,
-                draft_confidence,
-            });
+            requests.push(GenerationRequestOutput { next_token, argmax });
         }
-        timing.output_download_seconds = started.elapsed().as_secs_f64();
-        timing.argmax_download_seconds = argmax_download_seconds;
-        timing.payload_download_seconds = payload_download_seconds;
-        timing.multi_download_seconds = multi_download_seconds;
         Ok((GenerationStepOutput { requests }, timing))
+    }
+
+    /// Copies the argmax ids to the host: every row of a DFlash2 or batched step, else the
+    /// last one. A sampled step's candidates cover the same rows. Returns the first head
+    /// row copied. `wait` waits after each copy, otherwise the caller must.
+    fn download_argmax_and_topk(
+        &self,
+        batch: &[DecodeRequest],
+        wait: bool,
+    ) -> Result<usize, ExecutorError> {
+        let compact = &self.scratch.output_compact[batch[0].request.slot_index()];
+        let (first, len) = if self.dflash2_taps.is_some() || batch.len() > 1 {
+            let rows = batch
+                .iter()
+                .map(|decode| decode.token_count_for(self.model));
+            (compact[0], rows.sum())
+        } else {
+            (compact[batch[0].token_count_for(self.model) - 1], 1)
+        };
+        let Some(host) = &self.generation_argmax else {
+            return Ok(first);
+        };
+        let copied = || {
+            if wait {
+                self.stream.record_event()?.synchronize()
+            } else {
+                Ok(())
+            }
+        };
+        self.stream
+            .copy_to_host_range_len_async(&self.scratch.head_argmax, first, host, len)?;
+        copied()?;
+        if self.head_topk.get()
+            && let Some(topk) = &self.topk
+        {
+            let (first, len) = (first * sample::TOP_K_MAX, len * sample::TOP_K_MAX);
+            self.stream.copy_to_host_range_len_async(
+                &topk.logits,
+                first,
+                &topk.host_logits,
+                len,
+            )?;
+            copied()?;
+            self.stream
+                .copy_to_host_range_len_async(&topk.ids, first, &topk.host_ids, len)?;
+            copied()?;
+        }
+        Ok(first)
     }
 
     /// `head_topk_check`: `lm_topk`'s candidates for `rows` head rows of
@@ -10350,236 +6006,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    /// Device-to-device PP payload staging (docs/perf-step.md): copies
-    /// `source`'s materialized payload rows for `source_request` (left in
-    /// its `scratch.streams_a` by `step_generation_timed_keep_payload`)
-    /// into this executor's `scratch.inputs` with `cuMemcpyPeerAsync` on
-    /// this stream. The destination rows start at compact row 0, so the
-    /// next step here must stage this payload's request first (the
-    /// two-rank generator always steps a single request). Stage that step
-    /// with `DecodeRequest::device_inputs`; its other uploads and the
-    /// staging uploads stay on this stream after the copy, so no extra
-    /// cross-stream wait is needed once the source step has completed
-    /// (generation steps synchronize before returning). Peer access must
-    /// already be enabled between the contexts.
-    pub fn copy_peer_payload_into_inputs<'src>(
-        &self,
-        source: &Layer0Executor<'src>,
-        source_request: Request,
-        tokens: usize,
-        timed: bool,
-    ) -> Result<Option<PeerCopyEvents<'ctx>>, ExecutorError> {
-        let limit = self.max_flat_rows.min(source.max_flat_rows);
-        if !source.pipeline_payload || !(1..=limit).contains(&tokens) {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "peer payload staging needs a pipeline_payload source and 1..={limit} tokens"
-            )));
-        }
-        let hc_w = self.model.hc_width();
-        let slot = source_request.slot_index();
-        let first = source.scratch.output_compact[slot][0];
-        let start = timed.then(|| self.stream.record_event()).transpose()?;
-        self.stream.copy_peer_range(
-            &source.scratch.streams_a,
-            source.context,
-            first * hc_w,
-            &self.scratch.inputs,
-            0,
-            tokens * hc_w,
-        )?;
-        let events = match start {
-            Some(start) => Some(PeerCopyEvents {
-                start,
-                end: self.stream.record_event()?,
-            }),
-            None => None,
-        };
-        Ok(events)
-    }
-
-    /// Multi-request form of [`Self::copy_peer_payload_into_inputs`] for
-    /// batched decode (Unit GGG): `rows` lists `(source request, tokens)`
-    /// in the destination batch's order. Each request's payload rows are
-    /// copied from the source's `scratch.streams_a` (at the compact rows
-    /// its last generation step wrote) to this executor's `scratch.inputs`
-    /// at the cumulative compact offset the destination batch's staging
-    /// assigns the same position. The destination step must present its
-    /// requests in this same order with the same token counts, all with
-    /// `DecodeRequest::device_inputs`.
-    pub fn copy_peer_payload_into_inputs_batch<'src>(
-        &self,
-        source: &Layer0Executor<'src>,
-        rows: &[(Request, usize)],
-        timed: bool,
-    ) -> Result<Option<PeerCopyEvents<'ctx>>, ExecutorError> {
-        let total: usize = rows.iter().map(|(_, tokens)| *tokens).sum();
-        let limit = self.max_flat_rows.min(source.max_flat_rows);
-        if !source.pipeline_payload
-            || rows.is_empty()
-            || total > limit
-            || rows.iter().any(|(_, tokens)| *tokens == 0)
-        {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "batched peer payload staging needs a pipeline_payload source and \
-                 1..={limit} flattened rows in nonempty requests"
-            )));
-        }
-        let hc_w = self.model.hc_width();
-        if total * hc_w > self.scratch.inputs.len() {
-            return Err(ExecutorError::InvalidBatch(
-                "batched peer payload destination exceeds the inputs buffer".into(),
-            ));
-        }
-        // Bounds-check every source range before enqueueing any copy, so a
-        // rejected batch leaves the destination stream untouched.
-        for (source_request, tokens) in rows {
-            let first = source.scratch.output_compact[source_request.slot_index()][0];
-            if (first + tokens) * hc_w > source.scratch.streams_a.len() {
-                return Err(ExecutorError::InvalidBatch(
-                    "batched peer payload source range exceeds the payload buffer".into(),
-                ));
-            }
-        }
-        let start = timed.then(|| self.stream.record_event()).transpose()?;
-        let mut destination = 0usize;
-        for (source_request, tokens) in rows {
-            let first = source.scratch.output_compact[source_request.slot_index()][0];
-            self.stream.copy_peer_range(
-                &source.scratch.streams_a,
-                source.context,
-                first * hc_w,
-                &self.scratch.inputs,
-                destination * hc_w,
-                tokens * hc_w,
-            )?;
-            destination += tokens;
-        }
-        let events = match start {
-            Some(start) => Some(PeerCopyEvents {
-                start,
-                end: self.stream.record_event()?,
-            }),
-            None => None,
-        };
-        Ok(events)
-    }
-
-    fn device_input_streams_arg(&self) -> KernelArg<'ctx, '_> {
-        if self.active_device_input_slot.get() == 1 {
-            self.scratch
-                .peer_recv_staging
-                .as_ref()
-                .expect("validated peer_recv_staging for slot 1")
-                .as_arg()
-        } else {
-            self.scratch.inputs.as_arg()
-        }
-    }
-
-    pub fn bench_step(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
-        self.run_timed(batch)
-    }
-
-    /// Timing-only generation decode step, without output downloads or
-    /// reference-only snapshot copies. The caller commits the accepted rows.
-    pub fn bench_step_generation(
-        &mut self,
-        batch: &[DecodeRequest],
-    ) -> Result<StepTiming, ExecutorError> {
-        self.step_kind.set(StepKind::GenerationDecode);
-        let result = self.run_timed(batch);
-        self.step_kind.set(StepKind::Reference);
-        result
-    }
-
-    /// Timing-only generation prefill step: one request of
-    /// `MAX_TOKENS + 1..=MAX_STEP_TOKENS` rows through the same
-    /// `StepKind::GenerationPrefill` path `sm80-generate` uses (eager, final-state-only
-    /// GDN/PLE writes, deferred QSA ring write, no snapshot copies), but
-    /// without the payload/argmax downloads of
-    /// [`Self::step_generation_timed`]. The caller commits the whole
-    /// chunk (`commit(request, tokens - 1)`), as generation prefill does.
-    pub fn bench_step_prefill(
-        &mut self,
-        batch: &[DecodeRequest],
-    ) -> Result<StepTiming, ExecutorError> {
-        if batch.len() != 1 || batch[0].token_count_for(self.model) <= self.max_decode_tokens {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "prefill bench steps need one request of {}..={} rows",
-                self.max_decode_tokens + 1,
-                self.max_flat_rows
-            )));
-        }
-        self.step_kind.set(StepKind::GenerationPrefill);
-        let result = self.run_timed(batch);
-        self.step_kind.set(StepKind::Reference);
-        result
-    }
-
-    /// Capture-only step where every layer after the first takes `injections`
-    /// (streams and per-token pending) instead of the previous layer's outputs.
-    /// Always eager: never captured into or replayed from a CUDA graph, so the
-    /// normal step and its graph buckets are unchanged.
-    pub fn step_isolated_timed(
-        &mut self,
-        batch: &[DecodeRequest],
-        injections: &[LayerInjection],
-    ) -> Result<(StepOutput, StepTiming), ExecutorError> {
-        let mut timing = self.run_timed_inner(batch, Some(injections))?;
-        let started = Instant::now();
-        let output = self.collect_outputs(batch)?;
-        timing.output_download_seconds = started.elapsed().as_secs_f64();
-        Ok((output, timing))
-    }
-
-    fn run_timed(&mut self, batch: &[DecodeRequest]) -> Result<StepTiming, ExecutorError> {
-        self.run_timed_inner(batch, None)
-    }
-
-    fn run_timed_inner(
-        &mut self,
-        batch: &[DecodeRequest],
-        injections: Option<&[LayerInjection]>,
-    ) -> Result<StepTiming, ExecutorError> {
-        self.run_timed_inner_with(batch, injections, None)
-    }
-
-    fn run_timed_inner_with(
-        &mut self,
-        batch: &[DecodeRequest],
-        injections: Option<&[LayerInjection]>,
-        prepared: Option<PreparedHostStaging>,
-    ) -> Result<StepTiming, ExecutorError> {
-        self.run_timed_with_post_launch(batch, injections, prepared, false, |_| Ok(()))
-    }
-
     /// Hint from the serving engine that the next generation prefill chunk is non-final
     /// so `--qwen-prefill-last-logits` can skip `lm_head` + `lm_argmax`/`lm_topk` entirely.
     /// Automatically cleared after each step.
     pub fn set_skip_prefill_lm_head(&self, skip: bool) {
         self.skip_prefill_lm_head.set(skip);
-    }
-
-    fn head_last_row_only_active(&self, batch: u32, tokens: u32) -> bool {
-        if !self.head_last_row_only.get()
-            || !self.mtp_head
-            || !self.fast_draft_sampling
-            || self.skip_prefill_lm_head.get()
-            || self.generation_logits.is_some()
-            || self.topk_check_logits.is_some()
-        {
-            return false;
-        }
-        if batch <= 1 {
-            tokens > 1
-        } else {
-            self.mtp_batch_fast
-                && tokens > batch
-                && self
-                    .topk_cuda
-                    .as_ref()
-                    .is_some_and(topk_cuda::TopkCudaBackend::has_gather_last_rows)
-        }
     }
 
     fn use_topk20_for_batch(&self, batch: &[DecodeRequest]) -> bool {
@@ -10597,46 +6028,33 @@ impl<'ctx> Layer0Executor<'ctx> {
             .iter()
             .map(|decode| decode.token_count_for(self.model) as u32)
             .sum();
-        let batch_len = batch.len() as u32;
-        let head_tokens = if self.head_last_row_only_active(batch_len, tokens) {
-            batch_len
-        } else {
-            tokens
-        };
         if topk_cuda::TopkCudaBackend::splits_for_step_with_sms(
-            head_tokens,
-            self.head_vocab_rows(),
+            tokens,
+            self.model.vocab_size,
             self.context.sm_count(),
         )
         .is_none()
         {
             return false;
         }
-        let mut any_sampled = false;
-        for decode in batch {
-            if let Some(sampler) = &self.samplers[decode.request.slot_index()] {
-                any_sampled = true;
-                if !sampler
+        batch
+            .iter()
+            .filter_map(|decode| self.samplers[decode.request.slot_index()].as_ref())
+            .all(|sampler| {
+                sampler
                     .sampling()
-                    .fits_topk_fast(topk_cuda::TOPK_FAST as u32, self.mtp_head)
-                {
-                    return false;
-                }
-            }
-        }
-        any_sampled
+                    .fits_topk_fast(topk_cuda::TOPK_FAST as u32)
+            })
     }
 
     fn use_presence_topk20_for_batch(&self, batch: &[DecodeRequest]) -> bool {
         if !self.fast_presence_topk20
             || !self.fast_draft_sampling
             || !self.head_topk.get()
-            || self.mtp_head
             || !self.final_head
             || self.step_kind.get().is_prefill()
             || self.topk_check_logits.is_some()
             || self.presence_topk.is_none()
-            || self.head_vocab_rows() != self.model.vocab_size
             || batch.len() != 1
             || !self
                 .topk_cuda
@@ -10655,7 +6073,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if topk_cuda::TopkCudaBackend::splits_for_step_with_sms(
             tokens as u32,
-            self.head_vocab_rows(),
+            self.model.vocab_size,
             self.context.sm_count(),
         )
         .is_none()
@@ -10705,7 +6123,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    /// Wave P4b (`--fast-batch-topk`): returns true when a Rank-1 target batch
+    /// Wave P4b (`--fast-batch-topk`): returns true when a batch
     /// (`batch >= 2` or `tokens > 8`, keeping `c1` `batch == 1 && M <= 8` on the
     /// untouched `v13` path) can dispatch multi-slot GPU top-20 via
     /// `lm_topk20_penalized_batch_split_cuda` + `lm_topk20_penalized_merge_cuda`.
@@ -10714,12 +6132,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             || !self.fast_draft_sampling
             || !self.head_topk.get()
             || self.head_topk_presence20.get()
-            || self.mtp_head
             || !self.final_head
             || self.step_kind.get().is_prefill()
             || self.topk_check_logits.is_some()
             || self.batch_presence_topk.is_none()
-            || self.head_vocab_rows() != self.model.vocab_size
             || !self
                 .topk_cuda
                 .as_ref()
@@ -10737,7 +6153,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         if topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
             total_tokens as u32,
-            self.head_vocab_rows(),
+            self.model.vocab_size,
             self.context.sm_count(),
             self.batch_topk_splits_override,
         )
@@ -10745,26 +6161,19 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return false;
         }
-        let mut any_sampled = false;
-        for decode in batch {
-            if let Some(sampler) = &self.samplers[decode.request.slot_index()] {
-                any_sampled = true;
-                if !sampler
-                    .sampling()
-                    .fits_batch_presence_topk_fast(topk_cuda::TOPK_FAST as u32)
-                {
-                    return false;
-                }
-                if sampler.sampling().presence_penalty != 0.0
-                    && (sampler.presence_mask().is_none()
-                        || decode.token_count_for(self.model) > topk_cuda::MAX_PRESENCE_STEP_TOKENS
-                        || decode.token_ids.len() != decode.token_count_for(self.model))
-                {
-                    return false;
-                }
-            }
-        }
-        any_sampled
+        batch.iter().all(|decode| {
+            let Some(sampler) = &self.samplers[decode.request.slot_index()] else {
+                return true;
+            };
+            let tokens = decode.token_count_for(self.model);
+            sampler
+                .sampling()
+                .fits_batch_presence_topk_fast(topk_cuda::TOPK_FAST as u32)
+                && (sampler.sampling().presence_penalty == 0.0
+                    || sampler.presence_mask().is_some()
+                        && tokens <= topk_cuda::MAX_PRESENCE_STEP_TOKENS
+                        && decode.token_ids.len() == tokens)
+        })
     }
 
     fn stage_batch_presence_topk(&mut self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
@@ -10857,9 +6266,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             return;
         }
         let prefill = self.step_kind.get().is_prefill();
-        let writes_ring_in_step =
-            prefill || (!staged.qsa_extended_ring && !staged.qsa_skip_ring_write);
-        if !writes_ring_in_step {
+        if !prefill && staged.qsa_extended_ring {
             return;
         }
         for decode in batch {
@@ -10872,63 +6279,19 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn run_timed_with_post_launch<F>(
         &mut self,
         batch: &[DecodeRequest],
-        injections: Option<&[LayerInjection]>,
-        prepared: Option<PreparedHostStaging>,
-        sync_after_post_launch: bool,
         mut post_launch: F,
     ) -> Result<StepTiming, ExecutorError>
     where
         F: FnMut(&Self) -> Result<(), ExecutorError>,
     {
-        self.invalidate_dflash2_taps();
-        if self.qwen_slim_scratch && (!self.step_kind.get().is_generation() || injections.is_some())
-        {
-            self.skip_prefill_lm_head.set(false);
-            self.qsa_skip_ring_write.set(false);
-            self.head_last_row_only.set(false);
-            self.active_device_input_slot.set(0);
-            self.mtp_device_embed.set(false);
-            return Err(ExecutorError::InvalidBatch(
-                "capture/reference/isolated steps require --qwen-slim-scratch off".to_owned(),
-            ));
-        }
-        if self.gdn_delta_replay && (!self.step_kind.get().is_generation() || injections.is_some())
-        {
-            self.skip_prefill_lm_head.set(false);
-            self.qsa_skip_ring_write.set(false);
-            self.head_last_row_only.set(false);
-            self.active_device_input_slot.set(0);
-            self.mtp_device_embed.set(false);
-            return Err(ExecutorError::InvalidBatch(
-                "capture/reference/isolated steps require --gdn-delta-replay off".to_owned(),
-            ));
-        }
         if let Err(error) = self.context.make_current() {
             self.skip_prefill_lm_head.set(false);
-            self.qsa_skip_ring_write.set(false);
-            self.head_last_row_only.set(false);
-            self.active_device_input_slot.set(0);
-            self.mtp_device_embed.set(false);
             return Err(error.into());
         }
         if let Err(error) = self.validate_batch(batch) {
             self.skip_prefill_lm_head.set(false);
-            self.qsa_skip_ring_write.set(false);
-            self.head_last_row_only.set(false);
-            self.active_device_input_slot.set(0);
-            self.mtp_device_embed.set(false);
             return Err(error);
         }
-        if let Err(error) = self.materialize_other_c1_shared_recurrent_owners(batch) {
-            self.skip_prefill_lm_head.set(false);
-            self.qsa_skip_ring_write.set(false);
-            self.head_last_row_only.set(false);
-            self.active_device_input_slot.set(0);
-            self.mtp_device_embed.set(false);
-            return Err(error);
-        }
-        let has_c1_shared =
-            !self.step_kind.get().is_prefill() && self.c1_shared_recurrent_base.is_some();
         for (begun, decode) in batch.iter().enumerate() {
             let index = decode.request.slot_index();
             if let Err(error) = self.slots[index].begin_step(self.step_kind.get()) {
@@ -10936,34 +6299,16 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let _ = self.slots[prev.request.slot_index()].abort_step();
                 }
                 self.skip_prefill_lm_head.set(false);
-                self.qsa_skip_ring_write.set(false);
-                self.head_last_row_only.set(false);
-                self.active_device_input_slot.set(0);
-                self.mtp_device_embed.set(false);
                 return Err(error);
             }
-            self.slots[index].uses_c1_shared_recurrent =
-                has_c1_shared && decode.token_count_for(self.model) > MAX_TOKENS;
         }
         self.timed_kernels.borrow_mut().clear();
-        self.timing_stamp.set(TimingStamp::default());
+        self.set_timing_section(perf::TimingSection::Other);
         self.record_kernel_timing.set(self.kernel_timing);
-        let mtp_batch = batch.iter().any(|decode| decode.mtp_glue.is_some());
-        self.mtp_step.set(mtp_batch);
-        self.mtp_device_embed
-            .set(mtp_batch && batch[0].device_inputs && !self.host_mtp_embed_staged);
-        let skip_drafter_head = self.mtp_head
-            && (self.qwen_prefill_last_logits || self.mtp_prefill_cache_only)
-            && self.step_kind.get() == StepKind::GenerationPrefill
-            && self.skip_prefill_lm_head.get()
-            && self.generation_logits.is_none()
-            && self.topk_check_logits.is_none();
         self.head_topk.set(
-            !skip_drafter_head
-                && self.step_kind.get().is_generation()
-                && batch
-                    .iter()
-                    .any(|decode| self.samplers[decode.request.slot_index()].is_some()),
+            batch
+                .iter()
+                .any(|decode| self.samplers[decode.request.slot_index()].is_some()),
         );
         self.head_topk_fast20.set(self.use_topk20_for_batch(batch));
         self.head_topk_presence20
@@ -10973,29 +6318,18 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut step_launched = false;
         let result = (|| {
             let host_started = Instant::now();
-            let staged = match prepared {
-                Some(prepared) => self.upload_prepared_staging(prepared, batch)?,
-                None => self.stage_inputs(batch)?,
-            };
+            let staged = self.stage_inputs(batch)?;
             let step_kind = self.step_kind.get();
             if (self.qwen_prefill_last_logits && step_kind == StepKind::GenerationPrefill)
                 || (self.dflash2_qsa_sidecar_taps_enabled()
-                    && matches!(
-                        step_kind,
-                        StepKind::GenerationPrefill | StepKind::GenerationPrompt
-                    ))
+                    && step_kind != StepKind::GenerationDecode)
             {
                 let mut last_rows = self.prefill_last_rows.borrow_mut();
-                last_rows.len = batch.len();
-                for (i, decode) in batch.iter().enumerate() {
+                last_rows.clear();
+                last_rows.extend(batch.iter().map(|decode| {
                     let slot = decode.request.slot_index();
-                    last_rows.rows[i] = self.scratch.output_compact[slot]
-                        [decode.token_count_for(self.model) - 1]
-                        as u32;
-                }
-            }
-            if let Some(injections) = injections {
-                self.stage_injections(batch, injections)?;
+                    self.scratch.output_compact[slot][decode.token_count_for(self.model) - 1]
+                }));
             }
             if self.head_topk_presence20.get() {
                 self.stage_presence_topk(batch)?;
@@ -11009,19 +6343,14 @@ impl<'ctx> Layer0Executor<'ctx> {
             // never the host PLE gather/dequant or the metadata sync inside staging.
             let start = self.stream.record_event()?;
             step_launched = true;
-            if injections.is_some() {
-                *self.last_graph.borrow_mut() = GraphStepInfo::default();
-                self.launch_step(staged, batch.len() as u32, true)?;
-            } else {
-                self.launch_step_graphed(batch, staged)?;
-            }
+            self.launch_step_graphed(batch, staged)?;
             self.record_qsa_ring_step_writes(batch, staged);
             let end = self.stream.record_event()?;
             post_launch(self)?;
             self.context.make_current()?;
             let host_enqueue_seconds = host_started.elapsed().as_secs_f64();
             let wait_started = Instant::now();
-            if sync_after_post_launch || self.fast_draft_sampling {
+            if self.fast_draft_sampling {
                 self.stream.record_event()?.synchronize()?;
             } else {
                 end.synchronize()?;
@@ -11040,37 +6369,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                         name: kernel.name.clone(),
                         gpu_seconds: f64::from(kernel.start.elapsed_time(&kernel.end)?) / 1000.0,
                         family: kernel.family,
-                        layer: kernel.layer,
-                        layer_kind: kernel.layer_kind,
                     })
                 })
                 .collect::<Result<Vec<_>, CudaError>>()?;
             Ok(StepTiming {
                 host_enqueue_seconds,
                 stage_inputs_seconds,
-                ple: self
-                    .ple
-                    .as_ref()
-                    .map_or_else(PleTiming::default, |ple| ple.timing),
-                stage: self.stage_timing,
                 gpu_seconds: f64::from(start.elapsed_time(&end)?) / 1000.0,
                 wait_seconds,
-                output_download_seconds: 0.0,
-                argmax_download_seconds: 0.0,
-                payload_download_seconds: 0.0,
-                multi_download_seconds: 0.0,
                 kernels,
-                graph: *self.last_graph.borrow(),
             })
         })();
         self.record_kernel_timing.set(false);
-        self.mtp_step.set(false);
-        self.mtp_device_embed.set(false);
-        self.active_device_input_slot.set(0);
         self.skip_prefill_lm_head.set(false);
-        self.qsa_skip_ring_write.set(false);
         self.head_topk_fast20.set(false);
-        self.head_last_row_only.set(false);
         if let Err(error) = result {
             self.head_topk_presence20.set(false);
             self.head_topk_batch_presence20.set(false);
@@ -11100,27 +6412,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             return Err(error);
         }
-        let total_rows: usize = batch
-            .iter()
-            .map(|decode| decode.token_count_for(self.model))
-            .sum();
-        self.finish_dflash2_taps(total_rows);
         result
     }
 
     fn validate_batch(&self, batch: &[DecodeRequest]) -> Result<(), ExecutorError> {
-        if self.gdn_delta_replay && !self.step_kind.get().is_generation() {
-            return Err(ExecutorError::InvalidBatch(
-                "capture/reference/isolated steps require --gdn-delta-replay off".to_owned(),
-            ));
-        }
         if batch.is_empty() || batch.len() > MAX_REQUESTS {
             return Err(ExecutorError::InvalidBatch(
                 "batch must contain 1..=16 requests".to_owned(),
             ));
         }
         let hc_w = self.model.hc_width();
-        let h = self.model.hidden_size;
         let total: usize = batch
             .iter()
             .map(|decode| decode.token_count_for(self.model))
@@ -11131,19 +6432,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 self.max_flat_rows
             )));
         }
-        if !self.step_kind.get().is_prefill()
-            && self.c1_shared_recurrent_base.is_some()
-            && batch
-                .iter()
-                .any(|decode| decode.token_count_for(self.model) > MAX_TOKENS)
-            && (batch.len() > 1 || self.has_other_pending_c1_shared_recurrent_owner(batch))
-        {
-            return Err(ExecutorError::InvalidBatch(
-                "c1_shared_recurrent_k8 allows >5 decode tokens only for batch == 1 with no other \
-                 pending >5-token decode step"
-                    .to_owned(),
-            ));
-        }
         let mut requests = HashSet::new();
         for decode in batch {
             let index = self.validate_request(decode.request)?;
@@ -11153,7 +6441,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             if self.slots[index].conv_invalidated {
                 return Err(ExecutorError::InvalidBatch(
                     "GDN conv state was overwritten by an aborted window-commit step; \
-                     reinitialize or release the slot"
+                     release the slot"
                         .to_owned(),
                 ));
             }
@@ -11178,62 +6466,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.max_decode_tokens, self.max_flat_rows
                 )));
             }
-            if let Some(glue) = &decode.mtp_glue {
-                // Device-glue steps are all-or-none per batch (one upload
-                // target pair and one pair of GEMMs in launch_step).
-                let valid_glue_rows = if decode.device_inputs {
-                    self.host_mtp_embed_staged
-                        && glue.normed_embed_bf16.is_empty()
-                        && glue.hidden_rows_for(self.model) == Some(token_count)
-                } else {
-                    glue.rows_for(self.model) == Some(token_count)
-                };
-                if !self.mtp_head
-                    || !valid_glue_rows
-                    || !decode.tokens_bf16.is_empty()
-                    || decode.entry_pending.is_some()
-                    || batch.iter().any(|other| other.mtp_glue.is_none())
-                    || glue.device_hidden().is_some_and(|rows| {
-                        rows.first_row
-                            .checked_add(rows.rows)
-                            .and_then(|end| end.checked_mul(hc_w * size_of::<u16>()))
-                            .is_none()
-                    })
-                {
-                    return Err(ExecutorError::InvalidBatch(format!(
-                        "request {index} has invalid MTP glue inputs (needs an mtp_head \
-                         executor, well-formed rows, no streams/pending, whole batch glued)"
-                    )));
-                }
-                // One norm launch reads one source buffer by address, so device
-                // hidden rows are all-or-none per batch and must be mapped in
-                // this executor's context.
-                let source = |glue: &MtpGlueInput| {
-                    glue.device_hidden().map(|rows| (rows.buffer, rows.context))
-                };
-                if batch[0].mtp_glue.as_ref().map(source) != Some(source(glue))
-                    || source(glue).is_some_and(|(_, context)| context != self.context.raw_handle())
-                {
-                    return Err(ExecutorError::InvalidBatch(format!(
-                        "request {index} has MTP hidden rows from another source than the \
-                         rest of its batch, or from another CUDA context"
-                    )));
-                }
-            }
-            if decode.device_inputs
-                && (!decode.tokens_bf16.is_empty()
-                    || batch.iter().any(|other| !other.device_inputs))
-            {
-                // The peer copy writes each request's rows at its compact
-                // offset (`copy_peer_payload_into_inputs_batch`), and the
-                // inputs upload is skipped for the whole batch, so device
-                // inputs are all-or-none per batch.
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "request {index} has invalid device inputs (needs empty streams \
-                     and a whole-batch device-input step)"
-                )));
-            }
-            if decode.mtp_glue.is_none() && decode.tokens_bf16.is_empty() && !decode.device_inputs {
+            if decode.tokens_bf16.is_empty() {
                 let Some(host) = &self.embedding else {
                     return Err(ExecutorError::InvalidBatch(format!(
                         "request {index} has no streams and the range cannot embed token ids"
@@ -11249,20 +6482,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                         "request {index} has a token id outside the {vocab}-entry vocabulary"
                     )));
                 }
-            }
-            if !decode.layer_inputs.is_empty()
-                && (self.layer_inputs.is_none()
-                    || decode.layer_inputs.len() + 1 != self.layers.len()
-                    || decode.layer_inputs.iter().any(|input| {
-                        input.streams_bf16.len() != token_count * hc_w
-                            || input.block_bf16.len() != token_count * h
-                            || input.injection_bf16.len() != token_count * self.model.hc_streams
-                    }))
-            {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "request {index} needs per-token inputs for every layer after the first \
-                     (and an executor loaded with layer_inputs)"
-                )));
             }
             if let Some(qsa) = &self.qsa {
                 let last = self.slots[index].position + token_count as i64;
@@ -11281,66 +6500,13 @@ impl<'ctx> Layer0Executor<'ctx> {
                     "request {index} needs one token id per token (or none without PLE)"
                 )));
             }
-            if decode.entry_pending.as_ref().is_some_and(|pending| {
-                pending.rows_for(self.model) != Some(1)
-                    && pending.rows_for(self.model) != Some(token_count)
-            }) {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "request {index} has an invalid entry pending block/injection"
-                )));
-            }
-        }
-        if self.active_device_input_slot.get() != 0
-            && (self.active_device_input_slot.get() != 1
-                || self.scratch.peer_recv_staging.is_none()
-                || !batch
-                    .iter()
-                    .all(|decode| decode.device_inputs && decode.mtp_glue.is_none()))
-        {
-            return Err(ExecutorError::InvalidBatch(
-                "peer receive staging slot 1 requires allocated peer_recv_staging and \
-                 whole-batch non-MTP device_inputs"
-                    .to_owned(),
-            ));
         }
         Ok(())
     }
 
-    fn step_inner(
-        &mut self,
-        batch: &[DecodeRequest],
-        step_launched: &mut bool,
-    ) -> Result<(), ExecutorError> {
-        let mtp_batch = batch.iter().any(|decode| decode.mtp_glue.is_some());
-        self.mtp_step.set(mtp_batch);
-        self.mtp_device_embed
-            .set(mtp_batch && batch[0].device_inputs && !self.host_mtp_embed_staged);
-        // Reference steps never sample; do not inherit the last generation step's flag.
-        self.head_topk.set(false);
-        self.head_topk_fast20.set(false);
-        self.head_topk_presence20.set(false);
-        self.head_topk_batch_presence20.set(false);
-        self.head_last_row_only.set(false);
-        let result = (|| {
-            let staged = self.stage_inputs(batch)?;
-            *step_launched = true;
-            self.launch_step_graphed(batch, staged)?;
-            self.record_qsa_ring_step_writes(batch, staged);
-            Ok(())
-        })();
-        self.mtp_step.set(false);
-        self.mtp_device_embed.set(false);
-        self.active_device_input_slot.set(0);
-        self.qsa_skip_ring_write.set(false);
-        self.head_topk_fast20.set(false);
-        self.head_topk_presence20.set(false);
-        self.head_topk_batch_presence20.set(false);
-        self.head_last_row_only.set(false);
-        result
-    }
-
     /// Number of captured step buckets (0 unless steps ran with `cuda_graph`).
-    pub fn graph_bucket_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn graph_bucket_count(&self) -> usize {
         self.graphs.len()
     }
 
@@ -11387,40 +6553,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         )
     }
 
-    /// The bucket `batch` launches under, or None when graphs are off or the requests do
-    /// not all carry the same token count (those steps stay eager). `stage_inputs` has
-    /// already run, so the QSA host scalars match what `launch_step` recomputes.
-    fn graph_key(&self, batch: &[DecodeRequest], staged: StagedStep) -> Option<GraphKey> {
-        if !self.cuda_graph
-            || self.step_kind.get().is_prefill()
-            || self.active_device_input_slot.get() != 0
-            || self.mtp_device_embed.get()
-        {
-            return None;
-        }
-        let tokens = staged.tokens;
-        let first_count = batch[0].token_count_for(self.model);
-        let uniform = batch
-            .iter()
-            .all(|decode| decode.token_count_for(self.model) == first_count);
-        let uneven_max_batch = if self.mtp_batch_fast { 8 } else { 4 };
-        let (tokens_per_request, uneven_mtp) = if uniform {
-            (first_count as u32, false)
-        } else if self.fast_draft_sampling
-            && self.mtp_head
-            && batch.len() <= uneven_max_batch
-            && !self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used)
-        {
-            // Every drafter kernel grid/scalar inside `launch_step` (MTP glue,
-            // PLE, QSA, HC, MoE, head) depends only on `(batch, total_tokens)`
-            // plus the existing QSA graph-key fields; per-request boundaries
-            // live in staged `query_starts` / `token_request` / `positions`.
-            // Capped at `batch <= 4` by default, or `batch <= 8` under `--mtp-batch-fast`.
-            (tokens, true)
-        } else {
-            return None;
-        };
-        let (qsa_splits, qsa_scores_tokens, qsa_selector, qsa_decode_cuda) = match &self.qsa {
+    /// Split-K, score rows, selector and whether the CUDA decode kernels run, for a
+    /// decode step of `tokens` rows at the staged `max_position`.
+    fn qsa_decode_bucket(&self, tokens: u32) -> (u32, u32, qsa::Selector, bool) {
+        match &self.qsa {
             Some(qsa) => {
                 let max_visible = qsa::visible_blocks(qsa.max_position);
                 let use_decode_cuda = self.use_qsa_decode_cuda(qsa.max_position);
@@ -11439,17 +6575,32 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (splits, scores_tokens, selector, use_decode_cuda)
             }
             None => (0, 0, qsa::Selector::Single, false),
-        };
+        }
+    }
+
+    /// The bucket `batch` launches under, or None when graphs are off or the requests do
+    /// not all carry the same token count (those steps stay eager). `stage_inputs` has
+    /// already run, so the QSA host scalars match what `launch_step` recomputes.
+    fn graph_key(&self, batch: &[DecodeRequest], staged: StagedStep) -> Option<GraphKey> {
+        if !self.cuda_graph || self.step_kind.get().is_prefill() {
+            return None;
+        }
+        let tokens = staged.tokens;
+        let first_count = batch[0].token_count_for(self.model);
+        if batch
+            .iter()
+            .any(|decode| decode.token_count_for(self.model) != first_count)
+        {
+            return None;
+        }
+        let (qsa_splits, qsa_scores_tokens, qsa_selector, qsa_decode_cuda) =
+            self.qsa_decode_bucket(tokens);
         Some(GraphKey {
             batch: batch.len() as u32,
-            tokens_per_request,
-            uneven_mtp,
+            tokens_per_request: first_count as u32,
             small_gemm: self.small_gemm,
             first_layer: self.layers[0],
             last_layer: *self.layers.last().expect("a nonempty range"),
-            layer_inputs_used: self.layer_inputs.as_ref().is_some_and(|inputs| inputs.used),
-            mtp_glue: batch.iter().any(|decode| decode.mtp_glue.is_some()),
-            generation_step: self.step_kind.get().is_generation(),
             ple_decode_cuda: self.ple_decode_cuda
                 && self.step_kind.get() == StepKind::GenerationDecode
                 && self.router_cuda.is_some(),
@@ -11462,7 +6613,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && tokens > 16
                 && topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
                     tokens,
-                    self.head_vocab_rows(),
+                    self.model.vocab_size,
                     self.context.sm_count(),
                     self.batch_topk_splits_override,
                 )
@@ -11471,7 +6622,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .topk_cuda
                     .as_ref()
                     .is_some_and(topk_cuda::TopkCudaBackend::has_argmax),
-            head_last_row_only: self.head_last_row_only_active(batch.len() as u32, tokens),
             qsa_splits,
             qsa_scores_tokens,
             qsa_selector,
@@ -11482,8 +6632,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && staged.qsa_contiguous_pages,
             qsa_uniform_five: self.qsa_decode_fast && staged.qsa_uniform_five,
             qsa_extended_ring: staged.qsa_extended_ring,
-            qsa_skip_ring_write: staged.qsa_skip_ring_write,
-            qsa_reuse_selection: staged.qsa_reuse_selection,
             marlin_dense_fast_decode: self
                 .marlin_dense
                 .as_ref()
@@ -11519,108 +6667,83 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// the eager warmup, and nothing in `launch_step` allocates, synchronizes, downloads
     /// or records events (per-kernel timing events are suppressed for the capture
     /// enqueue; step boundary events stay outside). Not capture-safe, and kept outside:
-    /// `stage_inputs` (host PLE gather, uploads), `initialize`,
+    /// `stage_inputs` (host PLE gather, uploads), `initialize_fresh`,
     /// `commit` and output downloads.
     fn launch_step_graphed(
         &mut self,
         batch: &[DecodeRequest],
         staged: StagedStep,
     ) -> Result<(), ExecutorError> {
-        let result = self.launch_step_graphed_inner(batch, staged);
-        if result.is_ok() && self.graph_key(batch, staged).is_some() {
-            let counts = self.graph_steps.entry(batch.len() as u32).or_default();
-            if self.last_graph.borrow().replay {
-                counts.replayed += 1;
-            } else {
-                counts.eager += 1;
-            }
+        let requests = batch.len() as u32;
+        let Some(key) = self.graph_key(batch, staged) else {
+            return self.launch_step(staged, requests);
+        };
+        let replay = self.graphs.contains_key(&key);
+        self.launch_step_in_bucket(key, staged, requests)?;
+        let counts = self.graph_steps.entry(requests).or_default();
+        if replay {
+            counts.replayed += 1;
+        } else {
+            counts.eager += 1;
         }
-        result
+        Ok(())
     }
 
-    fn launch_step_graphed_inner(
+    fn launch_step_in_bucket(
         &mut self,
-        batch: &[DecodeRequest],
+        key: GraphKey,
         staged: StagedStep,
+        requests: u32,
     ) -> Result<(), ExecutorError> {
-        *self.last_graph.borrow_mut() = GraphStepInfo::default();
-        let Some(key) = self.graph_key(batch, staged) else {
-            return self.launch_step(staged, batch.len() as u32, false);
-        };
         let staged = StagedStep {
             qsa_contiguous_full80: false,
             qsa_contiguous_pages: key.qsa_contiguous_pages,
             qsa_uniform_five: key.qsa_uniform_five,
             qsa_extended_ring: key.qsa_extended_ring,
-            qsa_skip_ring_write: key.qsa_skip_ring_write,
             gdn_skip_conv_snapshot: key.gdn_skip_conv_snapshot,
             ..staged
         };
         if let Some(exec) = self.graphs.get(&key) {
             self.stream.launch_graph(exec)?;
-            *self.last_graph.borrow_mut() = GraphStepInfo {
-                instantiate_seconds: None,
-                nodes: self.graph_nodes.get(&key).copied(),
-                replay: true,
-            };
             return Ok(());
         }
-        let uneven_cap = if self.mtp_batch_fast {
-            MAX_UNEVEN_MTP_GRAPH_BUCKETS_BATCH_FAST
-        } else {
-            MAX_UNEVEN_MTP_GRAPH_BUCKETS
-        };
-        if self.graphs.len() >= MAX_GRAPH_BUCKETS
-            || (key.uneven_mtp && self.graphs.keys().filter(|k| k.uneven_mtp).count() >= uneven_cap)
-            || self.eager_only.contains(&key)
-        {
-            return self.launch_step(staged, batch.len() as u32, false);
+        if self.graphs.len() >= MAX_GRAPH_BUCKETS || self.eager_only.contains(&key) {
+            return self.launch_step(staged, requests);
         }
         let (free, _) = self.context.memory_info()?;
         if free < GRAPH_CAPTURE_FREE_FLOOR {
             self.eager_only.insert(key);
-            return self.launch_step(staged, batch.len() as u32, false);
+            return self.launch_step(staged, requests);
         }
-        self.launch_step(staged, batch.len() as u32, false)?;
+        self.launch_step(staged, requests)?;
         self.stream.synchronize()?;
         let timing_was_on = self.record_kernel_timing.get();
         self.record_kernel_timing.set(false);
         let captured = self
             .stream
-            .begin_capture(CaptureMode::ThreadLocal)
+            .begin_capture()
             .map_err(ExecutorError::from)
             .and_then(|()| {
-                let enqueued = self.launch_step(staged, batch.len() as u32, false);
+                let enqueued = self.launch_step(staged, requests);
                 // Always end the capture so the stream is usable again, then report
                 // the first failure.
                 let graph = self.stream.end_capture().map_err(ExecutorError::from);
                 enqueued.and(graph)
             });
         self.record_kernel_timing.set(timing_was_on);
-        let started = Instant::now();
         // The eager step already ran and changed device state, so a capture failure must not fail
         // (and invite a retry of) this step: the bucket just stays eager.
-        let (exec, nodes) = match captured.and_then(|graph| {
-            let nodes = graph.node_count().unwrap_or(0);
-            Ok((graph.instantiate()?, nodes))
-        }) {
-            Ok(built) => built,
+        match captured.and_then(|graph| Ok(graph.instantiate()?)) {
+            Ok(exec) => {
+                self.graphs.insert(key, exec);
+            }
             Err(error) => {
                 eprintln!(
                     "layer0-run: CUDA graph capture failed for {key:?}, running it eagerly: {error}"
                 );
                 self.eager_only.insert(key);
-                return Ok(());
             }
-        };
-        let instantiate_seconds = started.elapsed().as_secs_f64();
-        self.graphs.insert(key, exec);
-        self.graph_nodes.insert(key, nodes);
-        *self.last_graph.borrow_mut() = GraphStepInfo {
-            instantiate_seconds: Some(instantiate_seconds),
-            nodes: Some(nodes),
-            replay: false,
-        };
+        }
         Ok(())
     }
 
@@ -11645,34 +6768,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
     }
 
-    #[cfg(test)]
-    fn qsa_decode_bucket_for_pos(
-        &self,
-        tokens: u32,
-        max_position: u32,
-    ) -> (u32, u32, qsa::Selector, bool) {
-        match &self.qsa {
-            Some(qsa) => {
-                let max_visible = qsa::visible_blocks(max_position);
-                let use_decode_cuda = self.use_qsa_decode_cuda(max_position);
-                let splits = if use_decode_cuda && let Some(prefill_cuda) = &self.qsa_prefill_cuda {
-                    self.decode_cuda_splits(prefill_cuda, tokens, qsa.partial_slots)
-                } else {
-                    self.qsa_triton_decode_splits(tokens, max_position, qsa.partial_slots)
-                };
-                let scores_tokens =
-                    self.qsa_decode_scores_tokens(max_visible, qsa.max_context as u32, true);
-                let selector = if self.qsa_cuda.as_ref().is_some_and(|pack| pack.has_select()) {
-                    qsa::Selector::Single
-                } else {
-                    qsa::Selector::for_visible(!qsa.select_runs.is_empty(), max_visible)
-                };
-                (splits, scores_tokens, selector, use_decode_cuda)
-            }
-            None => (1, 0, qsa::Selector::Single, false),
-        }
-    }
-
     fn stage_inputs(&mut self, batch: &[DecodeRequest]) -> Result<StagedStep, ExecutorError> {
         let prepared = self.prepare_host_staging(batch)?;
         self.upload_prepared_staging(prepared, batch)
@@ -11682,20 +6777,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         &mut self,
         batch: &[DecodeRequest],
     ) -> Result<PreparedHostStaging, ExecutorError> {
-        self.prepare_host_staging_with(batch, None)
-            .map(|(prepared, _)| prepared)
-    }
-
-    fn prepare_host_staging_with(
-        &mut self,
-        batch: &[DecodeRequest],
-        lookahead: Option<PreparedPleAndEmbed>,
-    ) -> Result<(PreparedHostStaging, bool), ExecutorError> {
         // Only the compact prefix is ever read on device (grids are sized by
         // token/request counts), so zero and upload just that prefix; the
         // uploaded bytes for every read region are unchanged.
-        let stage_started = Instant::now();
-        let mut stage = StageTiming::default();
         let fast = self.fast_pipeline_stage;
         let fast_ple = self.fast_ple_stage;
         let prefill_madvise = self.step_kind.get().is_prefill();
@@ -11707,25 +6791,9 @@ impl<'ctx> Layer0Executor<'ctx> {
             .map(|decode| decode.token_count_for(self.model))
             .sum();
         let stride = self.decode_slot_stride;
-        if !prefill_madvise
-            && self.c1_shared_recurrent_base.is_some()
-            && batch
-                .iter()
-                .any(|decode| decode.token_count_for(self.model) > MAX_TOKENS)
-            && (batch.len() > 1 || self.has_other_pending_c1_shared_recurrent_owner(batch))
-        {
-            return Err(ExecutorError::InvalidBatch(
-                "c1_shared_recurrent_k8 allows >5 decode tokens only for batch == 1 with no other \
-                 pending >5-token decode step"
-                    .to_owned(),
-            ));
-        }
         let lengths = staging_lengths_with_model(self.model, batch.len(), total, stride);
-        let qsa_skip_ring_write =
-            self.qsa.is_some() && !prefill_madvise && self.qsa_skip_ring_write.get();
         let qsa_extended_ring = self.qsa.is_some()
             && !prefill_madvise
-            && !qsa_skip_ring_write
             && stride > MAX_TOKENS
             && batch
                 .iter()
@@ -11733,9 +6801,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let gdn_skip_conv_snapshot = self.gdn_linear_conv_window_commit
             && self.gdn_decode_fast
             && self.gdn_cuda.is_some()
-            && self.step_kind.get().is_generation()
             && !prefill_madvise
-            && !self.scratch.diagnostics
             && batch
                 .iter()
                 .all(|decode| decode.token_count_for(self.model) <= MAX_TOKENS);
@@ -11745,37 +6811,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             slot.used_qsa_ring_snapshot = qsa_extended_ring;
             slot.used_conv_window_commit = gdn_skip_conv_snapshot;
         }
-        let matched_lookahead = lookahead.filter(|cached| {
-            batch.len() == 1
-                && batch[0].mtp_glue.is_none()
-                && !batch[0].device_inputs
-                && batch[0].tokens_bf16.is_empty()
-                && batch[0].request == cached.request
-                && {
-                    let slot = &self.slots[batch[0].request.slot_index()];
-                    slot.position == cached.expected_position
-                        && slot.ngram_context == cached.expected_ngram_context
-                }
-                && batch[0].token_ids == cached.token_ids
-                && if let Some(key) = cached.packed {
-                    matches!(
-                        self.step_kind.get(),
-                        StepKind::GenerationPrefill | StepKind::GenerationPrompt
-                    ) && self.packed_lookahead.as_ref().is_some_and(|packed| {
-                        let packed = packed.borrow();
-                        packed.generations[key.slot] == key.generation
-                            && packed.buffers[key.slot].as_slice().is_ok()
-                    })
-                } else {
-                    cached.embed_bf16.len() == batch[0].token_ids.len() * h
-                        && cached.ple_bf16.as_ref().map(Vec::len)
-                            == self
-                                .ple
-                                .as_ref()
-                                .map(|_| batch[0].token_ids.len() * ple_embed)
-                }
-        });
-        let lookahead_hit = matched_lookahead.is_some();
         // PLE n-gram ids first (they need only token ids and the committed
         // context), then non-blocking prefetches of the PLE rows and the
         // embedding rows this step will gather: the kernel pages them in
@@ -11786,9 +6821,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // time by the 2-thread async `PlePrefetcher`, while unprefetched
         // prefill chunks issue per-chunk parallel `madvise(MADV_WILLNEED)`
         // inside `PleGatherPool` right before gathering each chunk.
-        let mut ple_ids_seconds = 0.0f64;
-        if !lookahead_hit && let Some(ple) = &mut self.ple {
-            let ids_started = Instant::now();
+        if let Some(ple) = &mut self.ple {
             ple.ids_scratch.clear();
             ple.ids_scratch.reserve(total * ple.host.hash.heads());
             for decode in batch {
@@ -11799,11 +6832,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &mut ple.ids_scratch,
                 );
             }
-            ple_ids_seconds = ids_started.elapsed().as_secs_f64();
             if !fast_ple {
-                let prefetch_started = Instant::now();
                 ple.host.prefetch(&ple.ids_scratch);
-                stage.ple_prefetch_seconds = prefetch_started.elapsed().as_secs_f64();
             }
         }
         let embed_table = self
@@ -11811,31 +6841,20 @@ impl<'ctx> Layer0Executor<'ctx> {
             .as_ref()
             .zip(self.embed_ref)
             .map(|(host, r)| host.bytes_at(r));
-        if !lookahead_hit
-            && !fast_ple
-            && let Some(table) = embed_table
-        {
-            let prefetch_started = Instant::now();
+        if !fast_ple && let Some(table) = embed_table {
             for decode in batch {
-                if decode.mtp_glue.is_some()
-                    || decode.device_inputs
-                    || !decode.tokens_bf16.is_empty()
-                {
+                if !decode.tokens_bf16.is_empty() {
                     continue;
                 }
                 for &id in &decode.token_ids {
                     prefetch_embedding_row(table, id, h);
                 }
             }
-            stage.ple_prefetch_seconds += prefetch_started.elapsed().as_secs_f64();
         }
-        let fused_token_stage = !lookahead_hit
-            && fast_ple
+        let fused_token_stage = fast_ple
             && self.ple_pool.is_some()
             && embed_table.is_some()
-            && batch
-                .iter()
-                .all(|d| d.mtp_glue.is_none() && !d.device_inputs && d.tokens_bf16.is_empty());
+            && batch.iter().all(|d| d.tokens_bf16.is_empty());
         let mut legacy_token_ids = Vec::new();
         let fused_token_ids = if self.fast_host_stage {
             &mut self.flat_token_ids
@@ -11846,53 +6865,15 @@ impl<'ctx> Layer0Executor<'ctx> {
             fused_token_ids.clear();
             fused_token_ids.reserve(total);
         }
-        // Device hidden rows (MTP) never pass through the inputs staging.
-        let device_hidden = batch[0]
-            .mtp_glue
-            .as_ref()
-            .and_then(MtpGlueInput::device_hidden);
-        let mtp = batch.iter().any(|decode| decode.mtp_glue.is_some());
-        let all_mtp = batch.iter().all(|decode| decode.mtp_glue.is_some());
-        let has_entry_pending = batch.iter().any(|decode| decode.entry_pending.is_some());
-        let pending_mode = if !fast {
-            PendingStageMode::Legacy
-        } else if !mtp && !has_entry_pending {
-            PendingStageMode::AllZero
-        } else if all_mtp {
-            PendingStageMode::AllMtp
-        } else {
-            PendingStageMode::Mixed
-        };
-        let mut hidden_first_rows = [0u64; 2];
-        let mut device_hidden_overflow = false;
-        if !fast && !lookahead_hit && !fused_token_stage && device_hidden.is_none() {
+        if !fast && !fused_token_stage {
             self.staging.inputs.as_mut_slice()?[..lengths.inputs].fill(0);
         }
-        match pending_mode {
-            PendingStageMode::Legacy | PendingStageMode::Mixed => {
-                if !self.host_mtp_embed_staged {
-                    self.staging.pending_block.as_mut_slice()?[..lengths.pending_block].fill(0);
-                }
-                self.staging.pending_injection.as_mut_slice()?[..lengths.pending_injection].fill(0);
-                self.staging.has_pending.as_mut_slice()?[..lengths.has_pending].fill(0);
-            }
-            PendingStageMode::AllZero => {
-                if self.scratch.device_has_pending != DeviceHasPending::AllZero {
-                    self.staging.has_pending.as_mut_slice()?.fill(0);
-                }
-            }
-            PendingStageMode::AllMtp => {
-                // Layer 48's `hc_down_epilogue` overwrites `scratch.pending_injection`
-                // on every drafter step, so always re-zero it before an MTP step.
-                self.staging.pending_injection.as_mut_slice()?[..lengths.pending_injection].fill(0);
-                if self.scratch.device_has_pending != DeviceHasPending::AllOne {
-                    self.staging.has_pending.as_mut_slice()?.fill(1);
-                }
-            }
+        if !fast {
+            self.staging.pending_block.as_mut_slice()?[..lengths.pending_block].fill(0);
+            self.staging.pending_injection.as_mut_slice()?[..lengths.pending_injection].fill(0);
+            self.staging.has_pending.as_mut_slice()?[..lengths.has_pending].fill(0);
         }
         let mut compact = 0;
-        self.scratch.latest_step = [false; MAX_REQUESTS];
-        self.scratch.last_step_head_compacted = false;
         {
             let staging = &mut self.staging;
             let token_request_slice = staging.token_request.as_mut_slice()?;
@@ -11903,8 +6884,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let token_count = decode.token_count_for(self.model);
                 query_starts_slice[request_index] = compact as i32;
                 self.scratch.output_tokens[slot_index] = token_count;
-                self.scratch.output_generation[slot_index] = decode.request.generation;
-                self.scratch.latest_step[slot_index] = true;
                 if !fast || self.has_gdn || self.ple.is_some() {
                     staging.conv_indices.as_mut_slice()?[request_index] = slot_index as i32 + 1;
                 }
@@ -11928,13 +6907,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                         if recurrent_index == 0 {
                             staging.recurrent_accepted.as_mut_slice()?[request_index] = 1;
                         } else {
-                            let init_row = if let Some(shared_base) = self.c1_shared_recurrent_base
-                                && recurrent_index >= MAX_TOKENS
-                            {
-                                shared_base + (recurrent_index - MAX_TOKENS)
-                            } else {
-                                1 + slot_index * self.recurrent_slot_stride + recurrent_index
-                            };
+                            let init_row =
+                                1 + slot_index * self.recurrent_slot_stride + recurrent_index;
                             recurrent_slice[request_index * MAX_TOKENS + 1] = init_row as i32;
                             staging.recurrent_accepted.as_mut_slice()?[request_index] = 2;
                         }
@@ -11981,81 +6955,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                         staging.recurrent_accepted.as_mut_slice()?[request_index] =
                             recurrent_index as i32 + 1;
                         let recurrent_slice = staging.recurrent_indices.as_mut_slice()?;
-                        if let Some(shared_base) = self.c1_shared_recurrent_base {
-                            let use_shared_write = batch.len() == 1 && token_count > MAX_TOKENS;
-                            for logical in 0..stride {
-                                recurrent_slice[request_index * stride + logical] = if logical
-                                    < MAX_TOKENS
-                                {
-                                    (1 + slot_index * self.recurrent_slot_stride + logical) as i32
-                                } else if (use_shared_write || logical == recurrent_index)
-                                    && logical < self.max_decode_tokens
-                                {
-                                    (shared_base + (logical - MAX_TOKENS)) as i32
-                                } else {
-                                    0
-                                };
-                            }
-                        } else {
-                            for logical in 0..stride {
-                                recurrent_slice[request_index * stride + logical] =
-                                    (1 + slot_index * stride + logical) as i32;
-                            }
+                        for logical in 0..stride {
+                            recurrent_slice[request_index * stride + logical] =
+                                (1 + slot_index * stride + logical) as i32;
                         }
                     }
                 }
-                if let Some(rows) = decode
-                    .mtp_glue
-                    .as_ref()
-                    .and_then(MtpGlueInput::device_hidden)
-                {
-                    if rows.first_row <= u8::MAX as usize {
-                        hidden_first_rows[request_index / 8] |=
-                            (rows.first_row as u64) << (8 * (request_index % 8));
-                    } else {
-                        device_hidden_overflow = true;
-                    }
-                }
                 let start_compact = compact;
-                if lookahead_hit {
-                    // Embed + PLE rows are copied from the pre-gathered lookahead buffers below.
-                } else if fused_token_stage {
+                if fused_token_stage {
                     fused_token_ids.extend_from_slice(&decode.token_ids);
-                } else if let Some(glue) = &decode.mtp_glue {
-                    // Host-normed hidden rides the inputs staging (uploaded
-                    // to scratch.normed for the fc_hidden GEMM); device
-                    // hidden is normed into scratch.normed below. Normed
-                    // embed rides pending_block staging (uploaded to
-                    // attn_input for fc_embedding). Injection stays zero =
-                    // unit weight.
-                    if let MtpHidden::HostNormed(normed) = &glue.hidden {
-                        staging.inputs.as_mut_slice()?
-                            [start_compact * hc_w..(start_compact + token_count) * hc_w]
-                            .copy_from_slice(&normed[..token_count * hc_w]);
-                    }
-                    if !decode.device_inputs && !self.host_mtp_embed_staged {
-                        staging.pending_block.as_mut_slice()?
-                            [start_compact * h..(start_compact + token_count) * h]
-                            .copy_from_slice(&glue.normed_embed_bf16[..token_count * h]);
-                    }
-                    if !matches!(pending_mode, PendingStageMode::AllMtp) {
-                        staging.has_pending.as_mut_slice()?
-                            [start_compact..start_compact + token_count]
-                            .fill(1);
-                    }
-                } else if decode.device_inputs {
-                    // The stream rows already sit in scratch.inputs (peer
-                    // copy, compact order); the inputs upload below is the
-                    // one staging copy this path skips.
                 } else if decode.tokens_bf16.is_empty() {
                     let table = embed_table.expect("validated batch");
                     let inputs_slice = staging.inputs.as_mut_slice()?;
-                    let embed_started = Instant::now();
                     for (token, &id) in decode.token_ids.iter().enumerate() {
                         let c = start_compact + token;
                         embed_token(table, id, h, &mut inputs_slice[c * hc_w..(c + 1) * hc_w]);
                     }
-                    stage.embed_seconds += embed_started.elapsed().as_secs_f64();
                 } else {
                     staging.inputs.as_mut_slice()?
                         [start_compact * hc_w..(start_compact + token_count) * hc_w]
@@ -12067,23 +6982,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                 for token in 0..token_count {
                     out_compact[token] = start_compact + token;
                 }
-                if let Some(pending) = &decode.entry_pending {
-                    let pending_block = staging.pending_block.as_mut_slice()?;
-                    let pending_injection = staging.pending_injection.as_mut_slice()?;
-                    let has_pending = staging.has_pending.as_mut_slice()?;
-                    let per_token = pending.rows_for(self.model) == Some(token_count);
-                    for token in 0..token_count {
-                        // One pending row broadcasts; per-token rows index by token.
-                        let row = if per_token { token } else { 0 };
-                        let c = start_compact + token;
-                        pending_block[c * h..(c + 1) * h]
-                            .copy_from_slice(&pending.block_bf16[row * h..(row + 1) * h]);
-                        pending_injection[c * HC_STREAMS..(c + 1) * HC_STREAMS].copy_from_slice(
-                            &pending.injection_bf16[row * HC_STREAMS..(row + 1) * HC_STREAMS],
-                        );
-                        has_pending[c] = 1;
-                    }
-                }
                 compact += token_count;
             }
             query_starts_slice[batch.len()] = compact as i32;
@@ -12091,7 +6989,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !fast {
             self.staging.ones.as_mut_slice()?[..lengths.ones].fill(1);
         }
-        let qsa_started = Instant::now();
         let mut qsa_contiguous_full80 = false;
         let mut qsa_page_table_dirty = false;
         if let Some(qsa) = &mut self.qsa {
@@ -12142,71 +7039,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && batch.len() == 1
                 && token >= qsa::FULL80_ROWS as usize;
         }
-        stage.qsa_seconds = qsa_started.elapsed().as_secs_f64();
-        let mut ple_gather_seconds = 0.0f64;
-        let mut ple_dequant_seconds = 0.0f64;
-        let packed_lookahead_key = matched_lookahead.as_ref().and_then(|cached| cached.packed);
-        let mut fast_gpu_embed_ple = packed_lookahead_key.is_some();
-        if fast_gpu_embed_ple {
-            // Already gathered directly into the pinned upload source.
-        } else if let Some(cached) = matched_lookahead {
-            let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * hc_w];
-            let copy_started = Instant::now();
-            if let Some(pool) = self.ple_pool.as_ref() {
-                let ple_copy = self
-                    .ple
-                    .as_mut()
-                    .zip(cached.ple_bf16.as_deref())
-                    .map(|(ple, ple_in)| {
-                        let ple_out = &mut ple.staged.as_mut_slice()?[..compact * ple_embed];
-                        Ok::<_, ExecutorError>((ple_in, ple_out, ple_embed))
-                    })
-                    .transpose()?;
-                pool.copy_prestaged_embed_and_ple_parallel(
-                    &cached.embed_bf16,
-                    h,
-                    HC_STREAMS,
-                    inputs_out,
-                    ple_copy,
-                )
-                .map_err(ExecutorError::Ple)?;
-                if self.ple.is_some() {
-                    ple_gather_seconds = copy_started.elapsed().as_secs_f64();
-                } else {
-                    stage.embed_seconds = copy_started.elapsed().as_secs_f64();
-                }
-            } else {
-                for (row, target) in cached
-                    .embed_bf16
-                    .chunks_exact(h)
-                    .zip(inputs_out.chunks_exact_mut(hc_w))
-                {
-                    for stream in target.chunks_exact_mut(h) {
-                        stream.copy_from_slice(row);
-                    }
-                }
-                stage.embed_seconds = copy_started.elapsed().as_secs_f64();
-                if let (Some(ple), Some(ple_in)) = (&mut self.ple, cached.ple_bf16.as_deref()) {
-                    let ple_started = Instant::now();
-                    ple.staged.as_mut_slice()?[..compact * ple_embed].copy_from_slice(ple_in);
-                    ple_gather_seconds = ple_started.elapsed().as_secs_f64();
-                }
-            }
-        } else if fused_token_stage {
+        let mut fast_gpu_embed_ple = false;
+        if fused_token_stage {
             let pool = self
                 .ple_pool
                 .as_ref()
                 .expect("fused_token_stage requires ple_pool");
             let table = embed_table.expect("fused_token_stage requires embed_table");
             let use_gpu_embed_ple = self.fast_gpu_embed_ple_upload
-                && !mtp
                 && compact > 0
                 && self
                     .router_cuda
                     .as_ref()
                     .is_some_and(router_cuda::RouterCudaBackend::has_embed_broadcast_ple_fp8_lut)
                 && self.ple.as_ref().is_none_or(|p| p.fp8_lut_dev.is_some());
-            let gather_started = Instant::now();
             if use_gpu_embed_ple {
                 fast_gpu_embed_ple = true;
                 let len = packed_embed_ple_len_for(self.model, compact, self.ple.is_some());
@@ -12215,62 +7061,40 @@ impl<'ctx> Layer0Executor<'ctx> {
                     &mut self.staging.inputs.as_mut_slice()?[..len],
                     compact,
                 );
-                if let Some(ple) = &mut self.ple {
-                    pool.stage_embed_1x_and_ple_raw_fp8_parallel(
-                        &fused_token_ids[..compact],
-                        table,
-                        h,
-                        embed_1x_out,
-                        Some((ple.host.as_ref(), &ple.ids_scratch, ple_fp8_out)),
-                        prefill_madvise,
-                    )
-                    .map_err(ExecutorError::Ple)?;
-                    ple_gather_seconds = gather_started.elapsed().as_secs_f64();
-                } else {
-                    pool.stage_embed_1x_and_ple_raw_fp8_parallel(
-                        &fused_token_ids[..compact],
-                        table,
-                        h,
-                        embed_1x_out,
-                        None,
-                        prefill_madvise,
-                    )
-                    .map_err(ExecutorError::Ple)?;
-                    stage.embed_seconds = gather_started.elapsed().as_secs_f64();
-                }
+                pool.stage_embed_1x_and_ple_raw_fp8_parallel(
+                    &fused_token_ids[..compact],
+                    table,
+                    h,
+                    embed_1x_out,
+                    self.ple
+                        .as_ref()
+                        .map(|ple| (ple.host.as_ref(), ple.ids_scratch.as_slice(), ple_fp8_out)),
+                    prefill_madvise,
+                )
+                .map_err(ExecutorError::Ple)?;
             } else {
-                let inputs_out = &mut self.staging.inputs.as_mut_slice()?[..compact * hc_w];
-                if let Some(ple) = &mut self.ple {
-                    let ple_out = &mut ple.staged.as_mut_slice()?[..compact * ple_embed];
-                    pool.stage_embed_and_ple_parallel(
-                        &fused_token_ids[..compact],
-                        table,
-                        h,
-                        HC_STREAMS,
-                        inputs_out,
-                        Some((ple.host.as_ref(), &ple.ids_scratch, ple_out)),
-                        prefill_madvise,
-                    )
-                    .map_err(ExecutorError::Ple)?;
-                    ple_gather_seconds = gather_started.elapsed().as_secs_f64();
-                } else {
-                    pool.stage_embed_and_ple_parallel(
-                        &fused_token_ids[..compact],
-                        table,
-                        h,
-                        HC_STREAMS,
-                        inputs_out,
-                        None,
-                        prefill_madvise,
-                    )
-                    .map_err(ExecutorError::Ple)?;
-                    stage.embed_seconds = gather_started.elapsed().as_secs_f64();
-                }
+                let ple = match &mut self.ple {
+                    Some(ple) => Some((
+                        ple.host.as_ref(),
+                        ple.ids_scratch.as_slice(),
+                        &mut ple.staged.as_mut_slice()?[..compact * ple_embed],
+                    )),
+                    None => None,
+                };
+                pool.stage_embed_and_ple_parallel(
+                    &fused_token_ids[..compact],
+                    table,
+                    h,
+                    HC_STREAMS,
+                    &mut self.staging.inputs.as_mut_slice()?[..compact * hc_w],
+                    ple,
+                    prefill_madvise,
+                )
+                .map_err(ExecutorError::Ple)?;
             }
         } else if let Some(ple) = &mut self.ple {
             // Ids were hashed (and their rows prefetched when !fast_ple) at the top of
-            // staging; gather/dequant/upload keep their own timings.
-            let gather_started = Instant::now();
+            // staging.
             if let Some(pool) = self.ple_pool.as_ref() {
                 let target = &mut ple.staged.as_mut_slice()?[..compact * ple_embed];
                 pool.gather_dequant_parallel_with(
@@ -12280,58 +7104,29 @@ impl<'ctx> Layer0Executor<'ctx> {
                     prefill_madvise,
                 )
                 .map_err(ExecutorError::Ple)?;
-                ple_gather_seconds = gather_started.elapsed().as_secs_f64();
             } else if fast {
                 let target = &mut ple.staged.as_mut_slice()?[..compact * ple_embed];
                 ple.host
                     .gather_dequant_into(&ple.ids_scratch, target)
                     .map_err(ExecutorError::Ple)?;
-                ple_gather_seconds = gather_started.elapsed().as_secs_f64();
             } else {
                 let fp8 = &mut ple.fp8[..compact * ple_embed];
                 ple.host
                     .gather(&ple.ids_scratch, fp8)
                     .map_err(ExecutorError::Ple)?;
-                let dequant_started = Instant::now();
                 ple.host
                     .dequantize(fp8, &mut ple.staged.as_mut_slice()?[..compact * ple_embed]);
-                ple_gather_seconds = (dequant_started - gather_started).as_secs_f64();
-                ple_dequant_seconds = dequant_started.elapsed().as_secs_f64();
             }
         }
-        if let Some(inputs) = &mut self.layer_inputs {
-            inputs.used = batch.iter().any(|decode| !decode.layer_inputs.is_empty());
-            if inputs.used {
-                inputs.stage(batch, &self.scratch.output_compact)?;
-            }
-        }
-        let ple_prepare_seconds = ple_ids_seconds + ple_gather_seconds + ple_dequant_seconds;
-        let prepare_other_seconds =
-            (stage_started.elapsed().as_secs_f64() - stage.named_seconds() - ple_prepare_seconds)
-                .max(0.0);
-        Ok((
-            PreparedHostStaging {
-                prepare_other_seconds,
-                stage,
-                lengths,
-                total,
-                compact,
-                hidden_first_rows,
-                device_hidden,
-                device_hidden_overflow,
-                mtp,
-                pending_mode,
-                qsa_page_table_dirty,
-                qsa_contiguous_full80,
-                ple_ids_seconds,
-                ple_gather_seconds,
-                ple_dequant_seconds,
-                fast_gpu_embed_ple,
-                packed_lookahead_key,
-                gdn_skip_conv_snapshot,
-            },
-            lookahead_hit,
-        ))
+        Ok(PreparedHostStaging {
+            lengths,
+            total,
+            compact,
+            qsa_page_table_dirty,
+            qsa_contiguous_full80,
+            fast_gpu_embed_ple,
+            gdn_skip_conv_snapshot,
+        })
     }
 
     fn upload_prepared_staging(
@@ -12339,42 +7134,27 @@ impl<'ctx> Layer0Executor<'ctx> {
         prepared: PreparedHostStaging,
         batch: &[DecodeRequest],
     ) -> Result<StagedStep, ExecutorError> {
-        let upload_phase_started = Instant::now();
         // Materialize any pending rank-1 GDN deltas on `self.stream` before prefill
-        // runs, keeping `prepare_host_staging_with` strictly pure-host (zero CUDA calls).
+        // runs, keeping `prepare_host_staging` strictly pure-host (zero CUDA calls).
         if self.gdn_delta_replay && self.step_kind.get().is_prefill() {
             for decode in batch {
                 self.flush_gdn_delta_replay_slot(decode.request.slot_index())?;
             }
         }
         let PreparedHostStaging {
-            prepare_other_seconds,
-            mut stage,
             lengths,
             total,
             compact,
-            hidden_first_rows,
-            device_hidden,
-            device_hidden_overflow,
-            mtp,
-            pending_mode,
             qsa_page_table_dirty,
             qsa_contiguous_full80,
-            ple_ids_seconds,
-            ple_gather_seconds,
-            ple_dequant_seconds,
             fast_gpu_embed_ple,
-            packed_lookahead_key,
             gdn_skip_conv_snapshot,
         } = prepared;
-        let qsa_before = stage.qsa_seconds;
         let fast = self.fast_pipeline_stage;
         let mut qsa_contiguous_pages = false;
         let mut qsa_uniform_five = false;
         let mut qsa_extended_ring = false;
-        let mut qsa_skip_ring_write = false;
         if let Some(qsa) = &mut self.qsa {
-            let qsa_upload_started = Instant::now();
             let pages = qsa.max_context / PAGE;
             self.stream.copy_from_host_prefix_async(
                 &qsa.staged_positions,
@@ -12399,96 +7179,41 @@ impl<'ctx> Layer0Executor<'ctx> {
                 qsa.last_page_table_slots
                     .extend(batch.iter().map(|decode| decode.request.slot_index()));
             }
-            stage.qsa_seconds += qsa_upload_started.elapsed().as_secs_f64();
             // Every compact request row maps logical page i to slot * pages + i
             // (either uploaded above or verified unchanged from the previous step).
             qsa_contiguous_pages = true;
             qsa_uniform_five = batch
                 .iter()
                 .all(|decode| decode.token_count_for(self.model) == 5);
-            qsa_skip_ring_write =
-                !self.step_kind.get().is_prefill() && self.qsa_skip_ring_write.get();
             qsa_extended_ring = !self.step_kind.get().is_prefill()
-                && !qsa_skip_ring_write
                 && self.decode_slot_stride > MAX_TOKENS
                 && batch
                     .iter()
                     .any(|decode| decode.token_count_for(self.model) > MAX_TOKENS);
         }
-        if !fast_gpu_embed_ple && let Some(ple) = &mut self.ple {
-            let upload_started = Instant::now();
+        if !fast_gpu_embed_ple && let Some(ple) = &self.ple {
             self.stream.copy_from_host_prefix_async(
                 &ple.staged,
                 &ple.embeddings,
                 compact * self.model.ple_embed,
             )?;
-            ple.timing = PleTiming {
-                ids_seconds: ple_ids_seconds,
-                gather_seconds: ple_gather_seconds,
-                dequant_seconds: ple_dequant_seconds,
-                upload_seconds: upload_started.elapsed().as_secs_f64(),
-            };
         }
-        let uploads_started = Instant::now();
         if self.gdn_delta_replay
             && !self.step_kind.get().is_prefill()
             && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
         {
             dr_scratch.upload(&self.stream, batch.len())?;
         }
-        if let Some(inputs) = &self.layer_inputs
-            && inputs.used
-        {
-            for (staged, device) in [
-                (&inputs.staged_streams, &inputs.streams),
-                (&inputs.staged_block, &inputs.block),
-                (&inputs.staged_injection, &inputs.injection),
-            ] {
-                self.stream.copy_from_host_async(staged, device)?;
-            }
-        }
         let staging = &self.staging;
-        let scratch = &mut self.scratch;
-        // MTP device-glue steps stage the normed glue rows instead: hidden
-        // into scratch.normed (fc_hidden source), embed into attn_input
-        // (fc_embedding source); launch_step's GEMMs fill inputs/pending.
-        let (inputs_target, pending_target) = if mtp {
-            (&scratch.normed, &scratch.attn_input)
-        } else {
-            (&scratch.inputs, &scratch.pending_block)
-        };
-        let mtp_device_embed = mtp && batch[0].device_inputs && !self.host_mtp_embed_staged;
+        let scratch = &self.scratch;
         let stream = &self.stream;
         if fast_gpu_embed_ple {
-            let upload_started = Instant::now();
             let embed_len = compact * self.model.hidden_size;
             let upload_u16_len = packed_embed_ple_len_for(self.model, compact, self.ple.is_some());
-            if let Some(key) = packed_lookahead_key {
-                let packed = self
-                    .packed_lookahead
-                    .as_ref()
-                    .expect("packed lookahead")
-                    .borrow();
-                if packed.generations[key.slot] != key.generation {
-                    return Err(ExecutorError::InvalidBatch(
-                        "packed lookahead staging was replaced before upload".into(),
-                    ));
-                }
-                stream.copy_from_host_prefix_async(
-                    &packed.buffers[key.slot],
-                    &scratch.normed,
-                    upload_u16_len,
-                )?;
-            } else {
-                stream.copy_from_host_prefix_async(
-                    &staging.inputs,
-                    &scratch.normed,
-                    upload_u16_len,
-                )?;
-            }
-            let rc = packed_lookahead_key
-                .and(self.packed_lookahead_router.as_deref())
-                .or(self.router_cuda.as_ref())
+            stream.copy_from_host_prefix_async(&staging.inputs, &scratch.normed, upload_u16_len)?;
+            let rc = self
+                .router_cuda
+                .as_ref()
                 .expect("packed upload requires router_cuda");
             let (ple_fp8_arg, ple_lut_arg, ple_out_arg) = if let Some(ple) = &self.ple {
                 (
@@ -12511,35 +7236,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ple_out_arg,
                 compact as u32,
             )?;
-            if let Some(ple) = &mut self.ple {
-                ple.timing = PleTiming {
-                    ids_seconds: ple_ids_seconds,
-                    gather_seconds: ple_gather_seconds,
-                    dequant_seconds: ple_dequant_seconds,
-                    upload_seconds: upload_started.elapsed().as_secs_f64(),
-                };
-            }
-        } else if device_hidden.is_none()
-            && (mtp || !batch.iter().any(|decode| decode.device_inputs))
-        {
-            stream.copy_from_host_prefix_async(&staging.inputs, inputs_target, lengths.inputs)?;
+        } else {
+            stream.copy_from_host_prefix_async(&staging.inputs, &scratch.inputs, lengths.inputs)?;
         }
-        match pending_mode {
-            PendingStageMode::Legacy | PendingStageMode::Mixed | PendingStageMode::AllMtp => {
-                if !mtp_device_embed {
-                    stream.copy_from_host_prefix_async(
-                        &staging.pending_block,
-                        pending_target,
-                        lengths.pending_block,
-                    )?;
-                }
-                stream.copy_from_host_prefix_async(
-                    &staging.pending_injection,
-                    &scratch.pending_injection,
-                    lengths.pending_injection,
-                )?;
-            }
-            PendingStageMode::AllZero => {}
+        if !fast {
+            stream.copy_from_host_prefix_async(
+                &staging.pending_block,
+                &scratch.pending_block,
+                lengths.pending_block,
+            )?;
+            stream.copy_from_host_prefix_async(
+                &staging.pending_injection,
+                &scratch.pending_injection,
+                lengths.pending_injection,
+            )?;
         }
         if !fast || self.has_gdn || self.ple.is_some() {
             stream.copy_from_host_prefix_async(
@@ -12582,336 +7292,40 @@ impl<'ctx> Layer0Executor<'ctx> {
                 lengths.per_request,
             )?;
         }
-        match pending_mode {
-            PendingStageMode::Legacy | PendingStageMode::Mixed => {
-                if fast {
-                    scratch.device_has_pending = DeviceHasPending::Unknown;
-                }
-                stream.copy_from_host_prefix_async(
-                    &staging.has_pending,
-                    &scratch.has_pending,
-                    lengths.has_pending,
-                )?;
-                if fast {
-                    scratch.device_has_pending = DeviceHasPending::Mixed;
-                }
-            }
-            PendingStageMode::AllZero => {
-                if scratch.device_has_pending != DeviceHasPending::AllZero {
-                    scratch.device_has_pending = DeviceHasPending::Unknown;
-                    stream.copy_from_host_async(&staging.has_pending, &scratch.has_pending)?;
-                    scratch.device_has_pending = DeviceHasPending::AllZero;
-                }
-            }
-            PendingStageMode::AllMtp => {
-                if scratch.device_has_pending != DeviceHasPending::AllOne {
-                    scratch.device_has_pending = DeviceHasPending::Unknown;
-                    stream.copy_from_host_async(&staging.has_pending, &scratch.has_pending)?;
-                    scratch.device_has_pending = DeviceHasPending::AllOne;
-                }
-            }
-        }
         if !fast {
+            stream.copy_from_host_prefix_async(
+                &staging.has_pending,
+                &scratch.has_pending,
+                lengths.has_pending,
+            )?;
             stream.copy_from_host_prefix_async(&staging.ones, &scratch.ones, lengths.ones)?;
         }
-        if let Some(source) = device_hidden {
-            // Outside launch_step, so one captured graph serves both sources
-            // (rank 1's rows for an absorb, this executor's own for a chained
-            // step); after the uploads, because it reads the token and
-            // request maps staged above. The source step has completed (see
-            // `DeviceMultiRows`), and this stream orders the norm ahead of
-            // the fc_hidden GEMM and of every later write to streams_a.
-            let query_starts = self.scratch.query_starts.as_arg();
-            let weight = self.tensor(MTP_NORM_HIDDEN)?.as_arg();
-            if !device_hidden_overflow {
-                let token_request = self.scratch.token_request.as_arg();
-                let normed = self.scratch.normed.as_arg();
-                self.launch(
-                    "mtp_hidden_norm",
-                    compact as u32,
-                    batch.len() as u32,
-                    1,
-                    &[
-                        source.buffer.into(),
-                        token_request,
-                        query_starts,
-                        weight,
-                        normed,
-                        hidden_first_rows[0].into(),
-                        hidden_first_rows[1].into(),
-                        RMS_EPS.into(),
-                    ],
-                )?;
-            } else {
-                // Zero-ABI-break overflow path: when any request has `first_row > u8::MAX`,
-                // coalesce contiguous source runs and launch `mtp_hidden_norm` with `x_ptr`
-                // and `out_ptr` offset to each run's start and `first_rows = 0`.
-                // `scratch.pending_injection` holds `compact * HC_STREAMS` (`2 * compact` i32)
-                // freshly uploaded zeros (for `AllMtp`/`Legacy` with `entry_pending == None`),
-                // so every program reads `request = 0` and `query_starts[0] = 0`, indexing
-                // `(0 + token - 0) * HC_WIDTH` directly from the offset `x_ptr` in bounds.
-                debug_assert!(matches!(
-                    pending_mode,
-                    PendingStageMode::AllMtp | PendingStageMode::Legacy
-                ));
-                let zero_requests = self.scratch.pending_injection.as_arg();
-                let mut run_source_first: Option<usize> = None;
-                let mut run_compact_start = 0usize;
-                let mut run_tokens = 0usize;
-                let mut current_compact = 0usize;
-                let hc_w = self.model.hc_width();
-                let launch_run = |source_first: usize,
-                                  compact_start: usize,
-                                  tokens: usize|
-                 -> Result<(), ExecutorError> {
-                    let src_bytes = source_first
-                        .checked_mul(hc_w)
-                        .and_then(|elems| elems.checked_mul(size_of::<u16>()))
-                        .ok_or_else(|| {
-                            ExecutorError::InvalidBatch(
-                                "device multi row byte offset overflow".to_owned(),
-                            )
-                        })?;
-                    let x_ptr = source.buffer.checked_add(src_bytes as u64).ok_or_else(|| {
-                        ExecutorError::InvalidBatch("device multi row pointer overflow".to_owned())
-                    })?;
-                    let out_ptr = self.scratch.normed.as_arg_at(compact_start * hc_w)?;
-                    self.launch(
-                        "mtp_hidden_norm",
-                        tokens as u32,
-                        1,
-                        1,
-                        &[
-                            x_ptr.into(),
-                            zero_requests.clone(),
-                            query_starts.clone(),
-                            weight.clone(),
-                            out_ptr,
-                            0u64.into(),
-                            0u64.into(),
-                            RMS_EPS.into(),
-                        ],
-                    )
-                };
-                for decode in batch {
-                    let rows = decode
-                        .mtp_glue
-                        .as_ref()
-                        .and_then(MtpGlueInput::device_hidden)
-                        .expect("validated device hidden batch");
-                    let count = decode.token_count_for(self.model);
-                    match run_source_first {
-                        Some(base) if base + run_tokens == rows.first_row => {
-                            run_tokens += count;
-                        }
-                        Some(base) => {
-                            launch_run(base, run_compact_start, run_tokens)?;
-                            run_source_first = Some(rows.first_row);
-                            run_compact_start = current_compact;
-                            run_tokens = count;
-                        }
-                        None => {
-                            run_source_first = Some(rows.first_row);
-                            run_compact_start = current_compact;
-                            run_tokens = count;
-                        }
-                    }
-                    current_compact += count;
-                }
-                if let Some(base) = run_source_first {
-                    launch_run(base, run_compact_start, run_tokens)?;
-                }
-            }
-        }
-        stage.uploads_seconds = uploads_started.elapsed().as_secs_f64();
-        let ple_upload_seconds = self
-            .ple
-            .as_ref()
-            .map_or(0.0, |ple| ple.timing.upload_seconds);
-        let qsa_upload_seconds = stage.qsa_seconds - qsa_before;
-        let upload_other_seconds = (upload_phase_started.elapsed().as_secs_f64()
-            - stage.uploads_seconds
-            - ple_upload_seconds
-            - qsa_upload_seconds)
-            .max(0.0);
-        stage.other_seconds = prepare_other_seconds + upload_other_seconds;
-        self.stage_timing = stage;
         Ok(StagedStep {
             tokens: compact as u32,
             qsa_contiguous_full80,
             qsa_contiguous_pages,
             qsa_uniform_five,
             qsa_extended_ring,
-            qsa_skip_ring_write,
-            qsa_reuse_selection: self.reuse_batch_draft_selection,
             gdn_skip_conv_snapshot,
         })
     }
 
-    /// Uploads flattened injections into the scratch slots `launch_step` reads.
-    fn stage_injections(
-        &mut self,
-        batch: &[DecodeRequest],
-        injections: &[LayerInjection],
-    ) -> Result<(), ExecutorError> {
-        let counts: Vec<usize> = batch
-            .iter()
-            .map(|decode| decode.token_count_for(self.model))
-            .collect();
-        let flat = flatten_injections_with_model(
-            self.model,
-            &counts,
-            self.layers.len(),
-            injections,
-            self.max_flat_rows,
-        )?;
-        macro_rules! upload {
-            ($values:expr, $target:expr, $type:ty) => {
-                if !$values.is_empty() {
-                    let mut host = self.stream.allocate_pinned::<$type>($values.len())?;
-                    host.as_mut_slice()?.copy_from_slice($values);
-                    self.stream.copy_from_host_range(&host, $target, 0)?;
-                }
-            };
-        }
-        upload!(&flat.streams, &self.scratch.inject_streams, u16);
-        upload!(&flat.block, &self.scratch.inject_block, u16);
-        upload!(&flat.injection, &self.scratch.inject_injection, u16);
-        upload!(&flat.has_pending, &self.scratch.inject_has_pending, i32);
-        self.stream.record_event()?.synchronize()?;
-        Ok(())
-    }
-
-    /// With `isolated`, layers after the first take the staged injections instead of
-    /// the previous layer's streams/pending. The graph path only ever passes `false`.
-    fn launch_step(
-        &self,
-        staged: StagedStep,
-        batch: u32,
-        isolated: bool,
-    ) -> Result<(), ExecutorError> {
+    fn launch_step(&self, staged: StagedStep, batch: u32) -> Result<(), ExecutorError> {
         let tokens = staged.tokens;
-        if self.mtp_step.get() {
-            // MTP input fusion on device (mtp.py:366-380): the normed
-            // embedding through fc_embedding becomes the entry pending
-            // block; the normed multi-stream hidden through the shared
-            // fc_hidden (streams as rows) becomes the input streams.
-            // Inside launch_step, so CUDA graphs capture both GEMMs.
-            let fc_hidden_m = tokens * HC_STREAMS as u32;
-            let embed_input = if self.mtp_device_embed.get() {
-                self.scratch
-                    .mtp_embed_device
-                    .as_ref()
-                    .expect("validated mtp_embed_device")
-            } else {
-                &self.scratch.attn_input
-            };
-            let h_u32 = self.model.hidden_size as u32;
-            if self.mtp_fc_overlap
-                && fc_hidden_m <= 32
-                && let Some(aux) = self.moe_aux.as_ref()
-            {
-                // Wave D8 (`--mtp-fc-overlap`): `fc_embedding` (`self.stream`, primary
-                // Marlin locks/c_tmp) and `fc_hidden` (`aux.stream`, dedicated secondary
-                // Marlin aux_locks/aux_c_tmp) have 100% disjoint inputs, weights, outputs,
-                // and reduction workspaces.
-                self.stream.record_sync_event(&aux.fork_event)?;
-                aux.stream.wait_sync_event(&aux.fork_event)?;
-                let embed_result = self.gemm_on_workspace(
-                    &self.stream,
-                    self.blas.as_ref().map(|(_, workspace)| workspace),
-                    embed_input,
-                    "mtp.fc_embedding.weight",
-                    &self.scratch.pending_block,
-                    tokens,
-                    h_u32,
-                    h_u32,
-                    false,
-                );
-                let hidden_result = if embed_result.is_ok() {
-                    self.gemm_on_workspace(
-                        &aux.stream,
-                        self.moe_aux_blas_workspace.as_ref(),
-                        &self.scratch.normed,
-                        "mtp.fc_hidden.weight",
-                        &self.scratch.inputs,
-                        fc_hidden_m,
-                        h_u32,
-                        h_u32,
-                        true,
-                    )
-                } else {
-                    Ok(())
-                };
-                // Always join `aux.stream` back onto `self.stream` even on error so CUDA
-                // stream capture never leaves a dangling forked stream.
-                let join_result = self.stream.join_stream(&aux.stream, &aux.join_event);
-                embed_result?;
-                hidden_result?;
-                join_result?;
-            } else {
-                self.gemm(
-                    embed_input,
-                    "mtp.fc_embedding.weight",
-                    &self.scratch.pending_block,
-                    tokens,
-                    h_u32,
-                    h_u32,
-                )?;
-                self.gemm(
-                    &self.scratch.normed,
-                    "mtp.fc_hidden.weight",
-                    &self.scratch.inputs,
-                    fc_hidden_m,
-                    h_u32,
-                    h_u32,
-                )?;
-            }
-        }
         for (position, &layer) in self.layers.iter().enumerate() {
-            self.set_timing_layer(
-                layer,
-                if self.states[position].qsa().is_some() {
-                    "qsa"
-                } else {
-                    "gdn"
-                },
-            );
+            self.set_timing_section(perf::TimingSection::Hc);
             // The first layer takes the staged inputs and entry pending; later layers take the
-            // previous layer's streams and same-token pending block/injection (model.py:535-543),
-            // or the capture-mode injections staged for this layer.
-            let slot = position.saturating_sub(1) * self.max_flat_rows;
-            let (streams, block, injection, has_pending) = if position == 0 {
+            // previous layer's streams and same-token pending block/injection (model.py:535-543).
+            let (streams, has_pending) = if position == 0 {
                 (
-                    self.device_input_streams_arg(),
-                    self.scratch.pending_block.as_arg(),
-                    self.scratch.pending_injection.as_arg(),
+                    self.scratch.inputs.as_arg(),
                     self.scratch.has_pending.as_arg(),
                 )
-            } else if isolated {
-                (
-                    self.scratch
-                        .inject_streams
-                        .as_arg_at(slot * self.model.hc_width())?,
-                    self.scratch
-                        .inject_block
-                        .as_arg_at(slot * self.model.hidden_size)?,
-                    self.scratch.inject_injection.as_arg_at(slot * HC_STREAMS)?,
-                    self.scratch.inject_has_pending.as_arg_at(slot)?,
-                )
             } else {
-                (
-                    self.scratch.streams_b.as_arg(),
-                    self.scratch.pending_block.as_arg(),
-                    self.scratch.pending_injection.as_arg(),
-                    self.scratch.ones.as_arg(),
-                )
+                (self.scratch.streams_b.as_arg(), self.scratch.ones.as_arg())
             };
-            if position > 0
-                && let Some(inputs) = self.layer_inputs.as_ref().filter(|inputs| inputs.used)
-            {
-                inputs.apply(&self.stream, &self.scratch, position)?;
-            }
+            let block = self.scratch.pending_block.as_arg();
+            let injection = self.scratch.pending_injection.as_arg();
             let fused = self.hc_elementwise_active(tokens);
             let ple_here = self
                 .ple
@@ -12935,18 +7349,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             if let Some(ple) = self.ple.as_ref().filter(|ple| ple.position == position) {
                 self.launch_ple(ple, layer, tokens, batch)?;
             }
+            self.set_timing_section(perf::TimingSection::Hc);
+            let mixer = format!("layers.{layer}.attn_hyper_connection.");
             if fused {
-                self.set_timing_section(perf::TimingSection::Hc);
-                let prefix = format!("layers.{layer}.attn_hyper_connection.");
                 let source = if ple_here {
                     self.scratch.streams_a.as_arg()
                 } else {
                     streams
                 };
                 self.launch_mix_fused(
-                    &(prefix.clone() + "hc_norm.weight"),
-                    &(prefix.clone() + "input_mix_weight_down_block_inject.weight"),
-                    &(prefix + "input_mix_weight_up.weight"),
+                    &mixer,
                     tokens,
                     source,
                     block,
@@ -12954,37 +7366,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     has_pending,
                     self.scratch.streams_a.as_arg(),
                     !ple_here,
-                    self.model.hc_down_n as u32,
                     &self.scratch.attn_input,
                 )?;
             } else {
-                self.launch_mix(
-                    layer,
-                    "attn",
-                    tokens,
-                    &self.scratch.streams_a,
-                    &self.scratch.attn_input,
-                )?;
+                let streams = self.scratch.streams_a.as_arg();
+                self.launch_mix(&mixer, tokens, streams, &self.scratch.attn_input)?;
             }
-            if !isolated {
-                self.capture_dflash2_attn_input(layer, tokens)?;
-            }
-            let mtp_cache_only = self.mtp_head
-                && self.mtp_prefill_cache_only
-                && self.skip_prefill_lm_head.get()
-                && self.step_kind.get() == StepKind::GenerationPrefill
-                && !isolated
-                && !self.pipeline_payload
-                && self.generation_logits.is_none()
-                && self.topk_check_logits.is_none()
-                && self.layer_inputs.is_none()
-                && position + 1 == self.layers.len();
+            self.capture_dflash2_attn_input(layer, tokens)?;
             if self.states[position].qsa().is_some() {
-                self.launch_qsa_with_cache_only(position, layer, staged, batch, mtp_cache_only)?;
-                if mtp_cache_only {
-                    self.skip_prefill_lm_head.set(false);
-                    return Ok(());
-                }
+                self.launch_qsa(position, layer, staged, batch)?;
             } else {
                 self.launch_gdn(
                     position,
@@ -12996,12 +7386,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
             }
             self.set_timing_section(perf::TimingSection::Hc);
+            let mixer = format!("layers.{layer}.mlp_hyper_connection.");
             if fused {
-                let prefix = format!("layers.{layer}.mlp_hyper_connection.");
                 self.launch_mix_fused(
-                    &(prefix.clone() + "hc_norm.weight"),
-                    &(prefix.clone() + "input_mix_weight_down_block_inject.weight"),
-                    &(prefix + "input_mix_weight_up.weight"),
+                    &mixer,
                     tokens,
                     self.scratch.streams_a.as_arg(),
                     self.scratch.gdn_output.as_arg(),
@@ -13009,7 +7397,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.ones.as_arg(),
                     self.scratch.streams_b.as_arg(),
                     true,
-                    self.model.hc_down_n as u32,
                     &self.scratch.mlp_input,
                 )?;
             } else {
@@ -13026,610 +7413,175 @@ impl<'ctx> Layer0Executor<'ctx> {
                         self.scratch.streams_b.as_arg(),
                     ],
                 )?;
-                self.launch_mix(
-                    layer,
-                    "mlp",
-                    tokens,
-                    &self.scratch.streams_b,
-                    &self.scratch.mlp_input,
-                )?;
+                let streams = self.scratch.streams_b.as_arg();
+                self.launch_mix(&mixer, tokens, streams, &self.scratch.mlp_input)?;
             }
             self.launch_moe(position, layer, tokens, &self.scratch.mlp_input)?;
-            if !isolated {
-                self.capture_dflash2_layer(layer, tokens)?;
-            }
-            // Generation steps never read the per-layer step outputs
-            // (payload/head come straight from scratch), so the five
-            // snapshot copies per layer are pure overhead there. Full
-            // steps (E1/capture/replay, `collect_outputs`) keep them.
-            if !self.step_kind.get().is_generation() {
-                self.scratch
-                    .save_snapshots(&self.stream, position, tokens as usize)?;
-            }
         }
-        if self.pipeline_payload && !isolated {
-            self.set_timing_section(perf::TimingSection::Hc);
-            self.launch(
-                "hc_combine",
-                tokens,
-                batch,
-                1,
-                &[
-                    self.scratch.streams_b.as_arg(),
-                    self.scratch.pending_block.as_arg(),
-                    self.scratch.pending_injection.as_arg(),
-                    self.scratch.ones.as_arg(),
-                    self.scratch.streams_a.as_arg(),
-                ],
-            )?;
-        }
-        if self.head_active() && !isolated {
-            self.launch_final_head(tokens, batch)?;
+        if self.final_head {
+            self.launch_final_head(tokens)?;
         }
         Ok(())
     }
 
     /// Final HC mixer + lm_head + argmax (docs/rank1.md). Consumes the last layer's
     /// delayed tuple: streams in `streams_b`, pending block/injection from its MLP mix.
-    fn launch_final_head(&self, tokens: u32, batch: u32) -> Result<(), ExecutorError> {
-        self.timing_stamp.set(TimingStamp {
-            section: perf::TimingSection::FinalHead,
-            layer: self.layers.last().copied(),
-            layer_kind: "head",
-        });
+    fn launch_final_head(&self, tokens: u32) -> Result<(), ExecutorError> {
+        self.set_timing_section(perf::TimingSection::FinalHead);
         let prefill_last_logits_active = self.qwen_prefill_last_logits
             && self.step_kind.get() == StepKind::GenerationPrefill
-            && self.generation_logits.is_none()
             && self.topk_check_logits.is_none();
         if self.qwen_skip_prefill_final_hc && prefill_last_logits_active {
-            let skip_lm_head = self.skip_prefill_lm_head.replace(false);
-            if skip_lm_head {
-                if !self.mtp_head {
-                    // Rank 1 non-final prefill chunk: MTP's `target_multi` reads
-                    // `streams_a[0..tokens]`, so materialize `streams_a` via `hc_combine`
-                    // (1 elementwise kernel) and skip the wasted FinalHC mixer + lm_head.
-                    self.launch(
-                        "hc_combine",
-                        tokens,
-                        tokens,
-                        1,
-                        &[
-                            self.scratch.streams_b.as_arg(),
-                            self.scratch.pending_block.as_arg(),
-                            self.scratch.pending_injection.as_arg(),
-                            self.scratch.ones.as_arg(),
-                            self.scratch.streams_a.as_arg(),
-                        ],
-                    )?;
-                }
-                // MTP drafter non-final prefill absorb (`self.mtp_head`) consumes neither
-                // `streams_a` nor `head_sample` nor logits, so skip FinalHC + lm_head.
-                return Ok(());
+            if self.skip_prefill_lm_head.replace(false) {
+                // Non-final prefill chunk: materialize `streams_a[0..tokens]` via `hc_combine`
+                // (1 elementwise kernel) and skip the wasted FinalHC mixer + lm_head.
+                return self.launch_final_combine(tokens);
             }
-            let last_rows = self.prefill_last_rows.borrow().clone();
-            let count = if last_rows.len > 0 { last_rows.len } else { 1 };
-            if (tokens as usize) > count {
+            let last_rows = self.prefill_last_rows.borrow();
+            if tokens as usize > last_rows.len() {
                 // Final prefill chunk with `--qwen-prefill-last-logits`: materialize
-                // `streams_a[0..tokens]` via `hc_combine` so Rank 1 `target_multi` and
-                // drafter `device_multi_rows` stay 100% bit-exact, then run FinalHC mixer
+                // `streams_a[0..tokens]` via `hc_combine`, then run FinalHC mixer
                 // + `lm_head` only on each request's last row (`count <= 16`).
-                self.launch(
-                    "hc_combine",
-                    tokens,
-                    tokens,
-                    1,
-                    &[
-                        self.scratch.streams_b.as_arg(),
-                        self.scratch.pending_block.as_arg(),
-                        self.scratch.pending_injection.as_arg(),
-                        self.scratch.ones.as_arg(),
-                        self.scratch.streams_a.as_arg(),
-                    ],
-                )?;
-                let head_rows = self.head_vocab_rows();
-                for i in 0..count {
-                    let row = if last_rows.len > 0 {
-                        last_rows.rows[i] as usize
-                    } else {
-                        tokens.saturating_sub(1) as usize
-                    };
+                self.launch_final_combine(tokens)?;
+                for (i, &row) in last_rows.iter().enumerate() {
                     let row_streams = self
                         .scratch
                         .streams_a
                         .as_arg_at(row * self.model.hc_width())?;
-                    self.launch_final_hc_mixer_only_row(row_streams, tokens)?;
+                    self.launch_final_mixer_row(row_streams, tokens)?;
                     self.capture_dflash2_final_hidden_row(0, i)?;
-                    self.launch_lm_head_gemm(0, 1, head_rows)?;
-                    self.launch_lm_head_post_at(1, head_rows, row)?;
+                    self.launch_lm_head_gemm(0, 1)?;
+                    self.launch_lm_head_post_at(1, row)?;
                 }
                 return Ok(());
             }
         }
-        let last_row_only = self.head_last_row_only_active(batch, tokens);
-        let batch_gather = last_row_only && batch > 1;
-        let (head_tokens, row_offset) = if batch_gather {
-            let topk_cuda = self.topk_cuda.as_ref().expect("topk_cuda backend");
-            let gather_fn = topk_cuda
-                .gather_last_rows_function()
-                .expect("mtp_gather_last_rows_cuda");
-            let gather_cfg = topk_cuda
-                .gather_last_rows_config(batch)
-                .expect("mtp_gather_last_rows_cuda config");
-            let gather_args = [
+        if self.hc_elementwise_active(tokens) {
+            self.launch_mix_fused(
+                FINAL_MIXER,
+                tokens,
                 self.scratch.streams_b.as_arg(),
                 self.scratch.pending_block.as_arg(),
                 self.scratch.pending_injection.as_arg(),
-                self.scratch.query_starts.as_arg(),
-                self.scratch.inputs.as_arg(),
-                self.scratch.mlp_input.as_arg(),
-                self.scratch.attn_input.as_arg(),
-            ];
-            self.timed(
-                || topk_cuda::GATHER_LAST_ROWS_KERNEL.to_owned(),
-                || Ok(self.stream.launch(gather_fn, gather_cfg, &gather_args)?),
-            )?;
-            (batch, 0usize)
-        } else if last_row_only {
-            (1u32, (tokens - 1) as usize)
-        } else {
-            (tokens, 0usize)
-        };
-        let hc_w = self.model.hc_width();
-        let h = self.model.hidden_size;
-        let hc_r = self.model.hc_lowrank as u32;
-        let hc_w_u32 = hc_w as u32;
-        let streams_arg = if batch_gather {
-            self.scratch.inputs.as_arg()
-        } else if last_row_only {
-            self.scratch.streams_b.as_arg_at(row_offset * hc_w)?
-        } else {
-            self.scratch.streams_b.as_arg()
-        };
-        let block_arg = if batch_gather {
-            self.scratch.mlp_input.as_arg()
-        } else if last_row_only {
-            self.scratch.pending_block.as_arg_at(row_offset * h)?
-        } else {
-            self.scratch.pending_block.as_arg()
-        };
-        let injection_arg = if batch_gather {
-            self.scratch.attn_input.as_arg()
-        } else if last_row_only {
-            self.scratch
-                .pending_injection
-                .as_arg_at(row_offset * HC_STREAMS)?
-        } else {
-            self.scratch.pending_injection.as_arg()
-        };
-        let combined_arg = if !batch_gather && last_row_only {
-            self.scratch.streams_a.as_arg_at(row_offset * hc_w)?
-        } else {
-            self.scratch.streams_a.as_arg()
-        };
-        if self.hc_elementwise_active(head_tokens) {
-            self.launch_mix_fused(
-                "hyper_connection_mixer.hc_norm.weight",
-                "hyper_connection_mixer.input_mix_weight_down.weight",
-                "hyper_connection_mixer.input_mix_weight_up.weight",
-                head_tokens,
-                streams_arg,
-                block_arg,
-                injection_arg,
                 self.scratch.ones.as_arg(),
-                combined_arg,
+                self.scratch.streams_a.as_arg(),
                 true,
-                hc_r,
                 &self.scratch.head_sample,
             )?;
-            self.capture_dflash2_final_hidden_rows(
-                head_tokens,
-                matches!(
-                    self.step_kind.get(),
-                    StepKind::GenerationPrefill | StepKind::GenerationPrompt
-                ),
-                batch_gather || last_row_only,
-            )?;
-            return if batch_gather {
-                let head_rows = self.head_vocab_rows();
-                self.launch_lm_head_gemm(0, batch, head_rows)?;
-                self.launch_lm_head_post_at(batch, head_rows, 0)
-            } else if last_row_only {
-                let head_rows = self.head_vocab_rows();
-                self.launch_lm_head_gemm(0, 1, head_rows)?;
-                self.launch_lm_head_post_at(1, head_rows, row_offset)
-            } else {
-                self.launch_lm_head(tokens)
-            };
-        }
-        self.launch(
-            "hc_combine",
-            head_tokens,
-            head_tokens,
-            1,
-            &[
-                streams_arg,
-                block_arg,
-                injection_arg,
-                self.scratch.ones.as_arg(),
-                combined_arg.clone(),
-            ],
-        )?;
-        self.launch(
-            "hc_gemma_rms_norm",
-            head_tokens,
-            head_tokens,
-            1,
-            &[
-                combined_arg,
-                self.tensor("hyper_connection_mixer.hc_norm.weight")?
-                    .as_arg(),
-                self.scratch.normed.as_arg(),
-                RMS_EPS.into(),
-            ],
-        )?;
-        self.gemm(
-            &self.scratch.normed,
-            "hyper_connection_mixer.input_mix_weight_down.weight",
-            &self.scratch.lowrank,
-            head_tokens,
-            hc_r,
-            hc_w_u32,
-        )?;
-        self.launch(
-            "hc_lowrank_silu",
-            head_tokens,
-            head_tokens,
-            1,
-            &[self.scratch.lowrank.as_arg(), self.scratch.lowrank.as_arg()],
-        )?;
-        self.gemm(
-            &self.scratch.lowrank,
-            "hyper_connection_mixer.input_mix_weight_up.weight",
-            &self.scratch.gates,
-            head_tokens,
-            hc_w_u32,
-            hc_r,
-        )?;
-        self.launch(
-            "hc_gated_mix",
-            head_tokens,
-            head_tokens,
-            1,
-            &[
-                self.scratch.normed.as_arg(),
-                self.scratch.gates.as_arg(),
-                self.scratch.head_sample.as_arg(),
-            ],
-        )?;
-        self.capture_dflash2_final_hidden_rows(
-            head_tokens,
-            matches!(
-                self.step_kind.get(),
-                StepKind::GenerationPrefill | StepKind::GenerationPrompt
-            ),
-            batch_gather || last_row_only,
-        )?;
-        if batch_gather {
-            let head_rows = self.head_vocab_rows();
-            self.launch_lm_head_gemm(0, batch, head_rows)?;
-            self.launch_lm_head_post_at(batch, head_rows, 0)
-        } else if last_row_only {
-            let head_rows = self.head_vocab_rows();
-            self.launch_lm_head_gemm(0, 1, head_rows)?;
-            self.launch_lm_head_post_at(1, head_rows, row_offset)
         } else {
-            self.launch_lm_head(tokens)
+            self.launch_final_combine(tokens)?;
+            let streams = self.scratch.streams_a.as_arg();
+            self.launch_mix(FINAL_MIXER, tokens, streams, &self.scratch.head_sample)?;
         }
+        self.capture_dflash2_final_hidden_rows(tokens)?;
+        self.launch_lm_head(tokens)
     }
 
-    /// Runs the FinalHC mixer (`hc_norm` + `down` + `silu` + `up` + `gated_mix`) on a single
-    /// already-combined row from `streams_a`, writing into `head_sample[0]`. Preserves the exact
-    /// BF16 weight path when `original_tokens > qwen_hc_cuda_max_m` so sliced prefill FinalHC
-    /// remains 100% lossless vs running on all `original_tokens` rows.
-    fn launch_final_hc_mixer_only_row(
-        &self,
-        row_streams: KernelArg<'ctx, '_>,
-        original_tokens: u32,
-    ) -> Result<(), ExecutorError> {
-        const NORM_W: &str = "hyper_connection_mixer.hc_norm.weight";
-        const DOWN_W: &str = "hyper_connection_mixer.input_mix_weight_down.weight";
-        const UP_W: &str = "hyper_connection_mixer.input_mix_weight_up.weight";
-        if self.hc_elementwise_active(1) {
-            if let Some(hc) = &self.hc_cuda
-                && hc.mode().uses_w8a16()
-                && (original_tokens as usize) > self.qwen_hc_cuda_max_m
-            {
-                let norm_arg = self.tensor(NORM_W)?.as_arg();
-                if self.qwen_hc_combine_160 || self.qwen_hc_down_n24_sk5 {
-                    self.timed(
-                        || hc_cuda::COMBINE_NORM_160_KERNEL.to_owned(),
-                        || {
-                            hc.launch_combine_norm_160(
-                                &self.stream,
-                                row_streams.clone(),
-                                row_streams.clone(),
-                                self.scratch.pending_injection.as_arg(),
-                                self.scratch.ones.as_arg(),
-                                norm_arg.clone(),
-                                row_streams.clone(),
-                                self.scratch.normed.as_arg(),
-                                false,
-                                RMS_EPS,
-                                1,
-                            )
-                        },
-                    )?;
-                } else {
-                    self.timed(
-                        || hc_cuda::COMBINE_NORM_KERNEL.to_owned(),
-                        || {
-                            hc.launch_combine_norm(
-                                &self.stream,
-                                row_streams.clone(),
-                                row_streams.clone(),
-                                self.scratch.pending_injection.as_arg(),
-                                self.scratch.ones.as_arg(),
-                                norm_arg.clone(),
-                                row_streams.clone(),
-                                self.scratch.normed.as_arg(),
-                                false,
-                                RMS_EPS,
-                                1,
-                            )
-                        },
-                    )?;
-                }
-                let hc_r = self.model.hc_lowrank as u32;
-                let hc_w_u32 = self.model.hc_width() as u32;
-                self.gemm(
-                    &self.scratch.normed,
-                    DOWN_W,
-                    &self.scratch.down_projection,
-                    1,
-                    hc_r,
-                    hc_w_u32,
-                )?;
-                self.launch(
-                    "hc_down_epilogue",
-                    1,
-                    1,
-                    1,
-                    &[
-                        self.scratch.down_projection.as_arg(),
-                        self.scratch.lowrank.as_arg(),
-                        self.scratch.pending_injection.as_arg(),
-                        (hc_r as i32).into(),
-                    ],
-                )?;
-                self.gemm(
-                    &self.scratch.lowrank,
-                    UP_W,
-                    &self.scratch.gates,
-                    1,
-                    hc_w_u32,
-                    hc_r,
-                )?;
-                if self.qwen_hc_gated_mix_cuda && hc.has_gated_mix_chunks() {
-                    return self.timed(
-                        || hc_cuda::GATED_MIX_CHUNKS_KERNEL.to_owned(),
-                        || {
-                            hc.launch_gated_mix_chunks(
-                                &self.stream,
-                                &self.scratch.normed,
-                                &self.scratch.gates,
-                                &self.scratch.head_sample,
-                                1,
-                            )
-                        },
-                    );
-                }
-                return self.launch(
-                    "hc_gated_mix_chunks",
-                    1,
-                    1,
-                    1,
-                    &[
-                        self.scratch.normed.as_arg(),
-                        self.scratch.gates.as_arg(),
-                        self.scratch.head_sample.as_arg(),
-                    ],
-                );
-            }
-            return self.launch_mix_fused(
-                NORM_W,
-                DOWN_W,
-                UP_W,
-                1,
-                row_streams.clone(),
-                row_streams.clone(),
+    fn launch_final_combine(&self, tokens: u32) -> Result<(), ExecutorError> {
+        self.launch(
+            "hc_combine",
+            tokens,
+            tokens,
+            1,
+            &[
+                self.scratch.streams_b.as_arg(),
+                self.scratch.pending_block.as_arg(),
                 self.scratch.pending_injection.as_arg(),
                 self.scratch.ones.as_arg(),
-                row_streams,
-                false,
-                self.model.hc_lowrank as u32,
-                &self.scratch.head_sample,
-            );
+                self.scratch.streams_a.as_arg(),
+            ],
+        )
+    }
+
+    /// Runs the final mixer on a single already-combined `row` of `streams_a`, writing into
+    /// `head_sample[0]`. Preserves the exact BF16 weight path when
+    /// `original_tokens > qwen_hc_cuda_max_m` so sliced prefill FinalHC
+    /// remains 100% lossless vs running on all `original_tokens` rows.
+    fn launch_final_mixer_row(
+        &self,
+        row: KernelArg<'ctx, '_>,
+        original_tokens: u32,
+    ) -> Result<(), ExecutorError> {
+        let output = &self.scratch.head_sample;
+        if !self.hc_elementwise_active(1) {
+            return self.launch_mix(FINAL_MIXER, 1, row, output);
         }
-        let hc_r = self.model.hc_lowrank as u32;
-        let hc_w_u32 = self.model.hc_width() as u32;
-        self.launch(
-            "hc_gemma_rms_norm",
+        let injection = self.scratch.pending_injection.as_arg();
+        let ones = self.scratch.ones.as_arg();
+        let block = row.clone();
+        let combined = row.clone();
+        if let Some(hc) = &self.hc_cuda
+            && hc.mode().uses_w8a16()
+            && (original_tokens as usize) > self.qwen_hc_cuda_max_m
+        {
+            self.launch_hc_combine_norm(
+                hc,
+                FINAL_MIXER,
+                1,
+                row,
+                block,
+                injection,
+                ones,
+                combined,
+                false,
+            )?;
+            return self.launch_mix_projections(FINAL_MIXER, 1, output);
+        }
+        self.launch_mix_fused(
+            FINAL_MIXER,
             1,
-            1,
-            1,
-            &[
-                row_streams,
-                self.tensor(NORM_W)?.as_arg(),
-                self.scratch.normed.as_arg(),
-                RMS_EPS.into(),
-            ],
-        )?;
-        self.gemm(
-            &self.scratch.normed,
-            DOWN_W,
-            &self.scratch.lowrank,
-            1,
-            hc_r,
-            hc_w_u32,
-        )?;
-        self.launch(
-            "hc_lowrank_silu",
-            1,
-            1,
-            1,
-            &[self.scratch.lowrank.as_arg(), self.scratch.lowrank.as_arg()],
-        )?;
-        self.gemm(
-            &self.scratch.lowrank,
-            UP_W,
-            &self.scratch.gates,
-            1,
-            hc_w_u32,
-            hc_r,
-        )?;
-        self.launch(
-            "hc_gated_mix",
-            1,
-            1,
-            1,
-            &[
-                self.scratch.normed.as_arg(),
-                self.scratch.gates.as_arg(),
-                self.scratch.head_sample.as_arg(),
-            ],
+            row,
+            block,
+            injection,
+            ones,
+            combined,
+            false,
+            output,
         )
     }
 
     fn launch_lm_head(&self, tokens: u32) -> Result<(), ExecutorError> {
         let skip_lm_head = self.skip_prefill_lm_head.replace(false);
-        // Logit row width of this head: full vocabulary, or the
-        // pruned rows for a pruned quantized drafter (Unit XX). Pruned
-        // drafter logits scratch is sized to `head_rows` per row.
-        let head_rows = self.head_vocab_rows();
-        // Wave Q1b / Q11 (`--qwen-prefill-last-logits`): during generation prefill (both
-        // target Rank 1 and the layer-48 MTP drafter), non-final chunks discard next-token
-        // logits completely, and final chunks only consume each request's last row.
-        // `streams_a` is already materialized above for MTP drafter absorb / draft chaining.
+        // Wave Q1b / Q11 (`--qwen-prefill-last-logits`): during generation prefill, non-final
+        // chunks discard next-token logits completely, and final chunks only consume each
+        // request's last row.
         if self.qwen_prefill_last_logits
             && self.step_kind.get() == StepKind::GenerationPrefill
-            && self.generation_logits.is_none()
             && self.topk_check_logits.is_none()
         {
             if skip_lm_head {
                 return Ok(());
             }
-            let last_rows = self.prefill_last_rows.borrow().clone();
-            let count = if last_rows.len > 0 { last_rows.len } else { 1 };
-            for i in 0..count {
-                let row = if last_rows.len > 0 {
-                    last_rows.rows[i] as usize
-                } else {
-                    tokens.saturating_sub(1) as usize
-                };
-                self.launch_lm_head_gemm(row * self.model.hidden_size, 1, head_rows)?;
-                self.launch_lm_head_post_at(1, head_rows, row)?;
+            for &row in self.prefill_last_rows.borrow().iter() {
+                self.launch_lm_head_gemm(row * self.model.hidden_size, 1)?;
+                self.launch_lm_head_post_at(1, row)?;
             }
             return Ok(());
         }
-        self.launch_lm_head_gemm(0, tokens, head_rows)?;
-        self.launch_lm_head_post_at(tokens, head_rows, 0)
+        self.launch_lm_head_gemm(0, tokens)?;
+        self.launch_lm_head_post_at(tokens, 0)
     }
 
-    fn launch_lm_head_gemm(
-        &self,
-        input_offset: usize,
-        tokens: u32,
-        head_rows: usize,
-    ) -> Result<(), ExecutorError> {
+    fn launch_lm_head_gemm(&self, input_offset: usize, tokens: u32) -> Result<(), ExecutorError> {
+        let vocab_size = self.model.vocab_size;
         let needed_logits = (tokens as usize)
-            .checked_mul(head_rows)
+            .checked_mul(vocab_size)
             .ok_or(CudaError::SizeOverflow("lm_head logits"))?;
         if needed_logits > self.scratch.head_logits.len() {
             return Err(ExecutorError::InvalidBatch(format!(
-                "lm_head requires {needed_logits} elements ({tokens} x {head_rows}), \
+                "lm_head requires {needed_logits} elements ({tokens} x {vocab_size}), \
                  but head_logits scratch only holds {} elements",
                 self.scratch.head_logits.len()
             )));
         }
         let h_u32 = self.model.hidden_size as u32;
-        if self.mtp_head && self.draft_head == DraftHead::W4a16 {
-            let dense = self
-                .marlin_dense
-                .as_ref()
-                .expect("W4A16 drafter loads dense Marlin");
-            self.launch_marlin_dense_gemm_on_offset_workspace(
-                &self.stream,
-                None,
-                dense,
-                &self.scratch.head_sample,
-                input_offset,
-                self.tensor("lm_head.sm80_w4a16_q.marlin")?,
-                self.tensor("lm_head.sm80_w4a16_scale.marlin")?,
-                &self.scratch.head_logits,
-                tokens,
-                head_rows as u32,
-                h_u32,
-                false,
-                DenseFormat::W4a16,
-            )?;
-        } else if self.mtp_head
-            && self.draft_head == DraftHead::W8a16
-            && self.w8a16_backend.use_marlin_for(tokens)
-            && self.tensors.contains_key("lm_head.sm80_w8a16_q.marlin")
-        {
-            // Present only when the head rows needed no Marlin padding
-            // (see install_quantized_lm_head), so the logits keep the
-            // head_rows stride the argmax below scans.
-            let dense = self
-                .marlin_dense
-                .as_ref()
-                .expect("Marlin dense backend loaded");
-            self.launch_marlin_dense_gemm_on_offset(
-                &self.stream,
-                dense,
-                &self.scratch.head_sample,
-                input_offset,
-                self.tensor("lm_head.sm80_w8a16_q.marlin")?,
-                self.tensor("lm_head.sm80_w8a16_scale.marlin")?,
-                &self.scratch.head_logits,
-                tokens,
-                head_rows as u32,
-                h_u32,
-            )?;
-        } else if self.mtp_head && self.draft_head == DraftHead::W8a16 {
-            // The draft head runs at M=1: UU's GEMV build beats the tiled default there.
-            let spec = &self.kernels["w8a16_gemm"];
-            let build = if tokens <= GEMV_MAX_M {
-                spec.variants
-                    .iter()
-                    .find(|variant| variant.name == "gemv_n32_k128_w4")
-                    .unwrap_or(spec)
-            } else {
-                spec
-            };
-            self.launch_spec(
-                "w8a16_gemm",
-                build,
-                tokens,
-                tokens,
-                head_rows as u32,
-                &[
-                    self.scratch.head_sample.as_arg_at(input_offset)?,
-                    self.tensor("lm_head.sm80_w8a16_q")?.as_arg(),
-                    self.tensor("lm_head.sm80_w8a16_scale")?.as_arg(),
-                    self.scratch.head_logits.as_arg(),
-                    (tokens as i32).into(),
-                    (head_rows as i32).into(),
-                    (h_u32 as i32).into(),
-                ],
-            )?;
-        } else if input_offset == 0 {
+        if input_offset == 0 {
             self.gemm(
                 &self.scratch.head_sample,
                 "lm_head.weight",
                 &self.scratch.head_logits,
                 tokens,
-                self.model.vocab_size as u32,
+                vocab_size as u32,
                 h_u32,
             )?;
         } else {
@@ -13639,30 +7591,53 @@ impl<'ctx> Layer0Executor<'ctx> {
                 "lm_head.weight",
                 &self.scratch.head_logits,
                 tokens,
-                self.model.vocab_size as u32,
+                vocab_size as u32,
                 h_u32,
             )?;
         }
         Ok(())
     }
 
+    /// Merges the best candidates of the splits of each row: the top ids and logits go to `topk`,
+    /// the best id to `head_argmax`.
+    fn launch_topk_merge(
+        &self,
+        topk: &TopkBuffers<'ctx>,
+        topk_cuda: &topk_cuda::TopkCudaBackend<'ctx>,
+        (kernel, function, config): (&str, &Function<'ctx>, LaunchConfig),
+        splits: u32,
+        out_row_offset: usize,
+    ) -> Result<(), ExecutorError> {
+        let args = [
+            topk_cuda.part_keys_buffer().as_arg(),
+            topk_cuda.part_nan_buffer().as_arg(),
+            topk.logits.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
+            topk.ids.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
+            self.scratch.head_argmax.as_arg_at(out_row_offset)?,
+            self.scratch.head_argmax.as_arg(),
+            (splits as i32).into(),
+            (self.model.vocab_size as i32).into(),
+            NO_ID_MAP.into(),
+        ];
+        self.timed(kernel, || {
+            Ok(self.stream.launch(function, config, &args)?)
+        })
+    }
+
     fn launch_lm_head_post_at(
         &self,
         tokens: u32,
-        head_rows: usize,
         out_row_offset: usize,
     ) -> Result<(), ExecutorError> {
-        // A pruned drafter's argmax scans the pruned rows and
-        // returns the mapped full-vocabulary id, so every downstream
-        // consumer (next draft step's embedding, verification) sees
-        // full ids. Unmapped heads pass the argmax buffer itself as a
-        // never-loaded dummy map.
-        let pruned =
-            self.mtp_head && self.draft_head != DraftHead::Bf16 && self.draft_vocab.is_some();
-        let (id_map, mapped) = if pruned {
-            (self.tensor("lm_head.sm80_w8a16_id_map")?.as_arg(), 1_i32)
-        } else {
-            (self.scratch.head_argmax.as_arg(), 0_i32)
+        let vocab_size = self.model.vocab_size;
+        let sm_count = self.context.sm_count();
+        let batch_splits = || {
+            topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
+                tokens,
+                vocab_size,
+                sm_count,
+                self.batch_topk_splits_override,
+            )
         };
         if self.fast_draft_sampling
             && self.head_topk.get()
@@ -13671,12 +7646,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &self.topk,
                 &self.topk_cuda,
                 &self.batch_presence_topk,
-                topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
-                    tokens,
-                    head_rows,
-                    self.context.sm_count(),
-                    self.batch_topk_splits_override,
-                ),
+                batch_splits(),
             )
             && let (Some(split_fn), Some(split_cfg), Some(merge_fn), Some(merge_cfg)) = (
                 topk_cuda.split20_penalized_batch_function(),
@@ -13685,7 +7655,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 topk_cuda.merge20_penalized_config(tokens),
             )
         {
-            let vocab_words = head_rows.div_ceil(32) as i32;
+            let vocab_words = vocab_size.div_ceil(32) as i32;
             let split_args = [
                 self.scratch.head_logits.as_arg(),
                 topk_cuda.part_keys_buffer().as_arg(),
@@ -13697,39 +7667,20 @@ impl<'ctx> Layer0Executor<'ctx> {
                 bp.penalty_dev.as_arg(),
                 vocab_words.into(),
                 1_i32.into(),
-                (head_rows as i32).into(),
+                (vocab_size as i32).into(),
             ];
-            self.timed(
-                || topk_cuda::SPLIT20_PENALIZED_BATCH_KERNEL.to_owned(),
-                || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
-            )?;
-            let merge_args = [
-                topk_cuda.part_keys_buffer().as_arg(),
-                topk_cuda.part_nan_buffer().as_arg(),
-                topk.logits.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
-                topk.ids.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
-                self.scratch.head_argmax.as_arg_at(out_row_offset)?,
-                id_map,
-                (splits as i32).into(),
-                (head_rows as i32).into(),
-                mapped.into(),
-            ];
-            self.timed(
-                || topk_cuda::MERGE20_PENALIZED_KERNEL.to_owned(),
-                || Ok(self.stream.launch(merge_fn, merge_cfg, &merge_args)?),
-            )?;
-            return Ok(());
+            self.timed(topk_cuda::SPLIT20_PENALIZED_BATCH_KERNEL, || {
+                Ok(self.stream.launch(split_fn, split_cfg, &split_args)?)
+            })?;
+            let merge = (topk_cuda::MERGE20_PENALIZED_KERNEL, merge_fn, merge_cfg);
+            return self.launch_topk_merge(topk, topk_cuda, merge, splits, out_row_offset);
         }
         if self.fast_draft_sampling
             && self.head_topk.get()
             && let (Some(topk), Some(topk_cuda), Some(splits)) = (
                 &self.topk,
                 &self.topk_cuda,
-                topk_cuda::TopkCudaBackend::splits_for_step_with_sms(
-                    tokens,
-                    head_rows,
-                    self.context.sm_count(),
-                ),
+                topk_cuda::TopkCudaBackend::splits_for_step_with_sms(tokens, vocab_size, sm_count),
             )
         {
             if self.head_topk_presence20.get()
@@ -13739,167 +7690,111 @@ impl<'ctx> Layer0Executor<'ctx> {
                     topk_cuda.merge20_penalized_config(tokens),
                 )
             {
-                if let (Some(split_fn), Some(split_cfg)) = (
+                let (Some(split_fn), Some(split_cfg)) = (
                     topk_cuda.split20_penalized_function(),
                     topk_cuda.split20_penalized_config(tokens, splits),
-                ) {
-                    let split_args = [
-                        self.scratch.head_logits.as_arg(),
-                        topk_cuda.part_keys_buffer().as_arg(),
-                        topk_cuda.part_nan_buffer().as_arg(),
-                        presence.mask_dev.as_arg(),
-                        presence.step_tokens_dev.as_arg(),
-                        presence.penalty_dev.as_arg(),
-                        1_i32.into(),
-                        (head_rows as i32).into(),
-                    ];
-                    self.timed(
-                        || topk_cuda::SPLIT20_PENALIZED_KERNEL.to_owned(),
-                        || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
-                    )?;
-                } else {
+                ) else {
                     return Err(ExecutorError::Manifest(
                         "presence topk20 split kernel missing".to_owned(),
                     ));
-                }
-                let merge_args = [
+                };
+                let split_args = [
+                    self.scratch.head_logits.as_arg(),
                     topk_cuda.part_keys_buffer().as_arg(),
                     topk_cuda.part_nan_buffer().as_arg(),
-                    topk.logits.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
-                    topk.ids.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
-                    self.scratch.head_argmax.as_arg_at(out_row_offset)?,
-                    id_map,
-                    (splits as i32).into(),
-                    (head_rows as i32).into(),
-                    mapped.into(),
+                    presence.mask_dev.as_arg(),
+                    presence.step_tokens_dev.as_arg(),
+                    presence.penalty_dev.as_arg(),
+                    1_i32.into(),
+                    (vocab_size as i32).into(),
                 ];
-                self.timed(
-                    || topk_cuda::MERGE20_PENALIZED_KERNEL.to_owned(),
-                    || Ok(self.stream.launch(merge_fn, merge_cfg, &merge_args)?),
-                )?;
-                return Ok(());
+                self.timed(topk_cuda::SPLIT20_PENALIZED_KERNEL, || {
+                    Ok(self.stream.launch(split_fn, split_cfg, &split_args)?)
+                })?;
+                let merge = (topk_cuda::MERGE20_PENALIZED_KERNEL, merge_fn, merge_cfg);
+                return self.launch_topk_merge(topk, topk_cuda, merge, splits, out_row_offset);
             }
             let use_topk20 = self.head_topk_fast20.get() && topk_cuda.has_topk20();
-            let (split_name, split_fn, split_cfg, merge_name, merge_fn, merge_cfg) = if use_topk20 {
+            let (split_name, split_fn, split_cfg, merge) = if use_topk20 {
                 (
                     topk_cuda::SPLIT20_KERNEL,
                     topk_cuda.split20_function().expect("topk20 split"),
                     topk_cuda
                         .split20_config(tokens, splits)
                         .expect("topk20 split config"),
-                    topk_cuda::MERGE20_KERNEL,
-                    topk_cuda.merge20_function().expect("topk20 merge"),
-                    topk_cuda
-                        .merge20_config(tokens)
-                        .expect("topk20 merge config"),
+                    (
+                        topk_cuda::MERGE20_KERNEL,
+                        topk_cuda.merge20_function().expect("topk20 merge"),
+                        topk_cuda
+                            .merge20_config(tokens)
+                            .expect("topk20 merge config"),
+                    ),
                 )
             } else {
                 (
                     topk_cuda::SPLIT_KERNEL,
                     topk_cuda.split_function(),
                     topk_cuda.split_config(tokens, splits),
-                    topk_cuda::MERGE_KERNEL,
-                    topk_cuda.merge_function(),
-                    topk_cuda.merge_config(tokens),
+                    (
+                        topk_cuda::MERGE_KERNEL,
+                        topk_cuda.merge_function(),
+                        topk_cuda.merge_config(tokens),
+                    ),
                 )
             };
             let split_args = [
                 self.scratch.head_logits.as_arg(),
                 topk_cuda.part_keys_buffer().as_arg(),
                 topk_cuda.part_nan_buffer().as_arg(),
-                (head_rows as i32).into(),
+                (vocab_size as i32).into(),
             ];
-            self.timed(
-                || split_name.to_owned(),
-                || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
-            )?;
-            let merge_args = [
-                topk_cuda.part_keys_buffer().as_arg(),
-                topk_cuda.part_nan_buffer().as_arg(),
-                topk.logits.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
-                topk.ids.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
-                self.scratch.head_argmax.as_arg_at(out_row_offset)?,
-                id_map,
-                (splits as i32).into(),
-                (head_rows as i32).into(),
-                mapped.into(),
-            ];
-            self.timed(
-                || merge_name.to_owned(),
-                || Ok(self.stream.launch(merge_fn, merge_cfg, &merge_args)?),
-            )?;
-            return Ok(());
+            self.timed(split_name, || {
+                Ok(self.stream.launch(split_fn, split_cfg, &split_args)?)
+            })?;
+            return self.launch_topk_merge(topk, topk_cuda, merge, splits, out_row_offset);
         }
-        let sm_count = self.context.sm_count();
-        let argmax_splits = if !self.head_topk.get() {
-            if self.fast_argmax_cuda {
-                topk_cuda::TopkCudaBackend::argmax_splits_for_step_with_sms(
-                    tokens, head_rows, sm_count,
-                )
-                .or_else(|| {
-                    self.fast_batch_topk
-                        .then(|| {
-                            topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
-                                tokens,
-                                head_rows,
-                                sm_count,
-                                self.batch_topk_splits_override,
-                            )
-                        })
-                        .flatten()
-                })
-            } else if self.fast_batch_topk && tokens > 16 {
-                topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
-                    tokens,
-                    head_rows,
-                    sm_count,
-                    self.batch_topk_splits_override,
-                )
-            } else {
-                None
-            }
+        let argmax_splits = if self.head_topk.get() {
+            None
+        } else if self.fast_argmax_cuda
+            && let Some(splits) = topk_cuda::TopkCudaBackend::argmax_splits_for_step_with_sms(
+                tokens, vocab_size, sm_count,
+            )
+        {
+            Some(splits)
+        } else if self.fast_batch_topk && (self.fast_argmax_cuda || tokens > 16) {
+            batch_splits()
         } else {
             None
         };
         if let (Some(topk_cuda), Some(splits)) = (&self.topk_cuda, argmax_splits)
-            && topk_cuda.has_argmax()
+            && let (Some(split_fn), Some(split_cfg), Some(merge_fn), Some(merge_cfg)) = (
+                topk_cuda.argmax_split_function(),
+                topk_cuda.argmax_split_config(tokens, splits),
+                topk_cuda.argmax_merge_function(),
+                topk_cuda.argmax_merge_config(tokens),
+            )
         {
-            let split_fn = topk_cuda
-                .argmax_split_function()
-                .expect("lm_argmax_split_cuda");
-            let split_cfg = topk_cuda
-                .argmax_split_config(tokens, splits)
-                .expect("lm_argmax_split_cuda config");
-            let merge_fn = topk_cuda
-                .argmax_merge_function()
-                .expect("lm_argmax_merge_cuda");
-            let merge_cfg = topk_cuda
-                .argmax_merge_config(tokens)
-                .expect("lm_argmax_merge_cuda config");
             let split_args = [
                 self.scratch.head_logits.as_arg(),
                 topk_cuda.part_keys_buffer().as_arg(),
                 topk_cuda.part_nan_buffer().as_arg(),
-                (head_rows as i32).into(),
+                (vocab_size as i32).into(),
             ];
-            self.timed(
-                || topk_cuda::ARGMAX_SPLIT_KERNEL.to_owned(),
-                || Ok(self.stream.launch(split_fn, split_cfg, &split_args)?),
-            )?;
+            self.timed(topk_cuda::ARGMAX_SPLIT_KERNEL, || {
+                Ok(self.stream.launch(split_fn, split_cfg, &split_args)?)
+            })?;
             let merge_args = [
                 topk_cuda.part_keys_buffer().as_arg(),
                 topk_cuda.part_nan_buffer().as_arg(),
                 self.scratch.head_argmax.as_arg_at(out_row_offset)?,
-                id_map,
+                self.scratch.head_argmax.as_arg(),
                 (splits as i32).into(),
-                (head_rows as i32).into(),
-                mapped.into(),
+                (vocab_size as i32).into(),
+                NO_ID_MAP.into(),
             ];
-            self.timed(
-                || topk_cuda::ARGMAX_MERGE_KERNEL.to_owned(),
-                || Ok(self.stream.launch(merge_fn, merge_cfg, &merge_args)?),
-            )?;
-            return Ok(());
+            return self.timed(topk_cuda::ARGMAX_MERGE_KERNEL, || {
+                Ok(self.stream.launch(merge_fn, merge_cfg, &merge_args)?)
+            });
         }
         self.launch(
             "lm_argmax",
@@ -13909,13 +7804,12 @@ impl<'ctx> Layer0Executor<'ctx> {
             &[
                 self.scratch.head_logits.as_arg(),
                 self.scratch.head_argmax.as_arg_at(out_row_offset)?,
-                id_map,
-                (head_rows as i32).into(),
-                mapped.into(),
+                self.scratch.head_argmax.as_arg(),
+                (vocab_size as i32).into(),
+                NO_ID_MAP.into(),
             ],
         )?;
-        // The candidates of a sampled step: the target's over the full vocabulary, a
-        // drafter's (`--draft-sampling`) over its own head rows.
+        // The candidates of a sampled step.
         if self.head_topk.get()
             && let Some(topk) = &self.topk
         {
@@ -13928,7 +7822,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.head_logits.as_arg(),
                     topk.logits.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
                     topk.ids.as_arg_at(out_row_offset * sample::TOP_K_MAX)?,
-                    (head_rows as i32).into(),
+                    (vocab_size as i32).into(),
                 ],
             )?;
         }
@@ -13974,92 +7868,66 @@ impl<'ctx> Layer0Executor<'ctx> {
             RMS_EPS.into(),
         ];
         if let Some(rc) = decode_cuda {
-            self.timed(
-                || router_cuda::PLE_GATE_KERNEL.to_owned(),
-                || rc.launch_ple_gate(&self.stream, tokens, &gate_args),
-            )?;
+            self.timed(router_cuda::PLE_GATE_KERNEL, || {
+                rc.launch_ple_gate(&self.stream, tokens, &gate_args)
+            })?;
         } else {
             self.launch("ple_gate", tokens, batch, 1, &gate_args)?;
         }
-        let is_k8 = self.decode_slot_stride > MAX_TOKENS;
+        let conv_weight = self.tensor(&(prefix + "conv1d.weight"))?;
+        let conv_args = [
+            ple.normed.as_arg(),
+            ple.state.as_arg(),
+            conv_weight.as_arg(),
+            ple.gated.as_arg(),
+            self.scratch.streams_a.as_arg(),
+            self.scratch.streams_a.as_arg(),
+            ple.snapshots.as_arg(),
+            self.scratch.conv_indices.as_arg(),
+            self.scratch.token_request.as_arg(),
+            self.scratch.query_starts.as_arg(),
+            (self.decode_slot_stride as i32).into(),
+        ];
         if let Some(rc) = decode_cuda {
-            let conv_args = [
-                ple.normed.as_arg(),
-                ple.state.as_arg(),
-                self.tensor(&(prefix + "conv1d.weight"))?.as_arg(),
-                ple.gated.as_arg(),
-                self.scratch.streams_a.as_arg(),
-                self.scratch.streams_a.as_arg(),
-                ple.snapshots.as_arg(),
-                self.scratch.conv_indices.as_arg(),
-                self.scratch.token_request.as_arg(),
-                self.scratch.query_starts.as_arg(),
-                (self.decode_slot_stride as i32).into(),
-            ];
-            return self.timed(
-                || router_cuda::PLE_SHORT_CONV_DECODE_KERNEL.to_owned(),
-                || rc.launch_ple_short_conv_decode(&self.stream, batch, &conv_args),
-            );
+            return self.timed(router_cuda::PLE_SHORT_CONV_DECODE_KERNEL, || {
+                rc.launch_ple_short_conv_decode(&self.stream, batch, &conv_args)
+            });
         }
-        let use_ple_prefill_cuda = self.step_kind.get().is_prefill()
-            && (self.ple_prefill_cuda || self.fast_gpu_embed_ple_upload)
-            && self
-                .router_cuda
-                .as_ref()
-                .is_some_and(router_cuda::RouterCudaBackend::has_ple_short_conv_prefill);
-        if use_ple_prefill_cuda {
-            let rc = self
-                .router_cuda
-                .as_ref()
-                .expect("validated router_cuda backend");
-            let conv_w = self.tensor(&(prefix + "conv1d.weight"))?;
-            self.timed(
-                || router_cuda::PLE_SHORT_CONV_PREFILL_KERNEL.to_owned(),
-                || {
-                    rc.launch_ple_short_conv_prefill(
-                        &self.stream,
-                        ple.normed.as_arg(),
-                        ple.state.as_arg(),
-                        conv_w.as_arg(),
-                        ple.gated.as_arg(),
-                        self.scratch.streams_a.as_arg(),
-                        self.scratch.streams_a.as_arg(),
-                        self.scratch.conv_indices.as_arg(),
-                        self.scratch.token_request.as_arg(),
-                        self.scratch.query_starts.as_arg(),
-                        tokens,
-                    )
-                },
-            )?;
+        let is_k8 = self.decode_slot_stride > MAX_TOKENS;
+        let is_prefill = self.step_kind.get().is_prefill();
+        let prefill_cuda = self.router_cuda.as_ref().filter(|rc| {
+            is_prefill
+                && (self.ple_prefill_cuda || self.fast_gpu_embed_ple_upload)
+                && rc.has_ple_short_conv_prefill()
+        });
+        if let Some(rc) = prefill_cuda {
+            self.timed(router_cuda::PLE_SHORT_CONV_PREFILL_KERNEL, || {
+                rc.launch_ple_short_conv_prefill(
+                    &self.stream,
+                    ple.normed.as_arg(),
+                    ple.state.as_arg(),
+                    conv_weight.as_arg(),
+                    ple.gated.as_arg(),
+                    self.scratch.streams_a.as_arg(),
+                    self.scratch.streams_a.as_arg(),
+                    self.scratch.conv_indices.as_arg(),
+                    self.scratch.token_request.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    tokens,
+                )
+            })?;
         } else {
-            let (ple_conv_name, build) = if self.step_kind.get().is_prefill() {
+            let (ple_conv_name, build) = if is_prefill {
                 ("ple_short_conv", self.prefill_spec("ple_short_conv")?)
             } else if is_k8 {
                 ("ple_short_conv_k8", &self.kernels["ple_short_conv_k8"])
             } else {
                 ("ple_short_conv", &self.kernels["ple_short_conv"])
             };
-            self.launch_spec(
-                ple_conv_name,
-                build,
-                tokens,
-                batch,
-                1,
-                &[
-                    ple.normed.as_arg(),
-                    ple.state.as_arg(),
-                    self.tensor(&(prefix + "conv1d.weight"))?.as_arg(),
-                    ple.gated.as_arg(),
-                    self.scratch.streams_a.as_arg(),
-                    self.scratch.streams_a.as_arg(),
-                    ple.snapshots.as_arg(),
-                    self.scratch.conv_indices.as_arg(),
-                    self.scratch.token_request.as_arg(),
-                    self.scratch.query_starts.as_arg(),
-                ],
-            )?;
+            // The slot stride is a constant of these builds.
+            self.launch_spec(ple_conv_name, build, tokens, batch, 1, &conv_args[..10])?;
         }
-        if self.step_kind.get().is_prefill() {
+        if is_prefill {
             let final_history = if is_k8 {
                 "ple_final_history_k8"
             } else {
@@ -14096,12 +7964,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
     }
 
+    /// Mixes the streams into `output` with the fused HC kernels. `mixer` is the prefix of its
+    /// weights. With `combine`, first adds the pending block to the streams.
     #[allow(clippy::too_many_arguments)]
     fn launch_mix_fused(
         &self,
-        norm_weight: &str,
-        down_weight: &str,
-        up_weight: &str,
+        mixer: &str,
         tokens: u32,
         streams: KernelArg<'ctx, '_>,
         block: KernelArg<'ctx, '_>,
@@ -14109,357 +7977,66 @@ impl<'ctx> Layer0Executor<'ctx> {
         has_pending: KernelArg<'ctx, '_>,
         combined: KernelArg<'ctx, '_>,
         combine: bool,
-        down_n: u32,
         output: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
+        let norm_weight = format!("{mixer}hc_norm.weight");
         if let Some(hc) = &self.hc_cuda {
-            let norm_arg = self.tensor(norm_weight)?.as_arg();
             if self.qwen_hc_cuda_v5
-                && (!self.qwen_hc_down_n24_sk5 || tokens <= hc_cuda::HC_V5_STREAM_FUSED_MAX_M)
                 && tokens as usize <= self.qwen_hc_cuda_max_m
                 && tokens <= hc_cuda::HC_V5_STREAM_FUSED_MAX_M
             {
-                let (down_q_name, down_scale_name) = hc_w8a16_copy_names(down_weight);
-                let (up_q_name, up_scale_name) = hc_w8a16_copy_names(up_weight);
-                let down_q = match self.tensor(&down_q_name)? {
-                    TensorBuffer::I8(buf) => buf,
-                    _ => return Err(ExecutorError::MissingTensor(down_q_name)),
-                };
-                let down_scales = match self.tensor(&down_scale_name)? {
-                    TensorBuffer::F32(buf) => buf,
-                    _ => return Err(ExecutorError::MissingTensor(down_scale_name)),
-                };
-                let up_q = match self.tensor(&up_q_name)? {
-                    TensorBuffer::I8(buf) => buf,
-                    _ => return Err(ExecutorError::MissingTensor(up_q_name)),
-                };
-                let up_scales = match self.tensor(&up_scale_name)? {
-                    TensorBuffer::F32(buf) => buf,
-                    _ => return Err(ExecutorError::MissingTensor(up_scale_name)),
-                };
+                let norm_arg = self.tensor(&norm_weight)?.as_arg();
+                let (down_weight, down_n) = self.mix_down(mixer);
+                let (down_q, down_scales) = self.hc_w8a16_copy(&down_weight)?;
+                let (up_q, up_scales) =
+                    self.hc_w8a16_copy(&format!("{mixer}input_mix_weight_up.weight"))?;
                 let write_injection = down_n > self.model.hc_lowrank as u32;
-                self.timed(
-                    || hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL.to_owned(),
-                    || {
-                        hc.launch_combine_norm_down_w8a16_repacked_m8(
-                            &self.stream,
-                            streams.clone(),
-                            block.clone(),
-                            injection.clone(),
-                            has_pending.clone(),
-                            norm_arg.clone(),
-                            combined.clone(),
-                            &self.scratch.normed,
-                            down_q,
-                            down_scales,
-                            &self.scratch.lowrank,
-                            write_injection,
-                            combine,
-                            RMS_EPS,
-                            tokens,
-                            down_n,
-                        )
-                    },
-                )?;
-                self.timed(
-                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL.to_owned(),
-                    || {
-                        hc.launch_up_gated_mix_w8a16_repacked_m8(
-                            &self.stream,
-                            &self.scratch.lowrank,
-                            up_q,
-                            up_scales,
-                            &self.scratch.normed,
-                            output,
-                            write_injection.then_some(&self.scratch.pending_injection),
-                            tokens,
-                        )
-                    },
-                )?;
-                return Ok(());
+                self.timed(hc_cuda::COMBINE_NORM_DOWN_W8A16_REPACKED_M8_KERNEL, || {
+                    hc.launch_combine_norm_down_w8a16_repacked_m8(
+                        &self.stream,
+                        streams,
+                        block,
+                        injection,
+                        has_pending,
+                        norm_arg,
+                        combined,
+                        &self.scratch.normed,
+                        down_q,
+                        down_scales,
+                        &self.scratch.lowrank,
+                        write_injection,
+                        combine,
+                        RMS_EPS,
+                        tokens,
+                        down_n,
+                    )
+                })?;
+                return self.timed(hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL, || {
+                    hc.launch_up_gated_mix_w8a16_repacked_m8(
+                        &self.stream,
+                        &self.scratch.lowrank,
+                        up_q,
+                        up_scales,
+                        &self.scratch.normed,
+                        output,
+                        write_injection.then_some(&self.scratch.pending_injection),
+                        tokens,
+                    )
+                });
             }
-            if self.qwen_hc_combine_160 || self.qwen_hc_down_n24_sk5 {
-                self.timed(
-                    || hc_cuda::COMBINE_NORM_160_KERNEL.to_owned(),
-                    || {
-                        hc.launch_combine_norm_160(
-                            &self.stream,
-                            streams.clone(),
-                            block.clone(),
-                            injection.clone(),
-                            has_pending.clone(),
-                            norm_arg.clone(),
-                            combined.clone(),
-                            self.scratch.normed.as_arg(),
-                            combine,
-                            RMS_EPS,
-                            tokens,
-                        )
-                    },
-                )?;
-            } else {
-                self.timed(
-                    || hc_cuda::COMBINE_NORM_KERNEL.to_owned(),
-                    || {
-                        hc.launch_combine_norm(
-                            &self.stream,
-                            streams.clone(),
-                            block.clone(),
-                            injection.clone(),
-                            has_pending.clone(),
-                            norm_arg.clone(),
-                            combined.clone(),
-                            self.scratch.normed.as_arg(),
-                            combine,
-                            RMS_EPS,
-                            tokens,
-                        )
-                    },
-                )?;
-            }
+            self.launch_hc_combine_norm(
+                hc,
+                mixer,
+                tokens,
+                streams,
+                block,
+                injection,
+                has_pending,
+                combined,
+                combine,
+            )?;
             if tokens as usize <= self.qwen_hc_cuda_max_m {
-                match hc.mode() {
-                    QwenHcCudaMode::Bf16 => {
-                        let down_buf = match self.tensor(down_weight)? {
-                            TensorBuffer::Bf16(buf) => buf,
-                            _ => return Err(ExecutorError::MissingTensor(down_weight.to_owned())),
-                        };
-                        let up_buf = match self.tensor(up_weight)? {
-                            TensorBuffer::Bf16(buf) => buf,
-                            _ => return Err(ExecutorError::MissingTensor(up_weight.to_owned())),
-                        };
-                        self.timed(
-                            || hc_cuda::DOWN_BF16_FUSED_KERNEL.to_owned(),
-                            || {
-                                hc.launch_down_bf16_fused(
-                                    &self.stream,
-                                    &self.scratch.normed,
-                                    down_buf,
-                                    &self.scratch.lowrank,
-                                    &self.scratch.pending_injection,
-                                    tokens,
-                                    down_n,
-                                    self.model.hc_width() as u32,
-                                )
-                            },
-                        )?;
-                        self.timed(
-                            || hc_cuda::UP_GATED_MIX_BF16_KERNEL.to_owned(),
-                            || {
-                                hc.launch_up_gated_mix_bf16(
-                                    &self.stream,
-                                    &self.scratch.lowrank,
-                                    up_buf,
-                                    &self.scratch.normed,
-                                    output,
-                                    tokens,
-                                )
-                            },
-                        )?;
-                    }
-                    QwenHcCudaMode::W8a16 => {
-                        let (down_q_name, down_scale_name) = hc_w8a16_copy_names(down_weight);
-                        let (up_q_name, up_scale_name) = hc_w8a16_copy_names(up_weight);
-                        let down_q = match self.tensor(&down_q_name)? {
-                            TensorBuffer::I8(buf) => buf,
-                            _ => return Err(ExecutorError::MissingTensor(down_q_name)),
-                        };
-                        let down_scales = match self.tensor(&down_scale_name)? {
-                            TensorBuffer::F32(buf) => buf,
-                            _ => return Err(ExecutorError::MissingTensor(down_scale_name)),
-                        };
-                        let up_q = match self.tensor(&up_q_name)? {
-                            TensorBuffer::I8(buf) => buf,
-                            _ => return Err(ExecutorError::MissingTensor(up_q_name)),
-                        };
-                        let up_scales = match self.tensor(&up_scale_name)? {
-                            TensorBuffer::F32(buf) => buf,
-                            _ => return Err(ExecutorError::MissingTensor(up_scale_name)),
-                        };
-                        if self.qwen_hc_cuda_v5 {
-                            if tokens > hc_cuda::HC_CUDA_M16_MAX_M {
-                                // Wave P3 (hc_cuda_v6): 17 <= M <= qwen_hc_cuda_max_m <= 64.
-                                // Reuses pre-repacked W_down_q and W_up_q loaded ONCE per CTA
-                                // across up to four 16-row m_tiles; leaves M <= 16 untouched.
-                                self.timed(
-                                    || hc_cuda::DOWN_W8A16_REPACKED_FUSED_M64_KERNEL.to_owned(),
-                                    || {
-                                        hc.launch_down_w8a16_repacked_fused_m64(
-                                            &self.stream,
-                                            &self.scratch.normed,
-                                            down_q,
-                                            down_scales,
-                                            &self.scratch.lowrank,
-                                            &self.scratch.pending_injection,
-                                            tokens,
-                                            down_n,
-                                            self.model.hc_width() as u32,
-                                        )
-                                    },
-                                )?;
-                                self.timed(
-                                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL.to_owned(),
-                                    || {
-                                        hc.launch_up_gated_mix_w8a16_repacked_m64(
-                                            &self.stream,
-                                            &self.scratch.lowrank,
-                                            up_q,
-                                            up_scales,
-                                            &self.scratch.normed,
-                                            output,
-                                            tokens,
-                                        )
-                                    },
-                                )?;
-                            } else if self.qwen_hc_down_n24_sk5
-                                && tokens <= hc_cuda::HC_CUDA_V5_MAX_M
-                            {
-                                // Wave V2A: 1 <= M <= 8 with N_TILE=24, SPLIT_K=5 (70 CTAs,
-                                // exact k_slice = 2048 = 4 K=64 steps/warp) + hc_up_v2.
-                                // hc_down_w8a16_repacked_n24_sk5 writes pending_injection directly.
-                                self.timed(
-                                    || hc_cuda::DOWN_W8A16_REPACKED_N24_SK5_KERNEL.to_owned(),
-                                    || {
-                                        hc.launch_down_w8a16_repacked_n24_sk5(
-                                            &self.stream,
-                                            &self.scratch.normed,
-                                            down_q,
-                                            down_scales,
-                                            &self.scratch.lowrank,
-                                            &self.scratch.pending_injection,
-                                            tokens,
-                                            down_n,
-                                            self.model.hc_width() as u32,
-                                        )
-                                    },
-                                )?;
-                                self.timed(
-                                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL.to_owned(),
-                                    || {
-                                        hc.launch_up_gated_mix_w8a16_repacked_m8(
-                                            &self.stream,
-                                            &self.scratch.lowrank,
-                                            up_q,
-                                            up_scales,
-                                            &self.scratch.normed,
-                                            output,
-                                            None,
-                                            tokens,
-                                        )
-                                    },
-                                )?;
-                            } else {
-                                // 6 <= M <= 16 (or 9 <= M <= 16 when --qwen-hc-down-n24-sk5 is on):
-                                // W_down_q and W_up_q are pre-repacked;
-                                // hc_down_w8a16_repacked_fused_cuda writes pending_injection directly.
-                                self.timed(
-                                    || hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL.to_owned(),
-                                    || {
-                                        hc.launch_down_w8a16_repacked_fused(
-                                            &self.stream,
-                                            &self.scratch.normed,
-                                            down_q,
-                                            down_scales,
-                                            &self.scratch.lowrank,
-                                            &self.scratch.pending_injection,
-                                            tokens,
-                                            down_n,
-                                            self.model.hc_width() as u32,
-                                        )
-                                    },
-                                )?;
-                                if tokens <= hc_cuda::HC_CUDA_V5_MAX_M {
-                                    // 6 <= M <= 8: hc_up_v2 beats hc_up_repacked at every M <= 8.
-                                    // Pass injection_out = None because hc_down_w8a16_repacked_fused
-                                    // already wrote pending_injection directly (nothing staged).
-                                    self.timed(
-                                        || {
-                                            hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL
-                                                .to_owned()
-                                        },
-                                        || {
-                                            hc.launch_up_gated_mix_w8a16_repacked_m8(
-                                                &self.stream,
-                                                &self.scratch.lowrank,
-                                                up_q,
-                                                up_scales,
-                                                &self.scratch.normed,
-                                                output,
-                                                None,
-                                                tokens,
-                                            )
-                                        },
-                                    )?;
-                                } else {
-                                    self.timed(
-                                        || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL.to_owned(),
-                                        || {
-                                            hc.launch_up_gated_mix_w8a16_repacked(
-                                                &self.stream,
-                                                &self.scratch.lowrank,
-                                                up_q,
-                                                up_scales,
-                                                &self.scratch.normed,
-                                                output,
-                                                tokens,
-                                            )
-                                        },
-                                    )?;
-                                }
-                            }
-                        } else {
-                            self.timed(
-                                || hc_cuda::DOWN_W8A16_FUSED_KERNEL.to_owned(),
-                                || {
-                                    hc.launch_down_w8a16_fused(
-                                        &self.stream,
-                                        &self.scratch.normed,
-                                        down_q,
-                                        down_scales,
-                                        &self.scratch.lowrank,
-                                        &self.scratch.pending_injection,
-                                        tokens,
-                                        down_n,
-                                        self.model.hc_width() as u32,
-                                    )
-                                },
-                            )?;
-                            if self.qwen_hc_up_repacked {
-                                self.timed(
-                                    || hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL.to_owned(),
-                                    || {
-                                        hc.launch_up_gated_mix_w8a16_repacked(
-                                            &self.stream,
-                                            &self.scratch.lowrank,
-                                            up_q,
-                                            up_scales,
-                                            &self.scratch.normed,
-                                            output,
-                                            tokens,
-                                        )
-                                    },
-                                )?;
-                            } else {
-                                self.timed(
-                                    || hc_cuda::UP_GATED_MIX_W8A16_KERNEL.to_owned(),
-                                    || {
-                                        hc.launch_up_gated_mix_w8a16(
-                                            &self.stream,
-                                            &self.scratch.lowrank,
-                                            up_q,
-                                            up_scales,
-                                            &self.scratch.normed,
-                                            output,
-                                            tokens,
-                                        )
-                                    },
-                                )?;
-                            }
-                        }
-                    }
-                    QwenHcCudaMode::Off => unreachable!("hc_cuda is only loaded when enabled"),
-                }
-                return Ok(());
+                return self.launch_hc_cuda_projections(hc, mixer, tokens, output);
             }
         } else if self.hc_kernels == HcKernels::FusedExact {
             self.launch(
@@ -14472,7 +8049,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     block,
                     injection,
                     has_pending,
-                    self.tensor(norm_weight)?.as_arg(),
+                    self.tensor(&norm_weight)?.as_arg(),
                     combined,
                     self.scratch.normed.as_arg(),
                     i32::from(combine).into(),
@@ -14509,18 +8086,202 @@ impl<'ctx> Layer0Executor<'ctx> {
                 1,
                 &[
                     combined,
-                    self.tensor(norm_weight)?.as_arg(),
+                    self.tensor(&norm_weight)?.as_arg(),
                     self.scratch.moe_splitk_partials.as_arg(),
                     self.scratch.normed.as_arg(),
                     RMS_EPS.into(),
                 ],
             )?;
         }
+        self.launch_mix_projections(mixer, tokens, output)
+    }
+
+    /// Down weight of a mixer and its output columns. A layer's mixer also projects the
+    /// injection of its block.
+    fn mix_down(&self, mixer: &str) -> (String, u32) {
+        if mixer == FINAL_MIXER {
+            let weight = format!("{mixer}input_mix_weight_down.weight");
+            (weight, self.model.hc_lowrank as u32)
+        } else {
+            let weight = format!("{mixer}input_mix_weight_down_block_inject.weight");
+            (weight, self.model.hc_down_n as u32)
+        }
+    }
+
+    /// The int8 copy of a mixer weight and its scales.
+    #[allow(clippy::type_complexity)]
+    fn hc_w8a16_copy(
+        &self,
+        weight: &str,
+    ) -> Result<(&DeviceBuffer<'ctx, i8>, &DeviceBuffer<'ctx, f32>), ExecutorError> {
+        let (q_name, scale_name) = copy_names(weight, "hc_w8a16");
+        let TensorBuffer::I8(quantized) = self.tensor(&q_name)? else {
+            return Err(ExecutorError::MissingTensor(q_name));
+        };
+        let TensorBuffer::F32(scales) = self.tensor(&scale_name)? else {
+            return Err(ExecutorError::MissingTensor(scale_name));
+        };
+        Ok((quantized, scales))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_hc_combine_norm(
+        &self,
+        hc: &hc_cuda::HcCudaBackend<'ctx>,
+        mixer: &str,
+        tokens: u32,
+        streams: KernelArg<'ctx, '_>,
+        block: KernelArg<'ctx, '_>,
+        injection: KernelArg<'ctx, '_>,
+        has_pending: KernelArg<'ctx, '_>,
+        combined: KernelArg<'ctx, '_>,
+        combine: bool,
+    ) -> Result<(), ExecutorError> {
+        let norm_arg = self.tensor(&format!("{mixer}hc_norm.weight"))?.as_arg();
+        let kernel = if self.qwen_hc_combine_160 || self.qwen_hc_down_n24_sk5 {
+            hc_cuda::COMBINE_NORM_160_KERNEL
+        } else {
+            hc_cuda::COMBINE_NORM_KERNEL
+        };
+        self.timed(kernel, || {
+            hc.launch_combine_norm(
+                &self.stream,
+                kernel,
+                streams,
+                block,
+                injection,
+                has_pending,
+                norm_arg,
+                combined,
+                self.scratch.normed.as_arg(),
+                combine,
+                RMS_EPS,
+                tokens,
+            )
+        })
+    }
+
+    /// Down and up projection of a mixer with the fused CUDA kernels, for steps of up to
+    /// `qwen_hc_cuda_max_m` rows.
+    fn launch_hc_cuda_projections(
+        &self,
+        hc: &hc_cuda::HcCudaBackend<'ctx>,
+        mixer: &str,
+        tokens: u32,
+        output: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let (down_weight, down_n) = self.mix_down(mixer);
+        let up_weight = format!("{mixer}input_mix_weight_up.weight");
+        let hc_w = self.model.hc_width() as u32;
+        let (normed, lowrank) = (&self.scratch.normed, &self.scratch.lowrank);
+        let injection = &self.scratch.pending_injection;
+        match hc.mode() {
+            QwenHcCudaMode::Bf16 => {
+                let down = bf16_tensor(&self.tensors, &down_weight)?;
+                let up = bf16_tensor(&self.tensors, &up_weight)?;
+                self.timed(hc_cuda::DOWN_BF16_FUSED_KERNEL, || {
+                    hc.launch_down_bf16_fused(
+                        &self.stream,
+                        normed,
+                        down,
+                        lowrank,
+                        injection,
+                        tokens,
+                        down_n,
+                        hc_w,
+                    )
+                })?;
+                self.timed(hc_cuda::UP_GATED_MIX_BF16_KERNEL, || {
+                    hc.launch_up_gated_mix_bf16(&self.stream, lowrank, up, normed, output, tokens)
+                })
+            }
+            QwenHcCudaMode::W8a16 => {
+                let (down_q, down_scales) = self.hc_w8a16_copy(&down_weight)?;
+                let (up_q, up_scales) = self.hc_w8a16_copy(&up_weight)?;
+                let m8 = self.qwen_hc_cuda_v5 && tokens <= hc_cuda::HC_CUDA_V5_MAX_M;
+                let m64 = self.qwen_hc_cuda_v5 && tokens > hc_cuda::HC_CUDA_M16_MAX_M;
+                // Every down kernel here writes pending_injection directly.
+                let kernel = if !self.qwen_hc_cuda_v5 {
+                    hc_cuda::DOWN_W8A16_FUSED_KERNEL
+                } else if m64 {
+                    // Wave P3 (hc_cuda_v6): 17 <= M <= qwen_hc_cuda_max_m <= 64.
+                    // Reuses pre-repacked W_down_q and W_up_q loaded ONCE per CTA
+                    // across up to four 16-row m_tiles; leaves M <= 16 untouched.
+                    hc_cuda::DOWN_W8A16_REPACKED_FUSED_M64_KERNEL
+                } else if self.qwen_hc_down_n24_sk5 && m8 {
+                    // Wave V2A: 1 <= M <= 8 with N_TILE=24, SPLIT_K=5 (70 CTAs,
+                    // exact k_slice = 2048 = 4 K=64 steps/warp) + hc_up_v2.
+                    hc_cuda::DOWN_W8A16_REPACKED_N24_SK5_KERNEL
+                } else {
+                    // 6 <= M <= 16 (or 9 <= M <= 16 when --qwen-hc-down-n24-sk5 is on).
+                    hc_cuda::DOWN_W8A16_REPACKED_FUSED_KERNEL
+                };
+                self.timed(kernel, || {
+                    hc.launch_down_w8a16_fused(
+                        &self.stream,
+                        kernel,
+                        normed,
+                        down_q,
+                        down_scales,
+                        lowrank,
+                        injection,
+                        tokens,
+                        down_n,
+                        hc_w,
+                    )
+                })?;
+                if m8 {
+                    // hc_up_v2 beats hc_up_repacked at every M <= 8. Pass injection_out = None
+                    // because the down kernel already wrote pending_injection (nothing staged).
+                    return self.timed(hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M8_KERNEL, || {
+                        hc.launch_up_gated_mix_w8a16_repacked_m8(
+                            &self.stream,
+                            lowrank,
+                            up_q,
+                            up_scales,
+                            normed,
+                            output,
+                            None,
+                            tokens,
+                        )
+                    });
+                }
+                let kernel = if m64 {
+                    hc_cuda::UP_GATED_MIX_W8A16_REPACKED_M64_KERNEL
+                } else if self.qwen_hc_cuda_v5 || self.qwen_hc_up_repacked {
+                    hc_cuda::UP_GATED_MIX_W8A16_REPACKED_KERNEL
+                } else {
+                    hc_cuda::UP_GATED_MIX_W8A16_KERNEL
+                };
+                self.timed(kernel, || {
+                    hc.launch_up_gated_mix_w8a16(
+                        &self.stream,
+                        kernel,
+                        lowrank,
+                        up_q,
+                        up_scales,
+                        normed,
+                        output,
+                        tokens,
+                    )
+                })
+            }
+            QwenHcCudaMode::Off => unreachable!("hc_cuda is only loaded when enabled"),
+        }
+    }
+
+    /// Down and up projection of a mixer as separate GEMMs with fused elementwise kernels.
+    fn launch_mix_projections(
+        &self,
+        mixer: &str,
+        tokens: u32,
+        output: &DeviceBuffer<'ctx, u16>,
+    ) -> Result<(), ExecutorError> {
+        let (down_weight, down_n) = self.mix_down(mixer);
         let hc_w_u32 = self.model.hc_width() as u32;
-        let hc_r_u32 = self.model.hc_lowrank as u32;
         self.gemm(
             &self.scratch.normed,
-            down_weight,
+            &down_weight,
             &self.scratch.down_projection,
             tokens,
             down_n,
@@ -14533,41 +8294,36 @@ impl<'ctx> Layer0Executor<'ctx> {
             (down_n as i32).into(),
         ];
         if self.qwen_hc_down_epilogue_cuda
-            && (down_n == self.model.hc_down_out_cols() as u32
-                || down_n == self.model.hc_down_n as u32)
+            && mixer != FINAL_MIXER
             && let Some(hc) = &self.hc_cuda
         {
-            self.timed(
-                || hc_cuda::DOWN_EPILOGUE_KERNEL.to_owned(),
-                || hc.launch_down_epilogue(&self.stream, tokens, &epilogue_args),
-            )?;
+            self.timed(hc_cuda::DOWN_EPILOGUE_KERNEL, || {
+                hc.launch_down_epilogue(&self.stream, tokens, &epilogue_args)
+            })?;
         } else {
             self.launch("hc_down_epilogue", tokens, tokens, 1, &epilogue_args)?;
         }
         self.gemm(
             &self.scratch.lowrank,
-            up_weight,
+            &format!("{mixer}input_mix_weight_up.weight"),
             &self.scratch.gates,
             tokens,
             hc_w_u32,
-            hc_r_u32,
+            self.model.hc_lowrank as u32,
         )?;
         if self.qwen_hc_gated_mix_cuda
             && let Some(hc) = &self.hc_cuda
             && hc.has_gated_mix_chunks()
         {
-            self.timed(
-                || hc_cuda::GATED_MIX_CHUNKS_KERNEL.to_owned(),
-                || {
-                    hc.launch_gated_mix_chunks(
-                        &self.stream,
-                        &self.scratch.normed,
-                        &self.scratch.gates,
-                        output,
-                        tokens,
-                    )
-                },
-            )
+            self.timed(hc_cuda::GATED_MIX_CHUNKS_KERNEL, || {
+                hc.launch_gated_mix_chunks(
+                    &self.stream,
+                    &self.scratch.normed,
+                    &self.scratch.gates,
+                    output,
+                    tokens,
+                )
+            })
         } else {
             self.launch(
                 "hc_gated_mix_chunks",
@@ -14583,105 +8339,102 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
     }
 
+    /// Splits each token's down_n columns into the low-rank and 4 injection values.
+    fn split_down_projection(&self, tokens: u32) -> Result<(), ExecutorError> {
+        if let Some(rc) = self.zero_copy_kernels() {
+            return self.timed("split_hc_down_bf16", || {
+                rc.launch_split_hc_down(
+                    &self.stream,
+                    &self.scratch.down_projection,
+                    &self.scratch.lowrank,
+                    &self.scratch.pending_injection,
+                    tokens,
+                )
+            });
+        }
+        let hc_r = self.model.hc_lowrank;
+        for (offset, target, width) in [
+            (0, &self.scratch.lowrank, hc_r),
+            (hc_r, &self.scratch.pending_injection, HC_STREAMS),
+        ] {
+            self.stream.copy_device_strided(
+                &self.scratch.down_projection,
+                offset,
+                self.model.hc_down_n,
+                target,
+                0,
+                width,
+                width,
+                tokens as usize,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::launch_mix_fused`] with the legacy HC kernels, on combined streams.
     fn launch_mix(
         &self,
-        layer: u32,
-        role: &str,
-        batch: u32,
-        streams: &DeviceBuffer<'ctx, u16>,
+        mixer: &str,
+        tokens: u32,
+        streams: KernelArg<'ctx, '_>,
         output: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
-        self.set_timing_section(perf::TimingSection::Hc);
-        let prefix = format!("layers.{layer}.{role}_hyper_connection.");
         self.launch(
             "hc_gemma_rms_norm",
-            batch,
-            batch,
+            tokens,
+            tokens,
             1,
             &[
-                streams.as_arg(),
-                self.tensor(&(prefix.clone() + "hc_norm.weight"))?.as_arg(),
+                streams,
+                self.tensor(&format!("{mixer}hc_norm.weight"))?.as_arg(),
                 self.scratch.normed.as_arg(),
                 RMS_EPS.into(),
             ],
         )?;
-        let hc_down_n = self.model.hc_down_n;
-        let hc_r = self.model.hc_lowrank;
-        let hc_w = self.model.hc_width();
+        let (down_weight, down_n) = self.mix_down(mixer);
+        let hc_w = self.model.hc_width() as u32;
+        let down_output = if mixer == FINAL_MIXER {
+            &self.scratch.lowrank
+        } else {
+            &self.scratch.down_projection
+        };
         self.gemm(
             &self.scratch.normed,
-            &(prefix.clone() + "input_mix_weight_down_block_inject.weight"),
-            &self.scratch.down_projection,
-            batch,
-            hc_down_n as u32,
-            hc_w as u32,
+            &down_weight,
+            down_output,
+            tokens,
+            down_n,
+            hc_w,
         )?;
-        // Split each token's down_n columns into the low-rank and 4 injection values.
-        if self.moe_zero_copy_overlap
-            && let Some(rc) = &self.router_cuda
-        {
-            self.timed(
-                || "split_hc_down_bf16".to_owned(),
-                || {
-                    rc.launch_split_hc_down(
-                        &self.stream,
-                        &self.scratch.down_projection,
-                        &self.scratch.lowrank,
-                        &self.scratch.pending_injection,
-                        batch,
-                    )
-                },
-            )?;
-        } else {
-            let rows = batch as usize;
-            self.stream.copy_device_strided(
-                &self.scratch.down_projection,
-                0,
-                hc_down_n,
-                &self.scratch.lowrank,
-                0,
-                hc_r,
-                hc_r,
-                rows,
-            )?;
-            self.stream.copy_device_strided(
-                &self.scratch.down_projection,
-                hc_r,
-                hc_down_n,
-                &self.scratch.pending_injection,
-                0,
-                HC_STREAMS,
-                HC_STREAMS,
-                rows,
-            )?;
+        if mixer != FINAL_MIXER {
+            self.split_down_projection(tokens)?;
         }
         self.launch(
             "hc_lowrank_silu",
-            batch,
-            batch,
+            tokens,
+            tokens,
             1,
             &[self.scratch.lowrank.as_arg(), self.scratch.lowrank.as_arg()],
         )?;
         self.gemm(
             &self.scratch.lowrank,
-            &(prefix + "input_mix_weight_up.weight"),
+            &format!("{mixer}input_mix_weight_up.weight"),
             &self.scratch.gates,
-            batch,
-            hc_w as u32,
-            hc_r as u32,
+            tokens,
+            hc_w,
+            self.model.hc_lowrank as u32,
         )?;
         self.launch(
             "hc_gated_mix",
-            batch,
-            batch,
+            tokens,
+            tokens,
             1,
             &[
                 self.scratch.normed.as_arg(),
                 self.scratch.gates.as_arg(),
                 output.as_arg(),
             ],
-        )?;
-        Ok(())
+        )
     }
 
     fn launch_gdn(
@@ -14693,6 +8446,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         input: &DeviceBuffer<'ctx, u16>,
         gdn_skip_conv_snapshot: bool,
     ) -> Result<(), ExecutorError> {
+        use gdn_chunk_cuda::GdnChunkCudaBackend as ChunkCuda;
         self.set_timing_section(perf::TimingSection::GdnProjection);
         let name = |suffix: &str| format!("layers.{layer}.linear_attn.{suffix}");
         let states = self.states[position].gdn().expect("a GDN layer");
@@ -14719,11 +8473,25 @@ impl<'ctx> Layer0Executor<'ctx> {
         let conv_dim = self.model.gdn_conv_dim();
         let ba_stride = self.model.gdn_ba_stride();
         let hv = self.model.gdn_num_v_heads;
+        let launch_marlin_qkvz = |weight: &TensorBuffer<'ctx>, scales: &TensorBuffer<'ctx>| {
+            self.launch_marlin_dense_gemm(
+                &self.stream,
+                self.blas.as_ref().map(|(_, workspace)| workspace),
+                self.marlin_dense
+                    .as_ref()
+                    .expect("Marlin dense backend loaded"),
+                input,
+                0,
+                weight,
+                scales,
+                &self.scratch.qkvz,
+                tokens,
+                qkvz_w as u32,
+                h_u32,
+                DenseFormat::W8a16,
+            )
+        };
         if let Some(aux) = overlap_ba_aux {
-            let dense = self
-                .marlin_dense
-                .as_ref()
-                .expect("Marlin dense backend loaded");
             // Resolve both Marlin tensors before forking so an error cannot bypass the join.
             let qkvz_q = self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?;
             let qkvz_scale = self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?;
@@ -14740,18 +8508,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 h_u32,
             );
             let qkvz_result = if ba_result.is_ok() {
-                self.launch_marlin_dense_gemm_on_offset(
-                    &self.stream,
-                    dense,
-                    input,
-                    0,
-                    qkvz_q,
-                    qkvz_scale,
-                    &self.scratch.qkvz,
-                    tokens,
-                    qkvz_w as u32,
-                    h_u32,
-                )
+                launch_marlin_qkvz(qkvz_q, qkvz_scale)
             } else {
                 Ok(())
             };
@@ -14762,8 +8519,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             qkvz_result?;
             join_result?;
         } else {
-            // Diagnostic (ExecutorOptions::qkvz_bf16, defaulting to SM80_QKVZ_BF16 at load):
-            // the BF16 weight separates kernel errors from int8 rounding.
+            // Diagnostic (SM80_QKVZ_BF16 at load): the BF16 weight separates kernel errors
+            // from int8 rounding.
             if self.qkvz_bf16 {
                 self.gemm(
                     input,
@@ -14774,21 +8531,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                     h_u32,
                 )?;
             } else if self.w8a16_backend.use_marlin_for(tokens) {
-                let dense = self
-                    .marlin_dense
-                    .as_ref()
-                    .expect("Marlin dense backend loaded");
-                self.launch_marlin_dense_gemm_on_offset(
-                    &self.stream,
-                    dense,
-                    input,
-                    0,
+                launch_marlin_qkvz(
                     self.tensor(&name("in_proj_qkvz.sm80_w8a16_q.marlin"))?,
                     self.tensor(&name("in_proj_qkvz.sm80_w8a16_scale.marlin"))?,
-                    &self.scratch.qkvz,
-                    tokens,
-                    qkvz_w as u32,
-                    h_u32,
                 )?;
             } else {
                 self.launch_spec(
@@ -14820,29 +8565,24 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         let is_prefill = self.step_kind.get().is_prefill();
         let use_gdn_decode_fast = self.gdn_decode_fast && self.gdn_cuda.is_some();
-        let use_gdn_prefill_conv_fused = is_prefill
-            && self.gdn_prefill_conv_fused
-            && self.gdn_kernels == GdnKernels::CudaChunk
-            && self
-                .gdn_chunk_cuda
-                .as_ref()
-                .is_some_and(|chunk_cuda| chunk_cuda.has_conv_prepare_ba_prefill());
-        if !((use_gdn_decode_fast && !is_prefill) || use_gdn_prefill_conv_fused) {
-            if self.moe_zero_copy_overlap
-                && let Some(rc) = &self.router_cuda
-            {
-                self.timed(
-                    || "split_ba_bf16".to_owned(),
-                    || {
-                        rc.launch_split_ba(
-                            &self.stream,
-                            &self.scratch.ba,
-                            &self.scratch.a,
-                            &self.scratch.b,
-                            tokens,
-                        )
-                    },
-                )?;
+        // Set when the prefill kernel fuses the convolution with the preparation.
+        let conv_fused = self.gdn_chunk_cuda.as_ref().filter(|chunk_cuda| {
+            is_prefill
+                && self.gdn_prefill_conv_fused
+                && self.gdn_kernels == GdnKernels::CudaChunk
+                && chunk_cuda.has_conv_prepare_ba_prefill()
+        });
+        if !((use_gdn_decode_fast && !is_prefill) || conv_fused.is_some()) {
+            if let Some(rc) = self.zero_copy_kernels() {
+                self.timed("split_ba_bf16", || {
+                    rc.launch_split_ba(
+                        &self.stream,
+                        &self.scratch.ba,
+                        &self.scratch.a,
+                        &self.scratch.b,
+                        tokens,
+                    )
+                })?;
             } else {
                 for (offset, target) in [(hv, &self.scratch.a), (0, &self.scratch.b)] {
                     self.stream.copy_device_strided(
@@ -14859,6 +8599,21 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         self.set_timing_section(perf::TimingSection::GdnConvRecurrent);
+        let prepared_args = [
+            self.scratch.decay.as_arg(),
+            self.scratch.beta.as_arg(),
+            self.scratch.prepared_q.as_arg(),
+            self.scratch.prepared_k.as_arg(),
+            self.scratch.v.as_arg(),
+            self.scratch.core.as_arg(),
+            states.recurrent.as_arg(),
+            states.recurrent.as_arg(),
+            self.scratch.query_starts.as_arg(),
+            self.scratch.recurrent_indices.as_arg(),
+            self.scratch.recurrent_accepted.as_arg(),
+            (batch as i64).into(),
+            (tokens as i64).into(),
+        ];
         // Decode requests carry <= MAX_TOKENS rows each and the fused kernels
         // index every sequence by query_starts, so any decode batch qualifies;
         // prefill steps (any size since batched prefill) need the final-state-only builds.
@@ -14871,32 +8626,67 @@ impl<'ctx> Layer0Executor<'ctx> {
                 | GdnKernels::CudaChunk
         ) && !is_prefill
         {
-            {
-                if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
-                    let snapshot_arg = if gdn_skip_conv_snapshot {
-                        0_u64.into()
-                    } else {
-                        states.conv_snapshots.as_arg()
-                    };
-                    let conv_out_arg = if self.scratch.diagnostics {
-                        self.scratch.conv_output.as_arg()
-                    } else {
-                        0_u64.into()
-                    };
-                    let conv_ba_args = [
+            if let Some(gdn_cuda) = self.gdn_cuda.as_ref().filter(|_| self.gdn_decode_fast) {
+                let snapshot_arg = if gdn_skip_conv_snapshot {
+                    0_u64.into()
+                } else {
+                    states.conv_snapshots.as_arg()
+                };
+                let conv_ba_args = [
+                    self.scratch.qkvz.as_arg(),
+                    self.tensor(&name("conv1d.weight"))?.as_arg(),
+                    states.conv.as_arg(),
+                    self.scratch.causal_conv_indices.as_arg(),
+                    self.scratch.conv_accepted.as_arg(),
+                    self.scratch.query_starts.as_arg(),
+                    snapshot_arg,
+                    0_u64.into(),
+                    self.scratch.prepared_q.as_arg(),
+                    self.scratch.prepared_k.as_arg(),
+                    self.scratch.v.as_arg(),
+                    self.tensor(&name("A_log"))?.as_arg(),
+                    self.scratch.ba.as_arg(),
+                    self.tensor(&name("dt_bias"))?.as_arg(),
+                    self.scratch.decay.as_arg(),
+                    self.scratch.beta.as_arg(),
+                    Q_SCALE.into(),
+                    1.0_f32.into(),
+                    20.0_f32.into(),
+                    (batch as i32).into(),
+                    ((self.slots.len() + 1) as i32).into(),
+                    (qkvz_w as i64).into(),
+                    (conv_dim as i64).into(),
+                ];
+                let kernel = match (self.decode_slot_stride > MAX_TOKENS, gdn_skip_conv_snapshot) {
+                    (true, true) => gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL,
+                    (true, false) => gdn_cuda::CONV_PREPARE_BA_K8_KERNEL,
+                    (false, true) => gdn_cuda::CONV_PREPARE_BA_WINDOW_KERNEL,
+                    (false, false) => gdn_cuda::CONV_PREPARE_BA_KERNEL,
+                };
+                self.timed(kernel, || {
+                    gdn_cuda.launch_conv_prepare_ba(&self.stream, kernel, batch, &conv_ba_args)
+                })?;
+            } else {
+                self.launch(
+                    "gdn_conv_prepare",
+                    tokens,
+                    batch,
+                    1,
+                    &[
                         self.scratch.qkvz.as_arg(),
                         self.tensor(&name("conv1d.weight"))?.as_arg(),
                         states.conv.as_arg(),
                         self.scratch.causal_conv_indices.as_arg(),
                         self.scratch.conv_accepted.as_arg(),
                         self.scratch.query_starts.as_arg(),
-                        snapshot_arg,
-                        conv_out_arg,
+                        states.conv_snapshots.as_arg(),
+                        self.scratch.conv_output.as_arg(),
                         self.scratch.prepared_q.as_arg(),
                         self.scratch.prepared_k.as_arg(),
                         self.scratch.v.as_arg(),
                         self.tensor(&name("A_log"))?.as_arg(),
-                        self.scratch.ba.as_arg(),
+                        self.scratch.a.as_arg(),
+                        self.scratch.b.as_arg(),
                         self.tensor(&name("dt_bias"))?.as_arg(),
                         self.scratch.decay.as_arg(),
                         self.scratch.beta.as_arg(),
@@ -14907,170 +8697,74 @@ impl<'ctx> Layer0Executor<'ctx> {
                         ((self.slots.len() + 1) as i32).into(),
                         (qkvz_w as i64).into(),
                         (conv_dim as i64).into(),
+                    ],
+                )?;
+            }
+            if let Some(gdn_cuda) = &self.gdn_cuda {
+                if self.gdn_delta_replay
+                    && let Some(dr_pool) = &states.delta_replay
+                    && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
+                {
+                    let [slot_ids, base_rows, dst_rows, metadata] = dr_scratch.args()?;
+                    let dr_args = [
+                        self.scratch.decay.as_arg(),
+                        self.scratch.beta.as_arg(),
+                        self.scratch.prepared_q.as_arg(),
+                        self.scratch.prepared_k.as_arg(),
+                        self.scratch.v.as_arg(),
+                        self.scratch.core.as_arg(),
+                        states.recurrent.as_arg(),
+                        states.recurrent.as_arg(),
+                        self.scratch.query_starts.as_arg(),
+                        (batch as i64).into(),
+                        (tokens as i64).into(),
+                        dr_pool.delta_decay.as_arg(),
+                        dr_pool.delta_k.as_arg(),
+                        dr_pool.delta_dv.as_arg(),
+                        slot_ids,
+                        base_rows,
+                        dst_rows,
+                        metadata,
                     ];
-                    if self.decode_slot_stride > MAX_TOKENS {
-                        if gdn_skip_conv_snapshot {
-                            self.timed(
-                                || gdn_cuda::CONV_PREPARE_BA_K8_WINDOW_KERNEL.to_owned(),
-                                || {
-                                    gdn_cuda.launch_conv_prepare_ba_k8_window(
-                                        &self.stream,
-                                        batch,
-                                        &conv_ba_args,
-                                    )
-                                },
-                            )?;
-                        } else {
-                            self.timed(
-                                || gdn_cuda::CONV_PREPARE_BA_K8_KERNEL.to_owned(),
-                                || {
-                                    gdn_cuda.launch_conv_prepare_ba_k8(
-                                        &self.stream,
-                                        batch,
-                                        &conv_ba_args,
-                                    )
-                                },
-                            )?;
-                        }
-                    } else if gdn_skip_conv_snapshot {
-                        self.timed(
-                            || gdn_cuda::CONV_PREPARE_BA_WINDOW_KERNEL.to_owned(),
-                            || {
-                                gdn_cuda.launch_conv_prepare_ba_window(
-                                    &self.stream,
-                                    batch,
-                                    &conv_ba_args,
-                                )
-                            },
-                        )?;
-                    } else {
-                        self.timed(
-                            || gdn_cuda::CONV_PREPARE_BA_KERNEL.to_owned(),
-                            || gdn_cuda.launch_conv_prepare_ba(&self.stream, batch, &conv_ba_args),
-                        )?;
-                    }
+                    self.timed(gdn_cuda::DELTA_REPLAY_K8_KERNEL, || {
+                        gdn_cuda.launch_delta_replay_k8(&self.stream, batch, &dr_args)
+                    })?;
                 } else {
-                    self.launch(
-                        "gdn_conv_prepare",
-                        tokens,
-                        batch,
-                        1,
-                        &[
-                            self.scratch.qkvz.as_arg(),
-                            self.tensor(&name("conv1d.weight"))?.as_arg(),
-                            states.conv.as_arg(),
-                            self.scratch.causal_conv_indices.as_arg(),
-                            self.scratch.conv_accepted.as_arg(),
-                            self.scratch.query_starts.as_arg(),
-                            states.conv_snapshots.as_arg(),
-                            self.scratch.conv_output.as_arg(),
-                            self.scratch.prepared_q.as_arg(),
-                            self.scratch.prepared_k.as_arg(),
-                            self.scratch.v.as_arg(),
-                            self.tensor(&name("A_log"))?.as_arg(),
-                            self.scratch.a.as_arg(),
-                            self.scratch.b.as_arg(),
-                            self.tensor(&name("dt_bias"))?.as_arg(),
-                            self.scratch.decay.as_arg(),
-                            self.scratch.beta.as_arg(),
-                            Q_SCALE.into(),
-                            1.0_f32.into(),
-                            20.0_f32.into(),
-                            (batch as i32).into(),
-                            ((self.slots.len() + 1) as i32).into(),
-                            (qkvz_w as i64).into(),
-                            (conv_dim as i64).into(),
-                        ],
-                    )?;
-                }
-                let prepared_args = [
-                    self.scratch.decay.as_arg(),
-                    self.scratch.beta.as_arg(),
-                    self.scratch.prepared_q.as_arg(),
-                    self.scratch.prepared_k.as_arg(),
-                    self.scratch.v.as_arg(),
-                    self.scratch.core.as_arg(),
-                    states.recurrent.as_arg(),
-                    states.recurrent.as_arg(),
-                    self.scratch.query_starts.as_arg(),
-                    self.scratch.recurrent_indices.as_arg(),
-                    self.scratch.recurrent_accepted.as_arg(),
-                    (batch as i64).into(),
-                    (tokens as i64).into(),
-                ];
-                if let Some(gdn_cuda) = &self.gdn_cuda {
-                    if self.gdn_delta_replay
-                        && let Some(dr_pool) = &states.delta_replay
-                        && let Some(dr_scratch) = &self.gdn_delta_replay_scratch
-                    {
-                        let [slot_ids, base_rows, dst_rows, metadata] = dr_scratch.args()?;
-                        let dr_args = [
-                            self.scratch.decay.as_arg(),
-                            self.scratch.beta.as_arg(),
-                            self.scratch.prepared_q.as_arg(),
-                            self.scratch.prepared_k.as_arg(),
-                            self.scratch.v.as_arg(),
-                            self.scratch.core.as_arg(),
-                            states.recurrent.as_arg(),
-                            states.recurrent.as_arg(),
-                            self.scratch.query_starts.as_arg(),
-                            (batch as i64).into(),
-                            (tokens as i64).into(),
-                            dr_pool.delta_decay.as_arg(),
-                            dr_pool.delta_k.as_arg(),
-                            dr_pool.delta_dv.as_arg(),
-                            slot_ids,
-                            base_rows,
-                            dst_rows,
-                            metadata,
-                        ];
-                        self.timed(
-                            || gdn_cuda::DELTA_REPLAY_K8_KERNEL.to_owned(),
-                            || gdn_cuda.launch_delta_replay_k8(&self.stream, batch, &dr_args),
-                        )?;
+                    let (name, config, function) = if self.decode_slot_stride > MAX_TOKENS {
+                        (
+                            gdn_cuda::RECURRENT_K8_KERNEL,
+                            gdn_cuda.recurrent_k8_config(batch),
+                            gdn_cuda.recurrent_k8_function(),
+                        )
                     } else {
-                        let (name, config, function) = if self.decode_slot_stride > MAX_TOKENS {
-                            (
-                                gdn_cuda::RECURRENT_K8_KERNEL,
-                                gdn_cuda.recurrent_k8_config(batch),
-                                gdn_cuda.recurrent_k8_function(),
-                            )
-                        } else {
-                            (
-                                gdn_cuda::RECURRENT_KERNEL,
-                                gdn_cuda.recurrent_config(batch),
-                                gdn_cuda.recurrent_function(),
-                            )
-                        };
-                        self.timed(
-                            || name.to_owned(),
-                            || Ok(self.stream.launch(function, config, &prepared_args)?),
-                        )?;
-                    }
-                } else {
-                    let recurrent = &self.kernels["gdn_recurrent_prepared"];
-                    let recurrent = if self.gdn_kernels == GdnKernels::FusedBatch {
-                        recurrent
-                            .variants
-                            .iter()
-                            .find(|build| build.name == "batch")
-                            .expect("validated batch build")
-                    } else {
-                        recurrent
+                        (
+                            gdn_cuda::RECURRENT_KERNEL,
+                            gdn_cuda.recurrent_config(batch),
+                            gdn_cuda.recurrent_function(),
+                        )
                     };
-                    self.launch_spec(
-                        "gdn_recurrent_prepared",
-                        recurrent,
-                        tokens,
-                        batch,
-                        1,
-                        &prepared_args,
-                    )?;
+                    self.timed(name, || {
+                        Ok(self.stream.launch(function, config, &prepared_args)?)
+                    })?;
                 }
+            } else {
+                let recurrent = &self.kernels["gdn_recurrent_prepared"];
+                let recurrent = if self.gdn_kernels == GdnKernels::FusedBatch {
+                    recurrent.variant("batch").expect("validated batch build")
+                } else {
+                    recurrent
+                };
+                self.launch_spec(
+                    "gdn_recurrent_prepared",
+                    recurrent,
+                    tokens,
+                    batch,
+                    1,
+                    &prepared_args,
+                )?;
             }
         } else {
-            let prefill = self.step_kind.get().is_prefill();
-            if !prefill {
+            if !is_prefill {
                 let history_kernel = if self.decode_slot_stride > MAX_TOKENS {
                     "gdn_conv_history_k8"
                 } else {
@@ -15091,43 +8785,24 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ],
                 )?;
             }
-            let chunk_prefill = prefill
+            let chunk_prefill = is_prefill
                 && matches!(
                     self.gdn_kernels,
                     GdnKernels::ChunkPrefill | GdnKernels::CudaHybrid
                 );
-            let cuda_prefill = prefill
+            let cuda_prefill = is_prefill
                 && matches!(
                     self.gdn_kernels,
                     GdnKernels::CudaWarp | GdnKernels::CudaChunk
                 );
-            let use_gdn_chunk_v5 = use_gdn_prefill_conv_fused
-                && self.gdn_prefill_chunk_v5
-                && self.gdn_kernels == GdnKernels::CudaChunk
-                && tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE
-                && self
-                    .gdn_chunk_cuda
-                    .as_ref()
-                    .is_some_and(gdn_chunk_cuda::GdnChunkCudaBackend::has_v5);
-            let use_gdn_chunk_v4 = !use_gdn_chunk_v5
-                && use_gdn_prefill_conv_fused
+            let chunked = tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE;
+            let use_gdn_chunk_v5 =
+                chunked && self.gdn_prefill_chunk_v5 && conv_fused.is_some_and(ChunkCuda::has_v5);
+            let use_gdn_chunk_v4 = chunked
+                && !use_gdn_chunk_v5
                 && self.gdn_prefill_chunk_v4
-                && self.gdn_kernels == GdnKernels::CudaChunk
-                && tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE
-                && self
-                    .gdn_chunk_cuda
-                    .as_ref()
-                    .is_some_and(gdn_chunk_cuda::GdnChunkCudaBackend::has_v4);
-            if use_gdn_prefill_conv_fused {
-                let chunk_cuda = self
-                    .gdn_chunk_cuda
-                    .as_ref()
-                    .expect("validated gdn_chunk_cuda backend");
-                let conv_out_arg = if self.scratch.diagnostics {
-                    self.scratch.conv_output.as_arg()
-                } else {
-                    0_u64.into()
-                };
+                && conv_fused.is_some_and(ChunkCuda::has_v4);
+            if let Some(chunk_cuda) = conv_fused {
                 let fused_conv_args = [
                     self.scratch.qkvz.as_arg(),
                     self.tensor(&name("conv1d.weight"))?.as_arg(),
@@ -15135,7 +8810,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.causal_conv_indices.as_arg(),
                     self.scratch.conv_accepted.as_arg(),
                     self.scratch.query_starts.as_arg(),
-                    conv_out_arg,
+                    0_u64.into(),
                     self.scratch.prepared_q.as_arg(),
                     self.scratch.prepared_k.as_arg(),
                     self.scratch.v.as_arg(),
@@ -15152,43 +8827,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                     (qkvz_w as i64).into(),
                     (conv_dim as i64).into(),
                 ];
-                if use_gdn_chunk_v5 {
-                    self.timed(
-                        || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL.to_owned(),
-                        || {
-                            chunk_cuda.launch_conv_prepare_ba_prefill_v5(
-                                &self.stream,
-                                batch,
-                                tokens,
-                                &fused_conv_args,
-                            )
-                        },
-                    )?;
+                let kernel = if use_gdn_chunk_v5 {
+                    gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V5_KERNEL
                 } else if use_gdn_chunk_v4 {
-                    self.timed(
-                        || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V4_KERNEL.to_owned(),
-                        || {
-                            chunk_cuda.launch_conv_prepare_ba_prefill_v4(
-                                &self.stream,
-                                batch,
-                                tokens,
-                                &fused_conv_args,
-                            )
-                        },
-                    )?;
+                    gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_V4_KERNEL
                 } else {
-                    self.timed(
-                        || gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL.to_owned(),
-                        || {
-                            chunk_cuda.launch_conv_prepare_ba_prefill(
-                                &self.stream,
-                                batch,
-                                tokens,
-                                &fused_conv_args,
-                            )
-                        },
-                    )?;
-                }
+                    gdn_chunk_cuda::CONV_PREPARE_BA_PREFILL_KERNEL
+                };
+                self.timed(kernel, || {
+                    chunk_cuda.launch_conv_prepare_ba_prefill(
+                        &self.stream,
+                        kernel,
+                        batch,
+                        tokens,
+                        &fused_conv_args,
+                    )
+                })?;
             } else {
                 let conv_args = [
                     self.scratch.qkvz.as_arg(),
@@ -15226,7 +8880,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                         ],
                     )?;
                 } else {
-                    let conv_build = if prefill {
+                    let conv_build = if is_prefill {
                         self.prefill_spec("causal_conv1d_update")?
                     } else {
                         &self.kernels["causal_conv1d_update"]
@@ -15243,7 +8897,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             if cuda_prefill {
                 let gdn_cuda = self.gdn_cuda.as_ref().expect("validated gdn_cuda backend");
-                if !use_gdn_prefill_conv_fused {
+                if conv_fused.is_none() {
                     let prepare_args = [
                         self.scratch.conv_output.as_arg(),
                         self.scratch.a.as_arg(),
@@ -15261,14 +8915,11 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ];
                     let prep_config = gdn_cuda.prefill_prepare_config(tokens);
                     let prep_fn = gdn_cuda.prefill_prepare_function();
-                    self.timed(
-                        || gdn_cuda::PREFILL_PREPARE_KERNEL.to_owned(),
-                        || Ok(self.stream.launch(prep_fn, prep_config, &prepare_args)?),
-                    )?;
+                    self.timed(gdn_cuda::PREFILL_PREPARE_KERNEL, || {
+                        Ok(self.stream.launch(prep_fn, prep_config, &prepare_args)?)
+                    })?;
                 }
-                if self.gdn_kernels == GdnKernels::CudaChunk
-                    && tokens >= gdn_chunk_cuda::GDN_CHUNK_SIZE
-                {
+                if self.gdn_kernels == GdnKernels::CudaChunk && chunked {
                     let chunk_cuda = self
                         .gdn_chunk_cuda
                         .as_ref()
@@ -15294,139 +8945,93 @@ impl<'ctx> Layer0Executor<'ctx> {
                             .gdn_chunk_p
                             .as_ref()
                             .expect("gdn_chunk_p allocated");
-                        self.timed(
-                            || gdn_chunk_cuda::WY_PREP_V5_KERNEL.to_owned(),
-                            || {
-                                chunk_cuda.launch_wy_prep_v5(
-                                    &self.stream,
-                                    self.scratch.decay.as_arg(),
-                                    self.scratch.beta.as_arg(),
-                                    self.scratch.prepared_q.as_arg(),
-                                    self.scratch.prepared_k.as_arg(),
-                                    self.scratch.v.as_arg(),
-                                    w_buf.as_arg(),
-                                    u_buf.as_arg(),
-                                    g_cum_buf.as_arg(),
-                                    p_buf.as_arg(),
-                                    self.scratch.query_starts.as_arg(),
-                                    self.scratch.recurrent_indices.as_arg(),
-                                    self.scratch.recurrent_accepted.as_arg(),
-                                    batch,
-                                    tokens,
-                                )
-                            },
-                        )?;
-                        self.timed(
-                            || gdn_chunk_cuda::STATE_SCAN_V5_KERNEL.to_owned(),
-                            || {
-                                chunk_cuda.launch_state_scan_v5(
-                                    &self.stream,
-                                    self.scratch.prepared_q.as_arg(),
-                                    self.scratch.prepared_k.as_arg(),
-                                    w_buf.as_arg(),
-                                    u_buf.as_arg(),
-                                    g_cum_buf.as_arg(),
-                                    p_buf.as_arg(),
-                                    self.scratch.core.as_arg(),
-                                    states.recurrent.as_arg(),
-                                    states.recurrent.as_arg(),
-                                    self.scratch.query_starts.as_arg(),
-                                    self.scratch.recurrent_indices.as_arg(),
-                                    self.scratch.recurrent_accepted.as_arg(),
-                                    batch,
-                                    tokens,
-                                )
-                            },
-                        )?;
+                        self.timed(gdn_chunk_cuda::WY_PREP_V5_KERNEL, || {
+                            chunk_cuda.launch_wy_prep_v5(
+                                &self.stream,
+                                self.scratch.decay.as_arg(),
+                                self.scratch.beta.as_arg(),
+                                self.scratch.prepared_q.as_arg(),
+                                self.scratch.prepared_k.as_arg(),
+                                self.scratch.v.as_arg(),
+                                w_buf.as_arg(),
+                                u_buf.as_arg(),
+                                g_cum_buf.as_arg(),
+                                p_buf.as_arg(),
+                                self.scratch.query_starts.as_arg(),
+                                self.scratch.recurrent_indices.as_arg(),
+                                self.scratch.recurrent_accepted.as_arg(),
+                                batch,
+                                tokens,
+                            )
+                        })?;
+                        self.timed(gdn_chunk_cuda::STATE_SCAN_V5_KERNEL, || {
+                            chunk_cuda.launch_state_scan_v5(
+                                &self.stream,
+                                self.scratch.prepared_q.as_arg(),
+                                self.scratch.prepared_k.as_arg(),
+                                w_buf.as_arg(),
+                                u_buf.as_arg(),
+                                g_cum_buf.as_arg(),
+                                p_buf.as_arg(),
+                                self.scratch.core.as_arg(),
+                                states.recurrent.as_arg(),
+                                states.recurrent.as_arg(),
+                                self.scratch.query_starts.as_arg(),
+                                self.scratch.recurrent_indices.as_arg(),
+                                self.scratch.recurrent_accepted.as_arg(),
+                                batch,
+                                tokens,
+                            )
+                        })?;
                     } else {
-                        self.timed(
-                            || gdn_chunk_cuda::WY_PREP_KERNEL.to_owned(),
-                            || {
-                                chunk_cuda.launch_wy_prep(
-                                    &self.stream,
-                                    self.scratch.decay.as_arg(),
-                                    self.scratch.beta.as_arg(),
-                                    self.scratch.prepared_k.as_arg(),
-                                    self.scratch.v.as_arg(),
-                                    w_buf.as_arg(),
-                                    u_buf.as_arg(),
-                                    g_cum_buf.as_arg(),
-                                    self.scratch.query_starts.as_arg(),
-                                    self.scratch.recurrent_indices.as_arg(),
-                                    self.scratch.recurrent_accepted.as_arg(),
-                                    batch,
-                                    tokens,
-                                )
-                            },
-                        )?;
-                        if use_gdn_chunk_v4 {
-                            self.timed(
-                                || gdn_chunk_cuda::STATE_SCAN_V4_KERNEL.to_owned(),
-                                || {
-                                    chunk_cuda.launch_state_scan_v4(
-                                        &self.stream,
-                                        self.scratch.prepared_q.as_arg(),
-                                        self.scratch.prepared_k.as_arg(),
-                                        w_buf.as_arg(),
-                                        u_buf.as_arg(),
-                                        g_cum_buf.as_arg(),
-                                        self.scratch.core.as_arg(),
-                                        states.recurrent.as_arg(),
-                                        states.recurrent.as_arg(),
-                                        self.scratch.query_starts.as_arg(),
-                                        self.scratch.recurrent_indices.as_arg(),
-                                        self.scratch.recurrent_accepted.as_arg(),
-                                        batch,
-                                        tokens,
-                                    )
-                                },
-                            )?;
+                        self.timed(gdn_chunk_cuda::WY_PREP_KERNEL, || {
+                            chunk_cuda.launch_wy_prep(
+                                &self.stream,
+                                self.scratch.decay.as_arg(),
+                                self.scratch.beta.as_arg(),
+                                self.scratch.prepared_k.as_arg(),
+                                self.scratch.v.as_arg(),
+                                w_buf.as_arg(),
+                                u_buf.as_arg(),
+                                g_cum_buf.as_arg(),
+                                self.scratch.query_starts.as_arg(),
+                                self.scratch.recurrent_indices.as_arg(),
+                                self.scratch.recurrent_accepted.as_arg(),
+                                batch,
+                                tokens,
+                            )
+                        })?;
+                        let kernel = if use_gdn_chunk_v4 {
+                            gdn_chunk_cuda::STATE_SCAN_V4_KERNEL
                         } else {
-                            self.timed(
-                                || gdn_chunk_cuda::STATE_SCAN_KERNEL.to_owned(),
-                                || {
-                                    chunk_cuda.launch_state_scan(
-                                        &self.stream,
-                                        self.scratch.prepared_q.as_arg(),
-                                        self.scratch.prepared_k.as_arg(),
-                                        w_buf.as_arg(),
-                                        u_buf.as_arg(),
-                                        g_cum_buf.as_arg(),
-                                        self.scratch.core.as_arg(),
-                                        states.recurrent.as_arg(),
-                                        states.recurrent.as_arg(),
-                                        self.scratch.query_starts.as_arg(),
-                                        self.scratch.recurrent_indices.as_arg(),
-                                        self.scratch.recurrent_accepted.as_arg(),
-                                        batch,
-                                        tokens,
-                                    )
-                                },
-                            )?;
-                        }
+                            gdn_chunk_cuda::STATE_SCAN_KERNEL
+                        };
+                        self.timed(kernel, || {
+                            chunk_cuda.launch_state_scan(
+                                &self.stream,
+                                kernel,
+                                self.scratch.prepared_q.as_arg(),
+                                self.scratch.prepared_k.as_arg(),
+                                w_buf.as_arg(),
+                                u_buf.as_arg(),
+                                g_cum_buf.as_arg(),
+                                self.scratch.core.as_arg(),
+                                states.recurrent.as_arg(),
+                                states.recurrent.as_arg(),
+                                self.scratch.query_starts.as_arg(),
+                                self.scratch.recurrent_indices.as_arg(),
+                                self.scratch.recurrent_accepted.as_arg(),
+                                batch,
+                                tokens,
+                            )
+                        })?;
                     }
                 } else {
-                    let prefill_args = [
-                        self.scratch.decay.as_arg(),
-                        self.scratch.beta.as_arg(),
-                        self.scratch.prepared_q.as_arg(),
-                        self.scratch.prepared_k.as_arg(),
-                        self.scratch.v.as_arg(),
-                        self.scratch.core.as_arg(),
-                        states.recurrent.as_arg(),
-                        states.recurrent.as_arg(),
-                        self.scratch.query_starts.as_arg(),
-                        self.scratch.recurrent_indices.as_arg(),
-                        self.scratch.recurrent_accepted.as_arg(),
-                        (batch as i64).into(),
-                        (tokens as i64).into(),
-                    ];
                     let rec_config = gdn_cuda.prefill_config(batch);
                     let rec_fn = gdn_cuda.prefill_function();
-                    self.timed(
-                        || gdn_cuda::PREFILL_KERNEL.to_owned(),
-                        || Ok(self.stream.launch(rec_fn, rec_config, &prefill_args)?),
-                    )?;
+                    self.timed(gdn_cuda::PREFILL_KERNEL, || {
+                        Ok(self.stream.launch(rec_fn, rec_config, &prepared_args)?)
+                    })?;
                 }
             } else {
                 self.launch(
@@ -15464,7 +9069,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 if chunk_prefill {
                     self.launch("gdn_chunk_prefill", tokens, batch, 1, &recurrent_args)?;
                 } else {
-                    let recurrent_build = if prefill {
+                    let recurrent_build = if is_prefill {
                         self.prefill_spec("fused_sigmoid_gating_delta_rule_update")?
                     } else {
                         &self.kernels["fused_sigmoid_gating_delta_rule_update"]
@@ -15481,45 +9086,32 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
         }
         let use_cuda_norm = self.gdn_decode_fast || (is_prefill && self.gdn_prefill_norm_cuda);
+        let norm_args = [
+            self.scratch.core.as_arg(),
+            self.scratch.qkvz.as_arg_at(conv_dim)?,
+            self.tensor(&name("norm.weight"))?.as_arg(),
+            self.scratch.gated.as_arg(),
+            RMS_EPS.into(),
+            (tokens as i32).into(),
+            (qkvz_w as i32).into(),
+        ];
         if let Some(gdn_cuda) = self
             .gdn_cuda
             .as_ref()
             .filter(|g| use_cuda_norm && g.has_gated_rms_norm())
         {
-            let norm_args = [
-                self.scratch.core.as_arg(),
-                self.scratch.qkvz.as_arg_at(conv_dim)?,
-                self.tensor(&name("norm.weight"))?.as_arg(),
-                self.scratch.gated.as_arg(),
-                RMS_EPS.into(),
-                (tokens as i32).into(),
-                (qkvz_w as i32).into(),
-            ];
             if tokens >= 32 && gdn_cuda.has_gated_rms_norm_v2() {
-                self.timed(
-                    || gdn_cuda::GATED_RMS_NORM_V2_KERNEL.to_owned(),
-                    || gdn_cuda.launch_gated_rms_norm_v2(&self.stream, tokens, &norm_args),
-                )?;
+                self.timed(gdn_cuda::GATED_RMS_NORM_V2_KERNEL, || {
+                    gdn_cuda.launch_gated_rms_norm_v2(&self.stream, tokens, &norm_args)
+                })?;
             } else {
-                self.timed(
-                    || gdn_cuda::GATED_RMS_NORM_KERNEL.to_owned(),
-                    || gdn_cuda.launch_gated_rms_norm(&self.stream, tokens, &norm_args),
-                )?;
+                self.timed(gdn_cuda::GATED_RMS_NORM_KERNEL, || {
+                    gdn_cuda.launch_gated_rms_norm(&self.stream, tokens, &norm_args)
+                })?;
             }
         } else {
-            self.launch(
-                "gdn_gated_rms_norm",
-                tokens,
-                batch,
-                1,
-                &[
-                    self.scratch.core.as_arg(),
-                    self.scratch.qkvz.as_arg_at(conv_dim)?,
-                    self.tensor(&name("norm.weight"))?.as_arg(),
-                    self.scratch.gated.as_arg(),
-                    RMS_EPS.into(),
-                ],
-            )?;
+            // This build takes no row count and has the qkvz stride built in.
+            self.launch("gdn_gated_rms_norm", tokens, batch, 1, &norm_args[..5])?;
         }
         self.set_timing_section(perf::TimingSection::GdnProjection);
         self.gemm(
@@ -15535,24 +9127,12 @@ impl<'ctx> Layer0Executor<'ctx> {
 
     /// The QSA attention section (docs/kernels-qsa.md): `attn_input` in, o_proj output in
     /// `gdn_output` (the token-mixer output buffer every layer kind shares).
-    #[cfg(test)]
     fn launch_qsa(
         &self,
         position: usize,
         layer: u32,
         staged: StagedStep,
         batch: u32,
-    ) -> Result<(), ExecutorError> {
-        self.launch_qsa_with_cache_only(position, layer, staged, batch, false)
-    }
-
-    fn launch_qsa_with_cache_only(
-        &self,
-        position: usize,
-        layer: u32,
-        staged: StagedStep,
-        batch: u32,
-        cache_only: bool,
     ) -> Result<(), ExecutorError> {
         let tokens = staged.tokens;
         self.set_timing_section(perf::TimingSection::QsaAttention);
@@ -15576,7 +9156,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             scratch.selector(self.step_kind.get())
         };
-        let mut ops = qsa::attention_ops_with_spec(
+        let mut ops = qsa::attention_ops(
             &step,
             self.qsa_decode_fast || self.qsa_scores_cuda_decode,
             self.qsa_coarse_graph_buckets,
@@ -15601,26 +9181,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         });
         let mut hist_ready = false;
         while let Some(op) = ops.next() {
-            let qsa::Op::Launch {
+            let &qsa::Op {
                 kernel,
                 m,
                 b,
                 n,
-                args,
-            } = op
-            else {
-                unreachable!("the attention section has no copies");
-            };
+                ref args,
+            } = &op;
             if self.qsa_prep_fused_cuda {
                 match kernel {
                     "qsa_qk_norm_rope_cache" => {
                         let pack = self.qsa_cuda.as_ref().expect("fused QSA prep pack");
                         let caches = self.states[position].qsa().expect("a QSA layer");
-                        let ring_mode = qsa::RingMode::for_step(
-                            step.prefill,
-                            staged.qsa_extended_ring,
-                            staged.qsa_skip_ring_write,
-                        );
+                        let ring_mode =
+                            qsa::RingMode::for_step(step.prefill, staged.qsa_extended_ring);
                         let norm = |name: &str| {
                             self.tensor(&format!("layers.{layer}.self_attn.{name}.weight"))
                         };
@@ -15656,13 +9230,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                             RMS_EPS.into(),
                             (ring_mode as i32).into(),
                         ];
-                        self.timed(
-                            || qsa_cuda::PREP_KERNEL.to_owned(),
-                            || pack.launch_prep(&self.stream, m, &prep_args),
-                        )?;
-                        if cache_only {
-                            break;
-                        }
+                        self.timed(qsa_cuda::PREP_KERNEL, || {
+                            pack.launch(&self.stream, qsa_cuda::PREP_KERNEL, m, 1, &prep_args)
+                        })?;
                         continue;
                     }
                     "qsa_index_prep" | "qsa_index_ring_write" => continue,
@@ -15684,43 +9254,20 @@ impl<'ctx> Layer0Executor<'ctx> {
             if kernel == "qsa_qk_norm_rope_cache"
                 && qsa_prep_overlap_active
                 && (!staged.qsa_extended_ring || self.fast_commit)
-                && !staged.qsa_skip_ring_write
                 && !self.kernel_timing
                 && !self.record_kernel_timing.get()
                 && let Some(aux) = self.moe_aux.as_ref()
-                && matches!(
-                    ops.peek(),
-                    Some(qsa::Op::Launch {
-                        kernel: "qsa_index_prep",
-                        ..
-                    })
-                )
+                && let Some(prep) = ops.next_if(|next| next.kernel == "qsa_index_prep")
             {
-                let Some(qsa::Op::Launch {
-                    kernel: prep_kernel,
-                    m: prep_m,
-                    b: prep_b,
-                    n: prep_n,
-                    args: prep_args,
-                }) = ops.next()
-                else {
-                    unreachable!("peeked qsa_index_prep");
-                };
                 self.launch_qsa_prep_overlap_for(
                     position,
                     layer,
                     aux,
-                    (kernel, m, b, n, &args),
-                    (prep_kernel, prep_m, prep_b, prep_n, &prep_args),
+                    &op,
+                    &prep,
                     staged.qsa_extended_ring,
                     step.prefill,
                 )?;
-                continue;
-            }
-            if !step.prefill
-                && staged.qsa_reuse_selection
-                && matches!(kernel, "qsa_index_scores" | "qsa_select")
-            {
                 continue;
             }
             if kernel == "qsa_select"
@@ -15758,24 +9305,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                         split_scratch.cand_idx.as_arg(),
                         caches.selection.as_arg(),
                     ];
+                    let launch = |kernel, arguments: &[KernelArg<'ctx, '_>]| {
+                        self.timed(kernel, || {
+                            qsa_cuda.launch(&self.stream, kernel, m, splits, arguments)
+                        })
+                    };
                     if !hist_ready {
-                        self.timed(
-                            || qsa_cuda::SELECT_SPLIT_HIST_KERNEL.to_owned(),
-                            || qsa_cuda.launch_split_hist(&self.stream, m, splits, &hist_args),
-                        )?;
+                        launch(qsa_cuda::SELECT_SPLIT_HIST_KERNEL, &hist_args)?;
                     }
-                    self.timed(
-                        || qsa_cuda::SELECT_SPLIT_THRESH_KERNEL.to_owned(),
-                        || qsa_cuda.launch_split_thresh(&self.stream, m, &thresh_args),
-                    )?;
-                    self.timed(
-                        || qsa_cuda::SELECT_SPLIT_COMPACT_KERNEL.to_owned(),
-                        || qsa_cuda.launch_split_compact(&self.stream, m, splits, &compact_args),
-                    )?;
-                    self.timed(
-                        || qsa_cuda::SELECT_SPLIT_FINALIZE_KERNEL.to_owned(),
-                        || qsa_cuda.launch_split_finalize(&self.stream, m, &finalize_args),
-                    )?;
+                    launch(qsa_cuda::SELECT_SPLIT_THRESH_KERNEL, &thresh_args)?;
+                    launch(qsa_cuda::SELECT_SPLIT_COMPACT_KERNEL, &compact_args)?;
+                    launch(qsa_cuda::SELECT_SPLIT_FINALIZE_KERNEL, &finalize_args)?;
                 } else {
                     let cuda_args = [
                         caches.scores.as_arg(),
@@ -15783,14 +9323,9 @@ impl<'ctx> Layer0Executor<'ctx> {
                         scratch.positions.as_arg(),
                         caches.selection.as_arg(),
                     ];
-                    self.timed(
-                        || qsa_cuda::SELECT_KERNEL.to_owned(),
-                        || {
-                            self.stream
-                                .launch(qsa_cuda.function(), qsa_cuda.config(m), &cuda_args)
-                                .map_err(ExecutorError::from)
-                        },
-                    )?;
+                    self.timed(qsa_cuda::SELECT_KERNEL, || {
+                        qsa_cuda.launch(&self.stream, qsa_cuda::SELECT_KERNEL, m, 1, &cuda_args)
+                    })?;
                 }
                 continue;
             }
@@ -15827,18 +9362,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     let max_visible = qsa::visible_blocks(step.max_position);
                     let kernel_name =
                         scores_cuda.prefill_kernel_name(m, self.qsa_scores_prefill_m32);
-                    self.timed(
-                        || kernel_name.to_owned(),
-                        || {
-                            scores_cuda.launch_scores_prefill(
-                                &self.stream,
-                                m,
-                                max_visible,
-                                self.qsa_scores_prefill_m32,
-                                &cuda_args[..10],
-                            )
-                        },
-                    )?;
+                    self.timed(kernel_name, || {
+                        scores_cuda.launch(
+                            &self.stream,
+                            kernel_name,
+                            m,
+                            max_visible,
+                            &cuda_args[..10],
+                        )
+                    })?;
                 } else {
                     let name = scores_cuda.decode_name(m, hist.is_some());
                     let args = if hist.is_some() {
@@ -15846,10 +9378,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     } else {
                         &cuda_args[..10]
                     };
-                    self.timed(
-                        || name.to_owned(),
-                        || scores_cuda.launch(&self.stream, name, m, n, args),
-                    )?;
+                    self.timed(name, || scores_cuda.launch(&self.stream, name, m, n, args))?;
                     hist_ready = hist.is_some();
                 }
                 continue;
@@ -15887,29 +9416,24 @@ impl<'ctx> Layer0Executor<'ctx> {
                         direct_pages.into(),
                     ];
                     if splits == 1 {
-                        self.timed(
-                            || qsa_prefill_cuda::DIRECT_KERNEL.to_owned(),
-                            || prefill_cuda.launch_direct(&self.stream, m, &cuda_args),
-                        )?;
+                        self.timed(qsa_prefill_cuda::DIRECT_KERNEL, || {
+                            prefill_cuda.launch_direct(&self.stream, m, &cuda_args)
+                        })?;
                     } else {
-                        self.timed(
-                            || qsa_prefill_cuda::SPLIT_KERNEL.to_owned(),
-                            || prefill_cuda.launch_split(&self.stream, m, splits, &cuda_args),
-                        )?;
-                        self.timed(
-                            || qsa_prefill_cuda::MERGE_KERNEL.to_owned(),
-                            || {
-                                prefill_cuda.launch_merge(
-                                    &self.stream,
-                                    m,
-                                    &scratch.partial_out,
-                                    &scratch.partial_lse,
-                                    &scratch.qkv,
-                                    &caches.gated,
-                                    splits,
-                                )
-                            },
-                        )?;
+                        self.timed(qsa_prefill_cuda::SPLIT_KERNEL, || {
+                            prefill_cuda.launch_split(&self.stream, m, splits, &cuda_args)
+                        })?;
+                        self.timed(qsa_prefill_cuda::MERGE_KERNEL, || {
+                            prefill_cuda.launch_merge(
+                                &self.stream,
+                                m,
+                                &scratch.partial_out,
+                                &scratch.partial_lse,
+                                &scratch.qkv,
+                                &caches.gated,
+                                splits,
+                            )
+                        })?;
                     }
                     continue;
                 }
@@ -15930,8 +9454,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                     unreachable!("bf16_gemm operands");
                 };
                 let (QsaOperand::Bf16(input), QsaOperand::Bf16(output)) = (
-                    self.qsa_operand(position, *input)?,
-                    self.qsa_operand(position, *output)?,
+                    self.qsa_operand(position, *input),
+                    self.qsa_operand(position, *output),
                 ) else {
                     unreachable!("BF16 GEMM buffers");
                 };
@@ -15945,7 +9469,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 )?;
                 continue;
             }
-            let values = self.resolve_qsa_operands(position, layer, &args)?;
+            let values = self.resolve_qsa_operands(position, layer, args)?;
             let trial = match kernel {
                 "qsa_index_scores"
                     if step.prefill && m >= qsa::FULL80_ROWS && m.is_multiple_of(4) && b == 1 =>
@@ -15983,19 +9507,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             {
                 self.launch_spec(name, build, m, b, n, &values)?;
                 if report.replace(false) {
-                    let role = if self.mtp_head { "drafter" } else { "target" };
                     eprintln!(
-                        "qsa-full80: {role} device={} layer={layer} enqueued kernel={name} cubin={} rows={m} requests={b} visible_blocks={}",
+                        "qsa-full80: target device={} layer={layer} enqueued kernel={name} cubin={} rows={m} requests={b} visible_blocks={}",
                         self.context.device_info().ordinal,
                         build.cubin,
                         qsa::visible_blocks(step.max_position),
                     );
                 }
-            } else if kernel == "qsa_index_prep"
-                && (step.prefill || staged.qsa_extended_ring || staged.qsa_skip_ring_write)
-            {
+            } else if kernel == "qsa_index_prep" && (step.prefill || staged.qsa_extended_ring) {
                 self.launch_spec(kernel, self.prefill_spec(kernel)?, m, b, n, &values)?;
-                if !step.prefill && staged.qsa_extended_ring && !staged.qsa_skip_ring_write {
+                if !step.prefill && staged.qsa_extended_ring {
                     let caches = self.states[position].qsa().expect("a QSA layer");
                     let ring_snapshots = caches
                         .ring_snapshots
@@ -16018,24 +9539,16 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 self.launch(kernel, m, b, n, &values)?;
             }
-            if cache_only && kernel == "qsa_index_ring_write" {
-                break;
-            }
         }
-        if !cache_only && self.dflash2_qsa_sidecar_taps_enabled() {
+        if self.dflash2_qsa_sidecar_taps_enabled() {
             let caches = self.states[position].qsa().expect("a QSA layer");
-            let compact_prompt = matches!(
-                self.step_kind.get(),
-                StepKind::GenerationPrefill | StepKind::GenerationPrompt
-            );
-            self.capture_dflash2_qsa_selection(layer, &caches.selection, tokens, compact_prompt)?;
+            self.capture_dflash2_qsa_selection(layer, &caches.selection, tokens)?;
         }
         if let qsa::Selector::Parallel { leaves } = selector
             && scratch.report_parallel.replace(false)
         {
-            let role = if self.mtp_head { "drafter" } else { "target" };
             eprintln!(
-                "qsa-parallel: {role} layer {layer} dispatched rows={tokens}, visible_blocks={}, leaves={leaves}, selector_launches_per_layer={}",
+                "qsa-parallel: target layer {layer} dispatched rows={tokens}, visible_blocks={}, leaves={leaves}, selector_launches_per_layer={}",
                 qsa::visible_blocks(scratch.max_position),
                 leaves.ilog2() + 1,
             );
@@ -16105,16 +9618,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         )
     }
 
-    fn qsa_operand(
-        &self,
-        position: usize,
-        buffer: qsa::Buffer,
-    ) -> Result<QsaOperand<'_, 'ctx>, ExecutorError> {
+    fn qsa_operand(&self, position: usize, buffer: qsa::Buffer) -> QsaOperand<'_, 'ctx> {
         use QsaOperand::{Bf16, F32, I32};
         use qsa::Buffer as B;
         let scratch = self.qsa.as_ref().expect("QSA scratch");
         let caches = self.states[position].qsa().expect("a QSA layer");
-        Ok(match buffer {
+        match buffer {
             B::AttnInput => Bf16(&self.scratch.attn_input),
             B::AttnOutput => Bf16(&self.scratch.gdn_output),
             B::Qkv => Bf16(&scratch.qkv),
@@ -16136,121 +9645,21 @@ impl<'ctx> Layer0Executor<'ctx> {
             B::PageTable => I32(&scratch.page_table),
             B::TokenRequest => I32(&self.scratch.token_request),
             B::QueryStart => I32(&self.scratch.query_starts),
-            other @ (B::Inputs
-            | B::EntryBlock
-            | B::EntryInjection
-            | B::HasEntry
-            | B::Ones
-            | B::StreamsA
-            | B::StreamsB
-            | B::Normed
-            | B::DownProjection
-            | B::Lowrank
-            | B::Gates
-            | B::MlpInput
-            | B::AttnInjection
-            | B::MlpInjection
-            | B::RouterLogits
-            | B::RouterIds
-            | B::RouterWeights
-            | B::ExpertAct
-            | B::ExpertPartial
-            | B::SharedGateUp
-            | B::SharedHidden
-            | B::SharedOutput
-            | B::SharedGate
-            | B::PendingBlock) => {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "QSA attention does not use {other:?}"
-                )));
-            }
-        })
+        }
     }
 
-    fn launch_moe(
-        &self,
-        position: usize,
-        layer: u32,
-        batch: u32,
-        input: &DeviceBuffer<'ctx, u16>,
-    ) -> Result<(), ExecutorError> {
-        if self.moe_zero_copy_overlap {
-            return self.launch_moe_zero_copy_overlap(position, layer, batch, input);
-        }
-        self.set_timing_section(perf::TimingSection::Router);
-        let router_logits = &self.scratch.router_logits[position];
-        let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
-        // Unit RRR: one fused GEMM computes the router, shared gate_up
-        // and shared gate rows together (all read `input`); the split
-        // copies land in the same buffers the three GEMMs wrote.
-        let fused_mlp = self.fused_mlp_active(batch);
-        if fused_mlp {
-            self.launch_fused_mlp(position, layer, batch, input)?;
-        } else {
-            self.gemm(
-                input,
-                &name("gate.weight"),
-                router_logits,
-                batch,
-                self.model.experts as u32,
-                self.model.hidden_size as u32,
-            )?;
-        }
-        self.launch(
-            "router_top10",
-            batch,
-            batch,
-            1,
-            &[
-                self.perf_router_logits
-                    .get(position)
-                    .unwrap_or(router_logits)
-                    .as_arg(),
-                self.scratch.router_ids.as_arg(),
-                self.scratch.router_weights.as_arg(),
-            ],
-        )?;
-        if self.perf_routing_probe {
-            let top_k = self.model.top_k;
-            self.stream.copy_device_range(
-                &self.scratch.router_ids,
-                0,
-                &self.scratch.router_ids_history,
-                position * self.max_flat_rows * top_k,
-                batch as usize * top_k,
-            )?;
-        }
-        self.set_timing_section(perf::TimingSection::Moe);
-        self.launch_routed_experts(layer, batch, input, false)?;
-        self.launch_shared_expert(layer, batch, input, fused_mlp)?;
-        if !fused_mlp {
-            self.gemm(
-                input,
-                &name("shared_expert_gate.weight"),
-                &self.scratch.shared_gate,
-                batch,
-                1,
-                self.model.hidden_size as u32,
-            )?;
-        }
-        self.launch(
-            "moe_reduce_shared_gate",
-            batch,
-            batch,
-            1,
-            &[
-                self.scratch.expert_partial.as_arg(),
-                self.scratch.shared_output.as_arg(),
-                self.scratch.shared_gate.as_arg(),
-                self.scratch.pending_block.as_arg(),
-            ],
-        )?;
-        Ok(())
+    /// The `router_cuda` kernels, with `--moe-zero-copy-overlap`.
+    fn zero_copy_kernels(&self) -> Option<&router_cuda::RouterCudaBackend<'ctx>> {
+        self.router_cuda
+            .as_ref()
+            .filter(|_| self.moe_zero_copy_overlap)
     }
 
+    /// Router, routed experts and shared expert, reduced into `pending_block`.
+    ///
     /// Unit P6b (`--moe-zero-copy-overlap`):
     /// - Eliminates the 3 `cuMemcpy2DAsync` split copies after `small_gemm_fused` by
-    ///   reading directly from `small_gemm_fused` with stride `FUSED_MLP_N` in
+    ///   reading directly from `small_gemm_fused` with stride `fused_mlp_n` in
     ///   `router_top10_cuda`, `silu_and_mul_strided_bf16`, and
     ///   `moe_reduce_shared_gate_strided_bf16`.
     /// - Uses the 1-warp SM80 CUDA `router_top10_cuda` kernel when `router_cuda` is loaded.
@@ -16258,32 +9667,21 @@ impl<'ctx> Layer0Executor<'ctx> {
     ///   scratch-buffer aliasing) so the shared expert runs concurrently with routed MoE
     ///   (including inside CUDA graph capture), always joining before `moe_reduce_shared_gate`
     ///   and even on error.
-    fn launch_moe_zero_copy_overlap(
+    fn launch_moe(
         &self,
         position: usize,
         layer: u32,
         batch: u32,
         input: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), ExecutorError> {
+        // Unit RRR: one fused GEMM computes the router, shared gate_up
+        // and shared gate rows together (all read `input`); the split
+        // copies land in the same buffers the three GEMMs wrote.
         let fused_mlp = self.fused_mlp_active(batch);
-        let use_router_cuda = self.router_cuda.is_some();
         if fused_mlp {
             self.set_timing_section(perf::TimingSection::Router);
-            if use_router_cuda {
+            if self.zero_copy_kernels().is_some() {
                 self.launch_fused_mlp_gemm(layer, batch, input)?;
-                if self.scratch.diagnostics || !self.step_kind.get().is_generation() {
-                    let experts = self.model.experts;
-                    self.stream.copy_device_strided(
-                        &self.scratch.small_gemm_fused,
-                        0,
-                        self.model.fused_mlp_n(),
-                        &self.scratch.router_logits[position],
-                        0,
-                        experts,
-                        experts,
-                        batch as usize,
-                    )?;
-                }
             } else {
                 self.launch_fused_mlp(position, layer, batch, input)?;
             }
@@ -16293,10 +9691,11 @@ impl<'ctx> Layer0Executor<'ctx> {
         // concurrent stream fork in that mode to guarantee zero scratch aliasing.
         // Offloaded MoE layers synchronize `self.stream` for router_ids DtoH readback and
         // staging H2D copies, so skip the concurrent `moe_aux` stream fork on those layers.
-        let overlap_aux = self
-            .moe_aux
-            .as_ref()
-            .filter(|_| self.small_gemm != SmallGemm::Triton && !self.is_moe_offloaded(layer));
+        let overlap_aux = self.moe_aux.as_ref().filter(|_| {
+            self.moe_zero_copy_overlap
+                && self.small_gemm != SmallGemm::Triton
+                && !self.is_moe_offloaded(layer)
+        });
 
         if let Some(aux) = overlap_aux {
             self.stream.record_sync_event(&aux.fork_event)?;
@@ -16311,7 +9710,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 fused_mlp,
             );
             let routed_result = if shared_result.is_ok() {
-                self.launch_routed_moe_p6b(position, layer, batch, input, fused_mlp)
+                self.launch_routed_moe(position, layer, batch, input, fused_mlp)
             } else {
                 Ok(())
             };
@@ -16322,7 +9721,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             routed_result?;
             join_result?;
         } else {
-            self.launch_routed_moe_p6b(position, layer, batch, input, fused_mlp)?;
+            self.launch_routed_moe(position, layer, batch, input, fused_mlp)?;
             self.set_timing_section(perf::TimingSection::Moe);
             self.launch_shared_and_gate_on(
                 &self.stream,
@@ -16335,60 +9734,8 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
 
         self.set_timing_section(perf::TimingSection::Moe);
-        if let Some(rc) = &self.router_cuda {
-            let slices = fused_mlp_slices_for(self.model);
-            let (shared_gate_arg, shared_gate_stride) = if fused_mlp {
-                (
-                    self.scratch.small_gemm_fused.as_arg_at(slices[2].offset)?,
-                    self.model.fused_mlp_n() as u32,
-                )
-            } else {
-                (self.scratch.shared_gate.as_arg(), 1)
-            };
-            if (self.qwen_moe_reduce_v2_all_m
-                || (self.qwen_router_align_v2
-                    && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)))
-                && !self.qwen_moe_silu_reduce_v2
-                && rc.has_moe_reduce_shared_gate_v2()
-            {
-                self.timed(
-                    || router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL.to_owned(),
-                    || {
-                        rc.launch_moe_reduce_shared_gate_strided_v2(
-                            &self.stream,
-                            &self.scratch.expert_partial,
-                            &self.scratch.shared_output,
-                            shared_gate_arg,
-                            &self.scratch.pending_block,
-                            shared_gate_stride,
-                            batch,
-                        )
-                    },
-                )?;
-            } else {
-                let kernel = if self.qwen_moe_silu_reduce_v2 {
-                    router_cuda::MOE_REDUCE_SHARED_GATE_V4_KERNEL
-                } else {
-                    router_cuda::MOE_REDUCE_SHARED_GATE_KERNEL
-                };
-                self.timed(
-                    || kernel.to_owned(),
-                    || {
-                        rc.launch_moe_reduce_shared_gate_strided(
-                            &self.stream,
-                            kernel,
-                            &self.scratch.expert_partial,
-                            &self.scratch.shared_output,
-                            shared_gate_arg,
-                            &self.scratch.pending_block,
-                            shared_gate_stride,
-                            batch,
-                        )
-                    },
-                )?;
-            }
-        } else {
-            self.launch(
+        let Some(rc) = self.zero_copy_kernels() else {
+            return self.launch(
                 "moe_reduce_shared_gate",
                 batch,
                 batch,
@@ -16399,12 +9746,44 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.shared_gate.as_arg(),
                     self.scratch.pending_block.as_arg(),
                 ],
-            )?;
-        }
-        Ok(())
+            );
+        };
+        let slices = fused_mlp_slices_for(self.model);
+        let (shared_gate_arg, shared_gate_stride) = if fused_mlp {
+            (
+                self.scratch.small_gemm_fused.as_arg_at(slices[2].offset)?,
+                self.model.fused_mlp_n() as u32,
+            )
+        } else {
+            (self.scratch.shared_gate.as_arg(), 1)
+        };
+        let kernel = if self.qwen_moe_silu_reduce_v2 {
+            router_cuda::MOE_REDUCE_SHARED_GATE_V4_KERNEL
+        } else if (self.qwen_moe_reduce_v2_all_m
+            || (self.qwen_router_align_v2
+                && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)))
+            && rc.has_moe_reduce_shared_gate_v2()
+        {
+            router_cuda::MOE_REDUCE_SHARED_GATE_V2_KERNEL
+        } else {
+            router_cuda::MOE_REDUCE_SHARED_GATE_KERNEL
+        };
+        self.timed(kernel, || {
+            rc.launch_moe_reduce_shared_gate_strided(
+                &self.stream,
+                kernel,
+                &self.scratch.expert_partial,
+                &self.scratch.shared_output,
+                shared_gate_arg,
+                &self.scratch.pending_block,
+                shared_gate_stride,
+                batch,
+            )
+        })
     }
 
-    fn launch_routed_moe_p6b(
+    /// Router, expert alignment and routed experts.
+    fn launch_routed_moe(
         &self,
         position: usize,
         layer: u32,
@@ -16414,168 +9793,113 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         self.set_timing_section(perf::TimingSection::Router);
         let router_logits = &self.scratch.router_logits[position];
-        let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
         let experts_u32 = self.model.experts as u32;
         if !fused_mlp {
             self.gemm(
                 input,
-                &name("gate.weight"),
+                &format!("layers.{layer}.mlp.gate.weight"),
                 router_logits,
                 batch,
                 experts_u32,
                 self.model.hidden_size as u32,
             )?;
         }
-        let block_size = self.qwen_moe_block_size.select_for_batch(batch);
-        let mut already_aligned = false;
-        if let Some(rc) = &self.router_cuda {
-            let (logits_arg, logits_stride) =
-                if let Some(override_logits) = self.perf_router_logits.get(position) {
-                    (override_logits.as_arg(), experts_u32)
-                } else if fused_mlp {
-                    (
-                        self.scratch.small_gemm_fused.as_arg(),
-                        self.model.fused_mlp_n() as u32,
-                    )
-                } else {
-                    (router_logits.as_arg(), experts_u32)
-                };
-            let max_padded_8 = self
-                .model
-                .marlin_max_tokens_padded(MAX_STEP_TOKENS, 8)
-                .min(self.scratch.sorted_expert_pairs.len()) as u32;
-            let max_blocks_8 = self
-                .model
-                .marlin_max_m_blocks(MAX_STEP_TOKENS, 8)
-                .min(self.scratch.expert_block_ids.len()) as u32;
-            let skip_fused_align =
-                self.is_moe_offloaded(layer) && batch <= moe_offload::SPARSE_BATCH_THRESHOLD;
-            if self.qwen_router_align_v2
-                && !skip_fused_align
-                && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)
-                && block_size == 8
-                && !self.scratch.diagnostics
-                && self.moe_backend.use_marlin_for(batch)
-                && rc.has_fused_router_align8_m8_v2()
-            {
-                self.timed(
-                    || router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL.to_owned(),
-                    || {
-                        rc.launch_fused_router_align8_m8_v2(
-                            &self.stream,
-                            logits_arg,
-                            logits_stride,
-                            &self.scratch.router_ids,
-                            &self.scratch.router_weights,
-                            &self.scratch.sorted_expert_pairs,
-                            &self.scratch.expert_block_ids,
-                            &self.scratch.expert_block_count,
-                            batch,
-                            max_padded_8,
-                            max_blocks_8,
-                        )
-                    },
-                )?;
-                already_aligned = true;
-            } else if self.qwen_router_align_v2_batch
-                && !skip_fused_align
-                // Empirical CMP 170HX cap: fused single-CTA m64_v2 wins 1.69x at M=16 and
-                // 1.17x at M=40, while M=64 regresses 0.88x vs unfused router+align8.
-                && (1..=48).contains(&batch)
-                && block_size == 8
-                && !self.scratch.diagnostics
-                && self.moe_backend.use_marlin_for(batch)
-                && rc.has_fused_router_align8_m64_v2()
-            {
-                self.timed(
-                    || router_cuda::FUSED_ROUTER_ALIGN8_M64_V2_KERNEL.to_owned(),
-                    || {
-                        rc.launch_fused_router_align8_m64_v2(
-                            &self.stream,
-                            logits_arg,
-                            logits_stride,
-                            &self.scratch.router_ids,
-                            &self.scratch.router_weights,
-                            &self.scratch.sorted_expert_pairs,
-                            &self.scratch.expert_block_ids,
-                            &self.scratch.expert_block_count,
-                            batch,
-                            max_padded_8,
-                            max_blocks_8,
-                        )
-                    },
-                )?;
-                already_aligned = true;
-            } else if self.qwen_fused_router_align
-                && !skip_fused_align
-                && batch <= router_cuda::FUSED_ROUTER_ALIGN8_MAX_TOKENS
-                && block_size == 8
-                && !self.scratch.diagnostics
-                && self.moe_backend.use_marlin_for(batch)
-                && rc.has_fused_router_align8()
-            {
-                self.timed(
-                    || router_cuda::FUSED_ROUTER_ALIGN8_KERNEL.to_owned(),
-                    || {
-                        rc.launch_fused_router_align8(
-                            &self.stream,
-                            logits_arg,
-                            logits_stride,
-                            &self.scratch.router_ids,
-                            &self.scratch.router_weights,
-                            &self.scratch.sorted_expert_pairs,
-                            &self.scratch.expert_block_ids,
-                            &self.scratch.expert_block_count,
-                            batch,
-                            max_padded_8,
-                            max_blocks_8,
-                        )
-                    },
-                )?;
-                already_aligned = true;
-            } else {
-                self.timed(
-                    || "router_top10_cuda".to_owned(),
-                    || {
-                        rc.launch_router_top10(
-                            &self.stream,
-                            logits_arg,
-                            logits_stride,
-                            &self.scratch.router_ids,
-                            &self.scratch.router_weights,
-                            batch,
-                        )
-                    },
-                )?;
-            }
-        } else {
+        let Some(rc) = self.zero_copy_kernels() else {
             self.launch(
                 "router_top10",
                 batch,
                 batch,
                 1,
                 &[
-                    self.perf_router_logits
-                        .get(position)
-                        .unwrap_or(router_logits)
-                        .as_arg(),
+                    router_logits.as_arg(),
                     self.scratch.router_ids.as_arg(),
                     self.scratch.router_weights.as_arg(),
                 ],
             )?;
-        }
-        if self.perf_routing_probe {
-            let top_k = self.model.top_k;
-            self.stream.copy_device_range(
-                &self.scratch.router_ids,
-                0,
-                &self.scratch.router_ids_history,
-                position * self.max_flat_rows * top_k,
-                batch as usize * top_k,
-            )?;
+            self.set_timing_section(perf::TimingSection::Moe);
+            return self.launch_routed_experts(layer, batch, input, false);
+        };
+        let (logits_arg, logits_stride) = if fused_mlp {
+            (
+                self.scratch.small_gemm_fused.as_arg(),
+                self.model.fused_mlp_n() as u32,
+            )
+        } else {
+            (router_logits.as_arg(), experts_u32)
+        };
+        let skip_fused_align =
+            self.is_moe_offloaded(layer) && batch <= moe_offload::SPARSE_BATCH_THRESHOLD;
+        // The kernels that also align the experts to blocks of 8, for Marlin.
+        let fused_align = if skip_fused_align
+            || self.qwen_moe_block_size.select_for_batch(batch) != 8
+            || !self.moe_backend.use_marlin_for(batch)
+        {
+            None
+        } else if self.qwen_router_align_v2
+            && (1..=router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS).contains(&batch)
+            && rc.has_fused_router_align8_m8_v2()
+        {
+            Some(router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_KERNEL)
+        } else if self.qwen_router_align_v2_batch
+            // Empirical CMP 170HX cap: fused single-CTA m64_v2 wins 1.69x at M=16 and
+            // 1.17x at M=40, while M=64 regresses 0.88x vs unfused router+align8.
+            && (1..=48).contains(&batch)
+            && rc.has_fused_router_align8_m64_v2()
+        {
+            Some(router_cuda::FUSED_ROUTER_ALIGN8_M64_V2_KERNEL)
+        } else if self.qwen_fused_router_align
+            && batch <= router_cuda::FUSED_ROUTER_ALIGN8_MAX_TOKENS
+            && rc.has_fused_router_align8()
+        {
+            Some(router_cuda::FUSED_ROUTER_ALIGN8_KERNEL)
+        } else {
+            None
+        };
+        if let Some(kernel) = fused_align {
+            let (max_padded, max_blocks) = self.moe_align_capacity(MAX_STEP_TOKENS, 8);
+            self.timed(kernel, || {
+                rc.launch_fused_router_align8(
+                    &self.stream,
+                    kernel,
+                    logits_arg,
+                    logits_stride,
+                    &self.scratch.router_ids,
+                    &self.scratch.router_weights,
+                    &self.scratch.sorted_expert_pairs,
+                    &self.scratch.expert_block_ids,
+                    &self.scratch.expert_block_count,
+                    batch,
+                    max_padded,
+                    max_blocks,
+                )
+            })?;
+        } else {
+            self.timed("router_top10_cuda", || {
+                rc.launch_router_top10(
+                    &self.stream,
+                    logits_arg,
+                    logits_stride,
+                    &self.scratch.router_ids,
+                    &self.scratch.router_weights,
+                    batch,
+                )
+            })?;
         }
         self.set_timing_section(perf::TimingSection::Moe);
-        self.launch_routed_experts(layer, batch, input, already_aligned)
+        self.launch_routed_experts(layer, batch, input, fused_align.is_some())
+    }
+
+    /// Padded pairs and blocks that the expert alignment of up to `rows` rows may write.
+    fn moe_align_capacity(&self, rows: usize, block_size: usize) -> (u32, u32) {
+        let padded = self
+            .model
+            .marlin_max_tokens_padded(rows, block_size)
+            .min(self.scratch.sorted_expert_pairs.len());
+        let blocks = self
+            .model
+            .marlin_max_m_blocks(rows, block_size)
+            .min(self.scratch.expert_block_ids.len());
+        (padded as u32, blocks as u32)
     }
 
     fn launch_routed_experts(
@@ -16623,10 +9947,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     ],
                 )?;
             }
-            let gate_meta = if gate_up_build.name.starts_with("splitk") {
-                self.scratch.moe_splitk_partials.as_arg()
-            } else {
-                self.scratch.sorted_expert_pairs.as_arg()
+            let meta = |build: &KernelSpec| {
+                if build.name.starts_with("splitk") {
+                    self.scratch.moe_splitk_partials.as_arg()
+                } else {
+                    self.scratch.sorted_expert_pairs.as_arg()
+                }
             };
             self.launch_moe_projection(
                 "nvfp4_gate_up",
@@ -16641,17 +9967,12 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.tensor(&name("experts.w13_weight_scale_2"))?.as_arg(),
                     self.scratch.router_ids.as_arg(),
                     self.scratch.expert_act.as_arg(),
-                    gate_meta,
+                    meta(gate_up_build),
                     self.scratch.expert_block_ids.as_arg(),
                     self.scratch.expert_block_count.as_arg(),
                     (batch as i32).into(),
                 ],
             )?;
-            let down_meta = if down_build.name.starts_with("splitk") {
-                self.scratch.moe_splitk_partials.as_arg()
-            } else {
-                self.scratch.sorted_expert_pairs.as_arg()
-            };
             self.launch_moe_projection(
                 "nvfp4_down",
                 down_build,
@@ -16666,7 +9987,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.scratch.router_weights.as_arg(),
                     self.scratch.router_ids.as_arg(),
                     self.scratch.expert_partial.as_arg(),
-                    down_meta,
+                    meta(down_build),
                     self.scratch.expert_block_ids.as_arg(),
                     self.scratch.expert_block_count.as_arg(),
                     (batch as i32).into(),
@@ -16676,14 +9997,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    /// Shared expert: gate_up -> SiLU*mul -> down into `shared_output`.
-    /// With `shared_int8` at M <= 5 both projections run as W8A16 GEMVs
-    /// over the load-time int8 copies and the down build fuses the
-    /// silu_and_mul launch away (a tuning-table entry for (2560, 640)
-    /// naming a plain build restores the separate silu launch for A/B).
-    /// Everything else keeps the BF16 GEMM path. The N=1 shared-gate
-    /// projection stays on `gemm` in the caller: a GEMV tile would
-    /// serialize its K=2560 dot into one program.
     /// Whether the fused MLP-input GEMM takes this step: fused mode
     /// with cuBLASLt loaded, the BF16 gate_up path (not the int8 GEMV),
     /// and neither fused family routed to Triton per-op. Static per
@@ -16697,7 +10010,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         ) && !(self.shared_int8 && batch <= GEMV_MAX_M)
     }
 
-    /// Executes the fused MLP-input GEMM (`[batch, FUSED_MLP_N]`), dispatching
+    /// Executes the fused MLP-input GEMM (`[batch, fused_mlp_n]`), dispatching
     /// Wave D7's zero-global-split-K SM80 Tensor-Core `bf16_gemm_tc_m8` kernel
     /// when `--qwen-fused-mlp-tc` is enabled and `1 <= batch <= 8` (`K % 64 == 0`),
     /// leaving `batch > 8` (prefill / `c8`/`c16`) and all other GEMMs on cuBLASLt.
@@ -16712,43 +10025,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         let h_u32 = self.model.hidden_size as u32;
         if self.qwen_fused_mlp_tc
             && let Some(small_gemm_cuda) = &self.small_gemm_cuda
-            && let Some(tile) = small_gemm_cuda.select(batch, fused_n, h_u32)
+            && small_gemm_cuda.covers(batch, fused_n, h_u32)
         {
             if self.small_gemm_prepack_b {
                 let prepacked_name = fused_mlp_prepacked_weight_name(layer);
-                let TensorBuffer::Bf16(weight) = self.tensor(&prepacked_name)? else {
-                    return Err(ExecutorError::InvalidPackage(format!(
-                        "{prepacked_name} is not a BF16 tensor"
-                    )));
-                };
-                return self.timed(
-                    || small_gemm_cuda::TC_M8_N8_PREPACKED_KERNEL.to_owned(),
-                    || {
-                        small_gemm_cuda.launch_prepacked(
-                            &self.stream,
-                            input,
-                            weight,
-                            &self.scratch.small_gemm_fused,
-                            batch,
-                            fused_n,
-                            h_u32,
-                            fused_n,
-                        )
-                    },
-                );
-            }
-            let TensorBuffer::Bf16(weight) = self.tensor(&weight_name)? else {
-                return Err(ExecutorError::InvalidPackage(format!(
-                    "{weight_name} is not a BF16 tensor"
-                )));
-            };
-            let kname = tile.kernel_name().to_owned();
-            return self.timed(
-                || kname,
-                || {
-                    small_gemm_cuda.launch(
+                let weight = self.bf16_weight(&prepacked_name)?;
+                return self.timed(small_gemm_cuda::TC_M8_N8_PREPACKED_KERNEL, || {
+                    small_gemm_cuda.launch_prepacked(
                         &self.stream,
-                        tile,
                         input,
                         weight,
                         &self.scratch.small_gemm_fused,
@@ -16757,8 +10041,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                         h_u32,
                         fused_n,
                     )
-                },
-            );
+                });
+            }
+            let weight = self.bf16_weight(&weight_name)?;
+            return self.timed(small_gemm_cuda::TC_M8_N8_KERNEL, || {
+                small_gemm_cuda.launch(
+                    &self.stream,
+                    input,
+                    weight,
+                    &self.scratch.small_gemm_fused,
+                    batch,
+                    fused_n,
+                    h_u32,
+                    fused_n,
+                )
+            });
         }
         self.gemm(
             input,
@@ -16829,23 +10126,14 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    fn launch_shared_expert(
-        &self,
-        layer: u32,
-        batch: u32,
-        input: &DeviceBuffer<'ctx, u16>,
-        gate_up_done: bool,
-    ) -> Result<(), ExecutorError> {
-        self.launch_shared_expert_on(
-            &self.stream,
-            self.blas.as_ref().map(|(_, workspace)| workspace),
-            layer,
-            batch,
-            input,
-            gate_up_done,
-        )
-    }
-
+    /// Shared expert: gate_up -> SiLU*mul -> down into `shared_output`.
+    /// With `shared_int8` at M <= 5 both projections run as W8A16 GEMVs
+    /// over the load-time int8 copies and the down build fuses the
+    /// silu_and_mul launch away (a tuning-table entry for (2560, 640)
+    /// naming a plain build restores the separate silu launch for A/B).
+    /// Everything else keeps the BF16 GEMM path. The N=1 shared-gate
+    /// projection stays on `gemm` in the caller: a GEMV tile would
+    /// serialize its K=2560 dot into one program.
     fn launch_shared_expert_on(
         &self,
         stream: &Stream<'ctx>,
@@ -16860,6 +10148,20 @@ impl<'ctx> Layer0Executor<'ctx> {
         let shared_gate_up_n = self.model.shared_gate_up_n() as u32;
         let shared_down_k = self.model.shared_down_k() as u32;
         let fused_n = self.model.fused_mlp_n() as u32;
+        let launch_silu = || {
+            self.launch_spec_on(
+                stream,
+                "silu_and_mul",
+                &self.kernels["silu_and_mul"],
+                batch,
+                batch,
+                1,
+                &[
+                    self.scratch.shared_gate_up.as_arg(),
+                    self.scratch.shared_hidden.as_arg(),
+                ],
+            )
+        };
         if !self.shared_int8 || batch > GEMV_MAX_M {
             // `gate_up_done` (the fused MLP GEMM already filled
             // `shared_gate_up` or `small_gemm_fused`) only occurs on this BF16 branch;
@@ -16883,7 +10185,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && let Some(small_gemm_cuda) = &self.small_gemm_cuda
             {
                 let (gate_up_arg, gate_up_len, lda) =
-                    if gate_up_done && self.moe_zero_copy_overlap && self.router_cuda.is_some() {
+                    if gate_up_done && self.zero_copy_kernels().is_some() {
                         let slices = fused_mlp_slices_for(self.model);
                         (
                             self.scratch.small_gemm_fused.as_arg_at(slices[1].offset)?,
@@ -16902,11 +10204,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     name("shared_expert.down_proj.weight")
                 };
-                let TensorBuffer::Bf16(down_weight) = self.tensor(&down_name)? else {
-                    return Err(ExecutorError::InvalidPackage(format!(
-                        "{down_name} is not a BF16 tensor"
-                    )));
-                };
+                let down_weight = self.bf16_weight(&down_name)?;
                 let tile = if self.qwen_fused_shared_down_n16 {
                     small_gemm_cuda::SmallGemmTile::N16
                 } else {
@@ -16926,30 +10224,24 @@ impl<'ctx> Layer0Executor<'ctx> {
                         small_gemm_cuda::TC_M8_SILU_MUL_N16_PREPACKED_KERNEL
                     }
                 };
-                return self.timed_on(
-                    stream,
-                    || kname.to_owned(),
-                    || {
-                        small_gemm_cuda.launch_silu_mul_tiled(
-                            stream,
-                            tile,
-                            self.small_gemm_prepack_b,
-                            gate_up_arg.clone(),
-                            gate_up_len,
-                            down_weight,
-                            &self.scratch.shared_output,
-                            batch,
-                            h_u32,
-                            shared_down_k,
-                            lda,
-                            h_u32,
-                        )
-                    },
-                );
+                return self.timed_on(stream, kname, || {
+                    small_gemm_cuda.launch_silu_mul_tiled(
+                        stream,
+                        tile,
+                        self.small_gemm_prepack_b,
+                        gate_up_arg.clone(),
+                        gate_up_len,
+                        down_weight,
+                        &self.scratch.shared_output,
+                        batch,
+                        h_u32,
+                        shared_down_k,
+                        lda,
+                        h_u32,
+                    )
+                });
             }
-            if self.moe_zero_copy_overlap
-                && let Some(rc) = &self.router_cuda
-            {
+            if let Some(rc) = self.zero_copy_kernels() {
                 let slices = fused_mlp_slices_for(self.model);
                 let (x_arg, row_stride) = if gate_up_done {
                     (
@@ -16964,33 +10256,18 @@ impl<'ctx> Layer0Executor<'ctx> {
                 } else {
                     router_cuda::SILU_STRIDED_KERNEL
                 };
-                self.timed_on(
-                    stream,
-                    || kernel.to_owned(),
-                    || {
-                        rc.launch_silu_and_mul_strided(
-                            stream,
-                            kernel,
-                            x_arg,
-                            &self.scratch.shared_hidden,
-                            row_stride,
-                            batch,
-                        )
-                    },
-                )?;
+                self.timed_on(stream, kernel, || {
+                    rc.launch_silu_and_mul_strided(
+                        stream,
+                        kernel,
+                        x_arg,
+                        &self.scratch.shared_hidden,
+                        row_stride,
+                        batch,
+                    )
+                })?;
             } else {
-                self.launch_spec_on(
-                    stream,
-                    "silu_and_mul",
-                    &self.kernels["silu_and_mul"],
-                    batch,
-                    batch,
-                    1,
-                    &[
-                        self.scratch.shared_gate_up.as_arg(),
-                        self.scratch.shared_hidden.as_arg(),
-                    ],
-                )?;
+                launch_silu()?;
             }
             return self.gemm_on(
                 stream,
@@ -17037,18 +10314,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let down_input = if fused_silu {
             &self.scratch.shared_gate_up
         } else {
-            self.launch_spec_on(
-                stream,
-                "silu_and_mul",
-                &self.kernels["silu_and_mul"],
-                batch,
-                batch,
-                1,
-                &[
-                    self.scratch.shared_gate_up.as_arg(),
-                    self.scratch.shared_hidden.as_arg(),
-                ],
-            )?;
+            launch_silu()?;
             &self.scratch.shared_hidden
         };
         self.launch_spec_on(
@@ -17152,14 +10418,8 @@ impl<'ctx> Layer0Executor<'ctx> {
                 && batch > router_cuda::FUSED_ROUTER_ALIGN8_M8_V2_MAX_TOKENS
                 && batch as usize <= MAX_STEP_TOKENS);
         if use_fast_align {
-            let max_padded = self
-                .model
-                .marlin_max_tokens_padded(self.max_flat_rows, block_size as usize)
-                .min(self.scratch.sorted_expert_pairs.len());
-            let max_blocks = self
-                .model
-                .marlin_max_m_blocks(self.max_flat_rows, block_size as usize)
-                .min(self.scratch.expert_block_ids.len());
+            let (max_padded, max_blocks) =
+                self.moe_align_capacity(self.max_flat_rows, block_size as usize);
             let use_align32_fast3072 = block_size == 32
                 && batch > 2048
                 && batch <= 3072
@@ -17172,41 +10432,37 @@ impl<'ctx> Layer0Executor<'ctx> {
             } else {
                 router_cuda::RouterCudaBackend::fast_align_kernel_name(block_size)?
             };
-            self.timed(
-                || kname.to_owned(),
-                || {
-                    if let Some(rc) = &self.router_cuda {
-                        if use_align32_fast3072 {
-                            rc.launch_fast_align32_3072(
-                                &self.stream,
-                                &self.scratch.router_ids,
-                                &self.scratch.sorted_expert_pairs,
-                                &self.scratch.expert_block_ids,
-                                &self.scratch.expert_block_count,
-                                batch,
-                                max_padded as u32,
-                                max_blocks as u32,
-                            )
-                        } else {
-                            rc.launch_fast_align(
-                                &self.stream,
-                                block_size,
-                                &self.scratch.router_ids,
-                                &self.scratch.sorted_expert_pairs,
-                                &self.scratch.expert_block_ids,
-                                &self.scratch.expert_block_count,
-                                batch,
-                                max_padded as u32,
-                                max_blocks as u32,
-                            )
-                        }
-                    } else {
-                        Err(ExecutorError::Manifest(format!(
-                            "batch={batch} block_size={block_size} requires `{kname}` in router_cuda"
-                        )))
-                    }
-                },
-            )
+            let Some(rc) = &self.router_cuda else {
+                return Err(ExecutorError::Manifest(format!(
+                    "batch={batch} block_size={block_size} requires `{kname}` in router_cuda"
+                )));
+            };
+            self.timed(kname, || {
+                if use_align32_fast3072 {
+                    rc.launch_fast_align32_3072(
+                        &self.stream,
+                        &self.scratch.router_ids,
+                        &self.scratch.sorted_expert_pairs,
+                        &self.scratch.expert_block_ids,
+                        &self.scratch.expert_block_count,
+                        batch,
+                        max_padded,
+                        max_blocks,
+                    )
+                } else {
+                    rc.launch_fast_align(
+                        &self.stream,
+                        block_size,
+                        &self.scratch.router_ids,
+                        &self.scratch.sorted_expert_pairs,
+                        &self.scratch.expert_block_ids,
+                        &self.scratch.expert_block_count,
+                        batch,
+                        max_padded,
+                        max_blocks,
+                    )
+                }
+            })
         } else if batch as usize > MAX_STEP_TOKENS {
             let align_args = [
                 self.scratch.router_ids.as_arg(),
@@ -17218,7 +10474,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 (marlin.max_m_blocks() as i32).into(),
             ];
             self.timed(
-                || marlin::ALIGN_CHUNK256_KERNEL.to_owned(),
+                marlin::ALIGN_CHUNK256_KERNEL,
                 || {
                     if marlin.has_align_chunk256() {
                         marlin.launch_align_chunk256(&self.stream, &align_args)
@@ -17233,32 +10489,22 @@ impl<'ctx> Layer0Executor<'ctx> {
                 },
             )
         } else {
-            let max_padded_8 = self
-                .model
-                .marlin_max_tokens_padded(MAX_STEP_TOKENS, 8)
-                .min(self.scratch.sorted_expert_pairs.len());
-            let max_blocks_8 = self
-                .model
-                .marlin_max_m_blocks(MAX_STEP_TOKENS, 8)
-                .min(self.scratch.expert_block_ids.len());
-            self.timed(
-                || self.moe_align.kernel().to_owned(),
-                || {
-                    marlin.launch_align(
-                        &self.stream,
-                        self.moe_align,
-                        &[
-                            self.scratch.router_ids.as_arg(),
-                            self.scratch.sorted_expert_pairs.as_arg(),
-                            self.scratch.expert_block_ids.as_arg(),
-                            self.scratch.expert_block_count.as_arg(),
-                            (batch as i32).into(),
-                            (max_padded_8 as i32).into(),
-                            (max_blocks_8 as i32).into(),
-                        ],
-                    )
-                },
-            )
+            let (max_padded, max_blocks) = self.moe_align_capacity(MAX_STEP_TOKENS, 8);
+            self.timed(self.moe_align.kernel(), || {
+                marlin.launch_align(
+                    &self.stream,
+                    self.moe_align,
+                    &[
+                        self.scratch.router_ids.as_arg(),
+                        self.scratch.sorted_expert_pairs.as_arg(),
+                        self.scratch.expert_block_ids.as_arg(),
+                        self.scratch.expert_block_count.as_arg(),
+                        (batch as i32).into(),
+                        (max_padded as i32).into(),
+                        (max_blocks as i32).into(),
+                    ],
+                )
+            })
         }
     }
 
@@ -17280,45 +10526,32 @@ impl<'ctx> Layer0Executor<'ctx> {
         let moe_gate_up_n = self.model.moe_gate_up_n() as u32;
         let moe_inter = self.model.moe_intermediate as u32;
         let h_u32 = self.model.hidden_size as u32;
-        if self.qwen_moe_fused_swiglu {
-            self.launch_marlin_gemm(
-                marlin,
-                input,
-                w13_weight,
-                &self.scratch.expert_act,
-                w13_scale,
-                w13_global,
-                &self.scratch.router_weights,
-                top_k,
-                0,
-                batch,
-                moe_gate_up_n,
-                h_u32,
-                block_size,
-                true,
-            )?;
+        let gate_up = if self.qwen_moe_fused_swiglu {
+            &self.scratch.expert_act
         } else {
-            let gate_up = marlin.gate_up_buffer().ok_or_else(|| {
+            marlin.gate_up_buffer().ok_or_else(|| {
                 ExecutorError::Manifest(
                     "Marlin gate_up buffer missing when --qwen-moe-fused-swiglu is off".to_owned(),
                 )
-            })?;
-            self.launch_marlin_gemm(
-                marlin,
-                input,
-                w13_weight,
-                gate_up,
-                w13_scale,
-                w13_global,
-                &self.scratch.router_weights,
-                top_k,
-                0,
-                batch,
-                moe_gate_up_n,
-                h_u32,
-                block_size,
-                false,
-            )?;
+            })?
+        };
+        self.launch_marlin_gemm(
+            marlin,
+            input,
+            w13_weight,
+            gate_up,
+            w13_scale,
+            w13_global,
+            &self.scratch.router_weights,
+            top_k,
+            0,
+            batch,
+            moe_gate_up_n,
+            h_u32,
+            block_size,
+            self.qwen_moe_fused_swiglu,
+        )?;
+        if !self.qwen_moe_fused_swiglu {
             self.launch(
                 "silu_and_mul",
                 batch * top_k,
@@ -17420,45 +10653,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             selected.shared_memory,
         );
         let name = selected.spec.name.clone();
-        self.timed(
-            || name,
-            || Ok(self.stream.launch(selected.function, config, &arguments)?),
-        )
+        self.timed(name, || {
+            Ok(self.stream.launch(selected.function, config, &arguments)?)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_marlin_dense_gemm_on_offset(
-        &self,
-        stream: &Stream<'ctx>,
-        dense: &marlin_dense::MarlinDenseBackend<'ctx>,
-        input: &DeviceBuffer<'ctx, u16>,
-        input_offset: usize,
-        weight: &TensorBuffer<'ctx>,
-        scales: &TensorBuffer<'ctx>,
-        output: &DeviceBuffer<'ctx, u16>,
-        prob_m: u32,
-        prob_n: u32,
-        prob_k: u32,
-    ) -> Result<(), ExecutorError> {
-        self.launch_marlin_dense_gemm_on_offset_workspace(
-            stream,
-            self.blas.as_ref().map(|(_, workspace)| workspace),
-            dense,
-            input,
-            input_offset,
-            weight,
-            scales,
-            output,
-            prob_m,
-            prob_n,
-            prob_k,
-            false,
-            DenseFormat::W8a16,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_marlin_dense_gemm_on_offset_workspace(
+    fn launch_marlin_dense_gemm(
         &self,
         stream: &Stream<'ctx>,
         blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
@@ -17471,43 +10672,37 @@ impl<'ctx> Layer0Executor<'ctx> {
         prob_m: u32,
         prob_n: u32,
         prob_k: u32,
-        use_aux_workspace: bool,
         format: DenseFormat,
     ) -> Result<(), ExecutorError> {
         // Wave P1a (`--marlin-dense-dequant-cublas`): on eager prefill (`M >= 512`)
         // dequantize projections that fit the reusable BF16 scratch (<= 80 MiB),
         // or successive N panels of larger W4A16 target heads. Expand packed
         // weights to BF16 (`0 ULP` exact) and run cuBLASLt BF16 Tensor-Core GEMM.
-        // Never runs on concurrent `use_aux_workspace` (`--mtp-fc-overlap`) or inside
-        // CUDA graphs (decode/verify max flat rows <= 128 < 512).
-        if !use_aux_workspace
-            && prob_m >= marlin_dense::DEQUANT_CUBLAS_MIN_M
+        // Never runs inside CUDA graphs (decode/verify max flat rows <= 128 < 512).
+        if prob_m >= marlin_dense::DEQUANT_CUBLAS_MIN_M
             && let Some(dequant_buf) = dense.dequant_bf16_buffer()
             && (prob_n as usize * prob_k as usize <= dequant_buf.len()
                 || format == DenseFormat::W4a16)
             && let Some((blas, default_workspace)) = self.blas.as_ref()
         {
             let workspace = blas_workspace.unwrap_or(default_workspace);
+            let gemm = |weight| {
+                Ok(blas.gemm_bf16_with_offsets(
+                    stream,
+                    workspace,
+                    input,
+                    weight,
+                    output,
+                    [input_offset, 0],
+                    prob_m,
+                    prob_n,
+                    prob_k,
+                )?)
+            };
             if let TensorBuffer::U8(packed) = weight
                 && let Some(expanded) = self.prefill_dequant_cache.get(&packed.raw_address())
             {
-                return self.timed_on(
-                    stream,
-                    || "cublas_bf16_gemm".to_owned(),
-                    || {
-                        Ok(blas.gemm_bf16_with_offsets(
-                            stream,
-                            workspace,
-                            input,
-                            expanded,
-                            output,
-                            [input_offset, 0],
-                            prob_m,
-                            prob_n,
-                            prob_k,
-                        )?)
-                    },
-                );
+                return self.timed_on(stream, "cublas_bf16_gemm", || gemm(expanded));
             }
             // Large replaced heads share the same bounded BF16 scratch. Each N panel
             // writes its columns directly into the full-stride logits matrix.
@@ -17520,148 +10715,73 @@ impl<'ctx> Layer0Executor<'ctx> {
             }
             for first in (0..prob_n).step_by(cols as usize) {
                 let count = cols.min(prob_n - first);
-                self.timed_on(
-                    stream,
-                    || format.dequant_kernel().to_owned(),
-                    || {
-                        dense.launch_dequant_bf16(
-                            stream,
-                            weight,
-                            scales,
-                            dequant_buf,
-                            count,
-                            prob_k,
-                            marlin_dense::padded_n(prob_n as usize) as u32,
-                            format,
-                            first,
-                        )
-                    },
-                )?;
-                self.timed_on(
-                    stream,
-                    || "cublas_bf16_gemm".to_owned(),
-                    || {
-                        if count == prob_n {
-                            blas.gemm_bf16_with_offsets(
-                                stream,
-                                workspace,
-                                input,
-                                dequant_buf,
-                                output,
-                                [input_offset, 0],
-                                prob_m,
-                                prob_n,
-                                prob_k,
-                            )?;
-                        } else {
-                            blas.gemm_bf16_output_panel(
-                                stream,
-                                workspace,
-                                input,
-                                dequant_buf,
-                                output,
-                                input_offset,
-                                first,
-                                prob_m,
-                                count,
-                                prob_k,
-                                prob_n,
-                            )?;
-                        }
-                        Ok(())
-                    },
-                )?;
+                self.timed_on(stream, format.dequant_kernel(), || {
+                    dense.launch_dequant_bf16(
+                        stream,
+                        weight,
+                        scales,
+                        dequant_buf,
+                        count,
+                        prob_k,
+                        marlin_dense::padded_n(prob_n as usize) as u32,
+                        format,
+                        first,
+                    )
+                })?;
+                self.timed_on(stream, "cublas_bf16_gemm", || {
+                    if count == prob_n {
+                        return gemm(dequant_buf);
+                    }
+                    Ok(blas.gemm_bf16_output_panel(
+                        stream,
+                        workspace,
+                        input,
+                        dequant_buf,
+                        output,
+                        input_offset,
+                        first,
+                        prob_m,
+                        count,
+                        prob_k,
+                        prob_n,
+                    )?)
+                })?;
             }
             return Ok(());
         }
         // One call per split block (marlin_dense::split_m: <=16 rows
         // narrow, upstream marlin_mm's 64-row slots wide); at
         // prob_m <= 16 this is exactly the single Unit ZZ launch.
-        // Input rows stride by prob_k (the lda argument) and output
-        // rows by prob_n, so block b offsets both pointers by its
-        // first row. The blocks share c_tmp/locks on one stream, as
-        // consecutive per-layer Marlin launches already do. When
-        // `use_aux_workspace` is true (`--mtp-fc-overlap` on `aux.stream`),
-        // dedicated `aux_c_tmp`/`aux_locks` prevent any race with `self.stream`.
-        let (c_tmp_buf, locks_buf) = dense.workspace_buffers(use_aux_workspace)?;
         let blocks = match format {
             DenseFormat::W8a16 => dense.split(prob_m, prob_n),
             DenseFormat::W4a16 => dense.split_u4(prob_m, prob_n),
         };
-        for (row_offset, rows) in blocks {
-            let row_offset = row_offset as usize;
+        for (first_row, rows) in blocks {
             let selected = match format {
-                DenseFormat::W8a16 => {
-                    dense.select_for_workspace(rows, prob_n, prob_k, use_aux_workspace)?
-                }
+                DenseFormat::W8a16 => dense.select(rows, prob_n, prob_k)?,
                 DenseFormat::W4a16 => dense.select_u4(rows, prob_n, prob_k)?,
             };
-            // No bias, activation scales, global scale or zero-points: the
-            // unused pointers repeat live buffers and are never loaded
-            // (has_bias = 0, BF16 activations, uint8b128 weights).
-            let arguments = [
-                input.as_arg_at(input_offset + row_offset * prob_k as usize)?,
-                weight.as_arg(),
-                output.as_arg_at(row_offset * prob_n as usize)?,
-                c_tmp_buf.as_arg(),
-                weight.as_arg(),
-                c_tmp_buf.as_arg(),
-                scales.as_arg(),
-                c_tmp_buf.as_arg(),
-                weight.as_arg(),
-                (rows as i32).into(),
-                (prob_n as i32).into(),
-                (prob_k as i32).into(),
-                (prob_k as i32).into(),
-                locks_buf.as_arg(),
-                0i32.into(),
-                0i32.into(),
-                1i32.into(),
-                (selected.shared_memory as i32).into(),
-            ];
-            let config = LaunchConfig::new(
-                [selected.grid, 1, 1],
-                [selected.spec.num_warps * 32, 1, 1],
-                selected.shared_memory,
-            );
-            let name = selected.spec.name.clone();
-            self.timed_on(
-                stream,
-                || name,
-                || Ok(stream.launch(selected.function, config, &arguments)?),
-            )?;
+            self.timed_on(stream, &selected.spec.name, || {
+                Ok(dense.launch_block(
+                    stream,
+                    &selected,
+                    input,
+                    input_offset,
+                    weight.as_arg(),
+                    scales.as_arg(),
+                    output,
+                    first_row,
+                    rows,
+                    prob_n,
+                    prob_k,
+                )?)
+            })?;
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn try_launch_quantized_projection_on(
-        &self,
-        stream: &Stream<'ctx>,
-        input: &DeviceBuffer<'ctx, u16>,
-        input_offset: usize,
-        weight: &str,
-        output: &DeviceBuffer<'ctx, u16>,
-        m: u32,
-        n: u32,
-        k: u32,
-    ) -> Result<bool, ExecutorError> {
-        self.try_launch_quantized_projection_on_workspace(
-            stream,
-            self.blas.as_ref().map(|(_, workspace)| workspace),
-            input,
-            input_offset,
-            weight,
-            output,
-            m,
-            n,
-            k,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_launch_quantized_projection_on_workspace(
         &self,
         stream: &Stream<'ctx>,
         blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
@@ -17672,42 +10792,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         m: u32,
         n: u32,
         k: u32,
-        use_aux_workspace: bool,
     ) -> Result<bool, ExecutorError> {
-        // Wave Q24 (`--mtp-fc-w8a16`): route `mtp.fc_embedding.weight` and
-        // `mtp.fc_hidden.weight` (both [2560, 2560], exact multiple of 128) through
-        // Marlin dense W8A16 across all M (single launch at M <= 16, split_m for prefill).
-        if self.mtp_fc_w8a16
-            && self.mtp_head
-            && matches!(weight, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight")
-            && (n, k) == (self.model.hidden_size as u32, self.model.hidden_size as u32)
-        {
-            let (q_name, scale_name) = w8a16_copy_names(weight);
-            let repacked_q = format!("{q_name}{}", marlin_dense::REPACKED_SUFFIX);
-            if self.tensors.contains_key(&repacked_q) {
-                let dense = self
-                    .marlin_dense
-                    .as_ref()
-                    .expect("mtp_fc_w8a16 loads the Marlin dense backend");
-                let repacked_scale = format!("{scale_name}{}", marlin_dense::REPACKED_SUFFIX);
-                self.launch_marlin_dense_gemm_on_offset_workspace(
-                    stream,
-                    blas_workspace,
-                    dense,
-                    input,
-                    input_offset,
-                    self.tensor(&repacked_q)?,
-                    self.tensor(&repacked_scale)?,
-                    output,
-                    m,
-                    n,
-                    k,
-                    use_aux_workspace,
-                    DenseFormat::W8a16,
-                )?;
-                return Ok(true);
-            }
-        }
         // Wave Q3b / Q6a (`--int8-projections`): selected BF16 families run on dense Marlin
         // at M <= 16, or at all M when `--int8-projections-replace` is enabled (with wide tiles).
         if let Some(p) = self.projections.get(weight)
@@ -17723,30 +10808,15 @@ impl<'ctx> Layer0Executor<'ctx> {
                     .expect("int8 projections load the Marlin dense backend");
                 let repacked_scale = format!("{scale_name}{}", marlin_dense::REPACKED_SUFFIX);
                 let padded = marlin_dense::padded_n(n as usize);
-                if padded == n as usize {
-                    self.launch_marlin_dense_gemm_on_offset_workspace(
-                        stream,
-                        blas_workspace,
-                        dense,
-                        input,
-                        input_offset,
-                        self.tensor(&repacked_q)?,
-                        self.tensor(&repacked_scale)?,
-                        output,
-                        m,
-                        n,
-                        k,
-                        use_aux_workspace,
-                        p.format,
-                    )?;
-                    return Ok(true);
-                }
-                let padded_buf = self
-                    .scratch
-                    .int8_padded_output
-                    .as_ref()
-                    .expect("int8 padded output scratch allocated");
-                self.launch_marlin_dense_gemm_on_offset_workspace(
+                let target = if padded == n as usize {
+                    output
+                } else {
+                    self.scratch
+                        .int8_padded_output
+                        .as_ref()
+                        .expect("int8 padded output scratch allocated")
+                };
+                self.launch_marlin_dense_gemm(
                     stream,
                     blas_workspace,
                     dense,
@@ -17754,16 +10824,17 @@ impl<'ctx> Layer0Executor<'ctx> {
                     input_offset,
                     self.tensor(&repacked_q)?,
                     self.tensor(&repacked_scale)?,
-                    padded_buf,
+                    target,
                     m,
                     padded as u32,
                     k,
-                    use_aux_workspace,
                     p.format,
                 )?;
-                stream.copy_device_strided(
-                    padded_buf, 0, padded, output, 0, n as usize, n as usize, m as usize,
-                )?;
+                if padded != n as usize {
+                    stream.copy_device_strided(
+                        target, 0, padded, output, 0, n as usize, n as usize, m as usize,
+                    )?;
+                }
                 return Ok(true);
             }
         }
@@ -17804,6 +10875,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         if self.try_launch_quantized_projection_on(
             &self.stream,
+            self.blas.as_ref().map(|(_, workspace)| workspace),
             input,
             input_offset,
             weight,
@@ -17814,7 +10886,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         )? {
             return Ok(());
         }
-        let family = gemm_family(weight, self.timing_stamp.get().section);
+        let family = gemm_family(weight, self.timing_section.get());
         if gemm_use_triton(self.blas.is_some(), family, &self.gemm_triton_families) {
             return self.launch_spec_on(
                 &self.stream,
@@ -17833,29 +10905,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                 ],
             );
         }
-        let TensorBuffer::Bf16(weight_buffer) = self.tensor(weight)? else {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "{weight} is not a BF16 tensor"
-            )));
-        };
+        let weight_buffer = self.bf16_weight(weight)?;
         let (blas, workspace) = self.blas.as_ref().expect("cuBLAS loaded");
-        self.timed_on(
-            &self.stream,
-            || "cublas_bf16_gemm".to_owned(),
-            || {
-                Ok(blas.gemm_bf16_with_offsets(
-                    &self.stream,
-                    workspace,
-                    input,
-                    weight_buffer,
-                    output,
-                    [input_offset, 0],
-                    m,
-                    n,
-                    k,
-                )?)
-            },
-        )
+        self.timed_on(&self.stream, "cublas_bf16_gemm", || {
+            Ok(blas.gemm_bf16_with_offsets(
+                &self.stream,
+                workspace,
+                input,
+                weight_buffer,
+                output,
+                [input_offset, 0],
+                m,
+                n,
+                k,
+            )?)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -17870,33 +10934,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        self.gemm_on_workspace(
-            stream,
-            blas_workspace,
-            input,
-            weight,
-            output,
-            m,
-            n,
-            k,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_on_workspace(
-        &self,
-        stream: &Stream<'ctx>,
-        blas_workspace: Option<&DeviceBuffer<'ctx, u8>>,
-        input: &DeviceBuffer<'ctx, u16>,
-        weight: &str,
-        output: &DeviceBuffer<'ctx, u16>,
-        m: u32,
-        n: u32,
-        k: u32,
-        use_marlin_aux: bool,
-    ) -> Result<(), ExecutorError> {
-        if self.try_launch_quantized_projection_on_workspace(
+        if self.try_launch_quantized_projection_on(
             stream,
             blas_workspace,
             input,
@@ -17906,47 +10944,50 @@ impl<'ctx> Layer0Executor<'ctx> {
             m,
             n,
             k,
-            use_marlin_aux,
         )? {
             return Ok(());
         }
         // Per-family override (`--gemm-triton-ops`, see `gemm_family`).
         // Static per executor, so CUDA-graph buckets capture the same
         // choice as eager steps.
-        let family = gemm_family(weight, self.timing_stamp.get().section);
+        let family = gemm_family(weight, self.timing_section.get());
         if gemm_use_triton(self.blas.is_some(), family, &self.gemm_triton_families) {
             let gdn_gemv =
                 self.blas.is_some() && family == Some(GemmFamily::Gdn) && m <= GEMV_MAX_M;
             let h_u32 = self.model.hidden_size as u32;
-            if gdn_gemv && (n, k) == (self.model.gdn_qkvz_width() as u32, h_u32) {
-                let build = self.kernel_variant("bf16_gemm", "gemv_n32_k128_w4")?;
-                return self.launch_spec_on(
-                    stream,
-                    "bf16_gemm",
-                    build,
-                    m,
+            let build = if gdn_gemv && (n, k) == (self.model.gdn_qkvz_width() as u32, h_u32) {
+                self.kernel_variant("bf16_gemm", "gemv_n32_k128_w4")?
+            } else if gdn_gemv && (n, k) == (self.model.gdn_ba_stride() as u32, h_u32) {
+                return self.launch_splitk_gemm(
+                    "bf16_gemv_splitk",
+                    self.kernel_variant("bf16_gemv_splitk", "splitk8_n16_k128_w4")?,
+                    self.kernel_variant("bf16_gemv_reduce", "splitk8")?,
+                    input,
+                    weight,
+                    output,
                     m,
                     n,
-                    &[
-                        input.as_arg(),
-                        self.tensor(weight)?.as_arg(),
-                        output.as_arg(),
-                        (m as i32).into(),
-                        (n as i32).into(),
-                        (k as i32).into(),
-                    ],
+                    k,
                 );
-            }
-            if gdn_gemv && (n, k) == (self.model.gdn_ba_stride() as u32, h_u32) {
-                return self.launch_gdn_bf16_splitk(input, weight, output, m, n, k, true);
-            }
-            if gdn_gemv && (n, k) == (h_u32, self.model.gdn_value_dim() as u32) {
-                return self.launch_gdn_bf16_splitk(input, weight, output, m, n, k, false);
-            }
+            } else if gdn_gemv && (n, k) == (h_u32, self.model.gdn_value_dim() as u32) {
+                return self.launch_splitk_gemm(
+                    "bf16_gemv_splitk",
+                    &self.kernels["bf16_gemv_splitk"],
+                    &self.kernels["bf16_gemv_reduce"],
+                    input,
+                    weight,
+                    output,
+                    m,
+                    n,
+                    k,
+                );
+            } else {
+                &self.kernels["bf16_gemm"]
+            };
             return self.launch_spec_on(
                 stream,
                 "bf16_gemm",
-                &self.kernels["bf16_gemm"],
+                build,
                 m,
                 m,
                 n,
@@ -17963,11 +11004,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         // Validate exactly as `Blas::gemm_bf16` does, before any
         // rerouting: the Triton route below must not launch on a
         // non-BF16 or undersized buffer the cuBLAS path would reject.
-        let TensorBuffer::Bf16(weight_buffer) = self.tensor(weight)? else {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "{weight} is not a BF16 tensor"
-            )));
-        };
+        let weight_buffer = self.bf16_weight(weight)?;
         if m == 0 || n == 0 || k == 0 {
             return Err(CudaError::InvalidLaunch("GEMM dimensions must be nonzero").into());
         }
@@ -18001,25 +11038,21 @@ impl<'ctx> Layer0Executor<'ctx> {
                 .as_ref()
                 .is_some_and(|aux| std::ptr::eq(stream, &aux.stream));
             let (partials, locks) = sk_scratch.slot(is_aux);
-            return self.timed_on(
-                stream,
-                || small_gemm_cuda::TC_M8_SMALL_N_SK_KERNEL.to_owned(),
-                || {
-                    small_gemm_cuda.launch_small_n_sk(
-                        stream,
-                        input,
-                        weight_buffer,
-                        output,
-                        partials,
-                        locks,
-                        m,
-                        n,
-                        k,
-                        n,
-                        split_k,
-                    )
-                },
-            );
+            return self.timed_on(stream, small_gemm_cuda::TC_M8_SMALL_N_SK_KERNEL, || {
+                small_gemm_cuda.launch_small_n_sk(
+                    stream,
+                    input,
+                    weight_buffer,
+                    output,
+                    partials,
+                    locks,
+                    m,
+                    n,
+                    k,
+                    n,
+                    split_k,
+                )
+            });
         }
         // Unit RRR Triton route: only GEMMs bound for cuBLASLt, only
         // the latency-bound shapes at decode M (docs/small-gemm.md).
@@ -18029,83 +11062,41 @@ impl<'ctx> Layer0Executor<'ctx> {
             && small_gemm_triton_eligible(m, n, k)
             && small_gemm_partials_fit_for(self.model, m, n)
         {
-            return self.launch_small_gemm_splitk(input, weight, output, m, n, k);
+            return self.launch_splitk_gemm(
+                "bf16_small_gemm",
+                &self.kernels["bf16_small_gemm"],
+                self.kernel_variant("bf16_gemv_reduce", "splitk8")?,
+                input,
+                weight,
+                output,
+                m,
+                n,
+                k,
+            );
         }
         let (blas, default_workspace) = self.blas.as_ref().expect("cuBLAS loaded");
         let workspace = blas_workspace.unwrap_or(default_workspace);
-        let weight = weight_buffer;
-        self.timed_on(
-            stream,
-            || "cublas_bf16_gemm".to_owned(),
-            || Ok(blas.gemm_bf16(stream, workspace, input, weight, output, m, n, k)?),
-        )
+        self.timed_on(stream, "cublas_bf16_gemm", || {
+            Ok(blas.gemm_bf16(stream, workspace, input, weight_buffer, output, m, n, k)?)
+        })
     }
 
     fn kernel_variant(&self, kernel: &str, label: &str) -> Result<&KernelSpec, ExecutorError> {
         self.kernels[kernel]
-            .variants
-            .iter()
-            .find(|variant| variant.name == label)
+            .variant(label)
             .ok_or_else(|| ExecutorError::Manifest(format!("missing {kernel}/{label}")))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn launch_gdn_bf16_splitk(
-        &self,
-        input: &DeviceBuffer<'ctx, u16>,
-        weight: &str,
-        output: &DeviceBuffer<'ctx, u16>,
-        m: u32,
-        n: u32,
-        k: u32,
-        narrow: bool,
-    ) -> Result<(), ExecutorError> {
-        let partial = &self.kernels["bf16_gemv_splitk"];
-        let reduce = &self.kernels["bf16_gemv_reduce"];
-        let (partial, reduce) = if narrow {
-            (
-                self.kernel_variant("bf16_gemv_splitk", "splitk8_n16_k128_w4")?,
-                self.kernel_variant("bf16_gemv_reduce", "splitk8")?,
-            )
-        } else {
-            (partial, reduce)
-        };
-        self.launch_spec(
-            "bf16_gemv_splitk",
-            partial,
-            m,
-            1,
-            n,
-            &[
-                input.as_arg(),
-                self.tensor(weight)?.as_arg(),
-                self.scratch.moe_splitk_partials.as_arg(),
-                (m as i32).into(),
-                (n as i32).into(),
-                (k as i32).into(),
-            ],
-        )?;
-        self.launch_spec(
-            "bf16_gemv_reduce",
-            reduce,
-            m,
-            1,
-            n,
-            &[
-                self.scratch.moe_splitk_partials.as_arg(),
-                output.as_arg(),
-                (m as i32).into(),
-                (n as i32).into(),
-            ],
-        )
-    }
-
-    /// The Unit RRR small-M route: `bf16_small_gemm` writes FP32
+    /// A GEMM split over K: `partial`, a build of `kernel`, writes FP32
     /// split-K partials (borrowing the MoE partials allocation, sized
-    /// by [`small_gemm_partials_fit`]), then the `splitk8` reducer sums
-    /// them in fixed split order, so the result is deterministic.
-    fn launch_small_gemm_splitk(
+    /// by [`small_gemm_partials_fit_for`]), then `reduce` sums them in fixed
+    /// split order, so the result is deterministic.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_splitk_gemm(
         &self,
+        kernel: &str,
+        partial: &KernelSpec,
+        reduce: &KernelSpec,
         input: &DeviceBuffer<'ctx, u16>,
         weight: &str,
         output: &DeviceBuffer<'ctx, u16>,
@@ -18113,10 +11104,9 @@ impl<'ctx> Layer0Executor<'ctx> {
         n: u32,
         k: u32,
     ) -> Result<(), ExecutorError> {
-        let reduce = self.kernel_variant("bf16_gemv_reduce", "splitk8")?;
         self.launch_spec(
-            "bf16_small_gemm",
-            &self.kernels["bf16_small_gemm"],
+            kernel,
+            partial,
             m,
             1,
             n,
@@ -18159,12 +11149,12 @@ impl<'ctx> Layer0Executor<'ctx> {
     /// None when the table has no bucket for the shape.
     fn w8a16_build_for(&self, n: u32, k: u32, m: u32) -> Option<&KernelSpec> {
         let spec = &self.kernels["w8a16_gemm"];
-        let lookup_m = m.min(*W8A16_TUNE_M.last().unwrap());
+        let lookup_m = m.min(W8A16_TUNE_MAX_M);
         let name = self.w8a16_tuning.as_ref()?.select(n, k, lookup_m)?;
         if name == DEFAULT_VARIANT {
             return Some(spec);
         }
-        spec.variants.iter().find(|variant| variant.name == name)
+        spec.variant(name)
     }
 
     fn moe_build(&self, name: &str, m: u32) -> &KernelSpec {
@@ -18172,7 +11162,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         self.moe_tuning
             .as_ref()
             .and_then(|tuning| tuning.select(name, m))
-            .and_then(|variant| spec.variants.iter().find(|build| build.name == variant))
+            .and_then(|variant| spec.variant(variant))
             .unwrap_or(spec)
     }
 
@@ -18182,11 +11172,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         if !build.name.starts_with("splitk") || build.name.ends_with("_fin") {
             return None;
         }
-        let finalize = format!("{}_fin", build.name);
-        self.kernels[name]
-            .variants
-            .iter()
-            .find(|variant| variant.name == finalize)
+        self.kernels[name].variant(&format!("{}_fin", build.name))
     }
 
     /// Launches one expert projection. Split-K builds take their FP32 partials in the
@@ -18208,170 +11194,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         Ok(())
     }
 
-    /// Times every W8A16 build at each M on the real in_proj_qkvz shape and picks the fastest
-    /// per M. Inputs are whatever the scratch buffers hold; only timing is measured.
-    pub fn tune_w8a16(
-        &self,
-        m_values: &[u32],
-        repetitions: usize,
-    ) -> Result<W8a16Tuning, ExecutorError> {
-        self.context.make_current()?;
-        let max_m = self.max_flat_rows as u32;
-        if repetitions == 0 || m_values.iter().any(|m| !(1..=max_m).contains(m)) {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "tuning needs repetitions and M values in 1..={max_m}"
-            )));
-        }
-        let mut tuning = W8a16Tuning::default();
-        self.tune_w8a16_shape(
-            &mut tuning,
-            m_values,
-            repetitions,
-            self.model.gdn_qkvz_width() as u32,
-            self.model.hidden_size as u32,
-            &format!(
-                "layers.{}.linear_attn.in_proj_qkvz.sm80_w8a16_q",
-                self.layers[0]
-            ),
-            &format!(
-                "layers.{}.linear_attn.in_proj_qkvz.sm80_w8a16_scale",
-                self.layers[0]
-            ),
-            &self.scratch.attn_input,
-            None,
-            &self.scratch.qkvz,
-        )?;
-        if self.shared_int8 {
-            // Only M <= GEMV_MAX_M ever dispatches to these shapes.
-            let small: Vec<u32> = m_values
-                .iter()
-                .copied()
-                .filter(|m| *m <= GEMV_MAX_M)
-                .collect();
-            let layer = self.layers[0];
-            self.tune_w8a16_shape(
-                &mut tuning,
-                &small,
-                repetitions,
-                self.model.shared_gate_up_n() as u32,
-                self.model.hidden_size as u32,
-                &format!("layers.{layer}.mlp.{SHARED_GATE_UP_Q}"),
-                &format!("layers.{layer}.mlp.{SHARED_GATE_UP_SCALE}"),
-                &self.scratch.attn_input,
-                None,
-                &self.scratch.shared_gate_up,
-            )?;
-            self.tune_w8a16_shape(
-                &mut tuning,
-                &small,
-                repetitions,
-                self.model.hidden_size as u32,
-                self.model.shared_down_k() as u32,
-                &format!("layers.{layer}.mlp.{SHARED_DOWN_Q}"),
-                &format!("layers.{layer}.mlp.{SHARED_DOWN_SCALE}"),
-                &self.scratch.shared_hidden,
-                Some(&self.scratch.shared_gate_up),
-                &self.scratch.shared_output,
-            )?;
-        }
-        Ok(tuning)
-    }
-
-    /// One shape of `tune_w8a16`. The silu-fused build is only a candidate
-    /// when `silu_input` is given (the shared-expert down shape, whose
-    /// plain-build measurements exclude the silu_and_mul launch the
-    /// executor adds for them; see docs/kernels-moe.md Unit WW).
-    #[allow(clippy::too_many_arguments)]
-    fn tune_w8a16_shape(
-        &self,
-        tuning: &mut W8a16Tuning,
-        m_values: &[u32],
-        repetitions: usize,
-        n: u32,
-        k: u32,
-        q_name: &str,
-        scale_name: &str,
-        input: &DeviceBuffer<'ctx, u16>,
-        silu_input: Option<&DeviceBuffer<'ctx, u16>>,
-        output: &DeviceBuffer<'ctx, u16>,
-    ) -> Result<(), ExecutorError> {
-        let spec = &self.kernels["w8a16_gemm"];
-        for &m in m_values {
-            let mut best: Option<(f64, &str)> = None;
-            for build in std::iter::once(spec).chain(&spec.variants) {
-                if m > GEMV_MAX_M && build.name.starts_with("gemv_") {
-                    continue;
-                }
-                let fused_silu = build.name == W8A16_GEMV_SILU_VARIANT;
-                if fused_silu && silu_input.is_none() {
-                    continue;
-                }
-                let build_input = if fused_silu {
-                    silu_input.expect("checked above")
-                } else {
-                    input
-                };
-                let launch = || {
-                    self.launch_spec(
-                        "w8a16_gemm",
-                        build,
-                        m,
-                        1,
-                        n,
-                        &[
-                            build_input.as_arg(),
-                            self.tensor(q_name)?.as_arg(),
-                            self.tensor(scale_name)?.as_arg(),
-                            output.as_arg(),
-                            (m as i32).into(),
-                            (n as i32).into(),
-                            (k as i32).into(),
-                        ],
-                    )
-                };
-                for _ in 0..3 {
-                    launch()?;
-                }
-                self.timed_kernels.borrow_mut().clear();
-                self.record_kernel_timing.set(true);
-                let launched = (0..repetitions).try_for_each(|_| launch());
-                self.record_kernel_timing.set(false);
-                let timed = std::mem::take(&mut *self.timed_kernels.borrow_mut());
-                launched?;
-                self.stream.synchronize()?;
-                let mut samples = timed
-                    .iter()
-                    .map(|kernel| Ok(f64::from(kernel.start.elapsed_time(&kernel.end)?) / 1000.0))
-                    .collect::<Result<Vec<_>, CudaError>>()?;
-                samples.sort_by(f64::total_cmp);
-                let median = samples[samples.len() / 2];
-                let variant = if std::ptr::eq(build, spec) {
-                    DEFAULT_VARIANT
-                } else {
-                    build.name.as_str()
-                };
-                tuning.measurements.push(TuningMeasurement {
-                    n,
-                    k,
-                    m,
-                    variant: variant.to_owned(),
-                    median_seconds: median,
-                });
-                if best.is_none_or(|(fastest, _)| median < fastest) {
-                    best = Some((median, variant));
-                }
-            }
-            let (_, variant) = best.expect("the default build is always measured");
-            tuning.entries.push(TuningEntry {
-                n,
-                k,
-                m_max: m,
-                variant: variant.to_owned(),
-            });
-        }
-        Ok(())
-    }
-
     fn launch(
         &self,
         name: &str,
@@ -18384,15 +11206,11 @@ impl<'ctx> Layer0Executor<'ctx> {
     }
 
     fn prefill_spec(&self, name: &str) -> Result<&KernelSpec, ExecutorError> {
-        self.kernels[name]
-            .variants
-            .iter()
-            .find(|variant| variant.name == "prefill")
-            .ok_or_else(|| {
-                ExecutorError::Manifest(format!(
-                    "{name} has no prefill build; rebuild the layer-0 and QSA kernel sets"
-                ))
-            })
+        self.kernels[name].variant("prefill").ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "{name} has no prefill build; rebuild the layer-0 and QSA kernel sets"
+            ))
+        })
     }
 
     fn launch_spec(
@@ -18413,27 +11231,31 @@ impl<'ctx> Layer0Executor<'ctx> {
         position: usize,
         layer: u32,
         aux: &MoeAuxStream<'ctx>,
-        qk_op: (&str, u32, u32, u32, &[qsa::Operand]),
-        prep_op: (&str, u32, u32, u32, &[qsa::Operand]),
+        qk: &qsa::Op,
+        prep: &qsa::Op,
         extended_ring: bool,
         prefill: bool,
     ) -> Result<(), ExecutorError> {
-        let (kernel, m, b, n, args) = qk_op;
-        let (prep_kernel, prep_m, prep_b, prep_n, prep_args) = prep_op;
         // Resolve ALL tensors, QSA operands, kernel functions, and launch configs
         // for ALL kernels BEFORE forking `aux.stream` so no early `?` can bypass
         // `join_stream` during CUDA-graph capture.
-        let qk_values = self.resolve_qsa_operands(position, layer, args)?;
-        let prep_values = self.resolve_qsa_operands(position, layer, prep_args)?;
-        let (qk_fn, qk_cfg, qk_full_args) =
-            self.prepare_launch_spec(kernel, &self.kernels[kernel], m, b, n, &qk_values)?;
+        let qk_values = self.resolve_qsa_operands(position, layer, &qk.args)?;
+        let prep_values = self.resolve_qsa_operands(position, layer, &prep.args)?;
+        let (qk_fn, qk_cfg, qk_full_args) = self.prepare_launch_spec(
+            qk.kernel,
+            &self.kernels[qk.kernel],
+            qk.m,
+            qk.b,
+            qk.n,
+            &qk_values,
+        )?;
         let prep_spec = if prefill || extended_ring {
-            self.prefill_spec(prep_kernel)?
+            self.prefill_spec(prep.kernel)?
         } else {
-            &self.kernels[prep_kernel]
+            &self.kernels[prep.kernel]
         };
         let (prep_fn, prep_cfg, prep_full_args) =
-            self.prepare_launch_spec(prep_kernel, prep_spec, prep_m, prep_b, prep_n, &prep_values)?;
+            self.prepare_launch_spec(prep.kernel, prep_spec, prep.m, prep.b, prep.n, &prep_values)?;
         let snap_prepared = if !prefill && extended_ring {
             let scratch = self.qsa.as_ref().expect("QSA scratch");
             let caches = self.states[position].qsa().expect("a QSA layer");
@@ -18451,8 +11273,8 @@ impl<'ctx> Layer0Executor<'ctx> {
             Some(self.prepare_launch_spec(
                 "qsa_ring_snapshot_k8",
                 &self.kernels["qsa_ring_snapshot_k8"],
-                prep_m,
-                prep_b,
+                prep.m,
+                prep.b,
                 1,
                 &snap_args,
             )?)
@@ -18498,7 +11320,7 @@ impl<'ctx> Layer0Executor<'ctx> {
         let mut values = Vec::with_capacity(args.len());
         for operand in args {
             values.push(match operand {
-                qsa::Operand::Buffer(buffer) => self.qsa_operand(position, *buffer)?.arg(),
+                qsa::Operand::Buffer(buffer) => self.qsa_operand(position, *buffer).arg(),
                 qsa::Operand::Weight(suffix) => {
                     self.tensor(&format!("layers.{layer}.{suffix}"))?.as_arg()
                 }
@@ -18551,35 +11373,21 @@ impl<'ctx> Layer0Executor<'ctx> {
     ) -> Result<(), ExecutorError> {
         let (function, config, with_hidden) =
             self.prepare_launch_spec(name, spec, m, b, n, arguments)?;
-        let label = || {
-            if spec.name == name {
-                name.to_owned()
-            } else {
-                format!("{name}/{}", spec.name)
-            }
-        };
-        self.timed_on(stream, label, || {
-            Ok(stream.launch(function, config, &with_hidden)?)
-        })
-    }
-
-    fn set_timing_layer(&self, layer: u32, layer_kind: &'static str) {
-        self.timing_stamp.set(TimingStamp {
-            section: perf::TimingSection::Hc,
-            layer: Some(layer),
-            layer_kind,
-        });
+        let enqueue = || Ok(stream.launch(function, config, &with_hidden)?);
+        if spec.name == name {
+            self.timed_on(stream, name, enqueue)
+        } else {
+            self.timed_on(stream, format_args!("{name}/{}", spec.name), enqueue)
+        }
     }
 
     fn set_timing_section(&self, section: perf::TimingSection) {
-        let mut stamp = self.timing_stamp.get();
-        stamp.section = section;
-        self.timing_stamp.set(stamp);
+        self.timing_section.set(section);
     }
 
     fn timed(
         &self,
-        name: impl FnOnce() -> String,
+        name: impl fmt::Display,
         enqueue: impl FnOnce() -> Result<(), ExecutorError>,
     ) -> Result<(), ExecutorError> {
         self.timed_on(&self.stream, name, enqueue)
@@ -18588,7 +11396,7 @@ impl<'ctx> Layer0Executor<'ctx> {
     fn timed_on(
         &self,
         stream: &Stream<'ctx>,
-        name: impl FnOnce() -> String,
+        name: impl fmt::Display,
         enqueue: impl FnOnce() -> Result<(), ExecutorError>,
     ) -> Result<(), ExecutorError> {
         if !self.record_kernel_timing.get() {
@@ -18597,18 +11405,16 @@ impl<'ctx> Layer0Executor<'ctx> {
         let start = stream.record_event()?;
         enqueue()?;
         let end = stream.record_event()?;
-        let name = name();
-        let stamp = self.timing_stamp.get();
-        let family = if stamp.section == perf::TimingSection::Other {
+        let name = name.to_string();
+        let section = self.timing_section.get();
+        let family = if section == perf::TimingSection::Other {
             perf::classify_kernel(&name)
         } else {
-            stamp.section.family()
+            section.family()
         };
         self.timed_kernels.borrow_mut().push(TimedKernel {
             name,
             family,
-            layer: stamp.layer,
-            layer_kind: stamp.layer_kind,
             start,
             end,
         });
@@ -18621,217 +11427,13 @@ impl<'ctx> Layer0Executor<'ctx> {
             .ok_or_else(|| ExecutorError::MissingTensor(name.to_owned()))
     }
 
-    fn collect_outputs(&self, batch: &[DecodeRequest]) -> Result<StepOutput, ExecutorError> {
-        let h = self.model.hidden_size;
-        let hc_w = self.model.hc_width();
-        let ple_elems = self.model.ple_state_elements();
-        let conv_hist = self.model.gdn_conv_history_elements();
-        let rec_elems = self.model.gdn_recurrent_elements();
-        let qsa_attn_w = self.model.qsa_attention_width();
-        let top_k = self.model.top_k;
-        let experts = self.model.experts;
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for (position, &layer) in self.layers.iter().enumerate() {
-            let pool = &self.states[position];
-            let ple = self.ple.as_ref().filter(|ple| ple.position == position);
-            let mut requests = Vec::with_capacity(batch.len());
-            for decode in batch {
-                let slot_index = decode.request.slot_index();
-                let slot_position = self.slots[slot_index].position;
-                let token_count = decode.token_count_for(self.model);
-                let mut snapshots = Vec::with_capacity(token_count);
-                for token in 0..token_count {
-                    let compact = self.scratch.output_compact[slot_index][token];
-                    let output = position * self.max_flat_rows + compact;
-                    let mut snapshot = StateSnapshot {
-                        streams_bf16: read_range(
-                            &self.stream,
-                            &self.scratch.output_streams,
-                            output * hc_w,
-                            hc_w,
-                        )?,
-                        pending_block_bf16: read_range(
-                            &self.stream,
-                            &self.scratch.output_pending_block,
-                            output * h,
-                            h,
-                        )?,
-                        pending_injection_bf16: read_range(
-                            &self.stream,
-                            &self.scratch.output_pending_injection,
-                            output * HC_STREAMS,
-                            HC_STREAMS,
-                        )?,
-                        conv_history_bf16: Vec::new(),
-                        recurrent_f32: Vec::new(),
-                        position: slot_position + token as i64 + 1,
-                        ple_conv_history_bf16: match ple {
-                            Some(ple) => read_range(
-                                &self.stream,
-                                &ple.snapshots,
-                                (slot_index * self.decode_slot_stride + token) * ple_elems,
-                                ple_elems,
-                            )?,
-                            None => Vec::new(),
-                        },
-                        ..StateSnapshot::default()
-                    };
-                    match pool {
-                        LayerPools::Gdn(pool) => {
-                            snapshot.conv_history_bf16 = read_range(
-                                &self.stream,
-                                &pool.conv_snapshots,
-                                (slot_index * self.decode_slot_stride + token) * conv_hist,
-                                conv_hist,
-                            )?;
-                            let recurrent_row = if let Some(shared_base) =
-                                self.c1_shared_recurrent_base
-                                && token >= MAX_TOKENS
-                            {
-                                shared_base + (token - MAX_TOKENS)
-                            } else {
-                                1 + slot_index * self.recurrent_slot_stride + token
-                            };
-                            snapshot.recurrent_f32 = read_range(
-                                &self.stream,
-                                &pool.recurrent,
-                                recurrent_row * rec_elems,
-                                rec_elems,
-                            )?;
-                        }
-                        LayerPools::Qsa(caches) => {
-                            let scratch = self.qsa.as_ref().expect("QSA scratch");
-                            let row = slot_index * scratch.max_context
-                                + (slot_position + 1) as usize
-                                + token;
-                            snapshot.qsa_gated_bf16 = read_range(
-                                &self.stream,
-                                &caches.gated,
-                                compact * qsa_attn_w,
-                                qsa_attn_w,
-                            )?;
-                            snapshot.qsa_selection = read_range(
-                                &self.stream,
-                                &caches.selection,
-                                compact * SELECTION_STRIDE,
-                                SELECTION_STRIDE,
-                            )?;
-                            let visible = (row % scratch.max_context + 1) / COMPRESS_RATIO;
-                            if visible > qsa::BLOCK_TOPK {
-                                snapshot.qsa_scores = read_range(
-                                    &self.stream,
-                                    &caches.scores,
-                                    compact * (scratch.max_context / COMPRESS_RATIO),
-                                    visible,
-                                )?;
-                            }
-                            snapshot.qsa_key_bf16 =
-                                read_range(&self.stream, &caches.key, row * QSA_ROW, QSA_ROW)?;
-                            snapshot.qsa_value_bf16 =
-                                read_range(&self.stream, &caches.value, row * QSA_ROW, QSA_ROW)?;
-                        }
-                    }
-                    snapshots.push(snapshot);
-                }
-                let mut router_indices = Vec::with_capacity(token_count * top_k);
-                let mut router_weights = Vec::with_capacity(token_count * top_k);
-                let mut router_logits = Vec::new();
-                let mut moe_input_bf16 = Vec::new();
-                for token in 0..token_count {
-                    let history = position * self.max_flat_rows
-                        + self.scratch.output_compact[slot_index][token];
-                    router_indices.extend(read_range(
-                        &self.stream,
-                        &self.scratch.router_ids_history,
-                        history * top_k,
-                        top_k,
-                    )?);
-                    router_weights.extend(read_range(
-                        &self.stream,
-                        &self.scratch.router_weights_history,
-                        history * top_k,
-                        top_k,
-                    )?);
-                    if self.scratch.diagnostics {
-                        router_logits.extend(
-                            read_range(
-                                &self.stream,
-                                &self.scratch.router_logits[position],
-                                self.scratch.output_compact[slot_index][token] * experts,
-                                experts,
-                            )?
-                            .into_iter()
-                            .map(e1::bf16_to_f32),
-                        );
-                        moe_input_bf16.extend(read_range(
-                            &self.stream,
-                            &self.scratch.moe_input_history,
-                            history * h,
-                            h,
-                        )?);
-                    }
-                }
-                requests.push(RequestOutput {
-                    request: decode.request,
-                    snapshots,
-                    router_indices,
-                    router_weights,
-                    router_logits,
-                    moe_input_bf16,
-                });
-            }
-            layers.push(LayerStepOutput { layer, requests });
-        }
-        let mut head = Vec::new();
-        if self.head_active() {
-            // A pruned drafter's logits rows are pruned-width (Unit XX).
-            let head_rows = self.head_vocab_rows();
-            for decode in batch {
-                let slot_index = decode.request.slot_index();
-                let token_count = decode.token_count_for(self.model);
-                let mut sample_bf16 = Vec::with_capacity(token_count * h);
-                let mut logits_bf16 = Vec::with_capacity(token_count * head_rows);
-                let mut argmax = Vec::with_capacity(token_count);
-                let mut multi_bf16 = Vec::new();
-                for token in 0..token_count {
-                    let compact = self.scratch.output_compact[slot_index][token];
-                    sample_bf16.extend(read_range(
-                        &self.stream,
-                        &self.scratch.head_sample,
-                        compact * h,
-                        h,
-                    )?);
-                    logits_bf16.extend(read_range(
-                        &self.stream,
-                        &self.scratch.head_logits,
-                        compact * head_rows,
-                        head_rows,
-                    )?);
-                    argmax.extend(read_range(
-                        &self.stream,
-                        &self.scratch.head_argmax,
-                        compact,
-                        1,
-                    )?);
-                    if self.wants_multi() {
-                        multi_bf16.extend(read_range(
-                            &self.stream,
-                            &self.scratch.streams_a,
-                            compact * hc_w,
-                            hc_w,
-                        )?);
-                    }
-                }
-                head.push(RequestHeadOutput {
-                    request: decode.request,
-                    sample_bf16,
-                    logits_bf16,
-                    argmax,
-                    multi_bf16,
-                });
-            }
-        }
-        Ok(StepOutput { layers, head })
+    fn bf16_weight(&self, name: &str) -> Result<&DeviceBuffer<'ctx, u16>, ExecutorError> {
+        let TensorBuffer::Bf16(weight) = self.tensor(name)? else {
+            return Err(ExecutorError::InvalidPackage(format!(
+                "{name} is not a BF16 tensor"
+            )));
+        };
+        Ok(weight)
     }
 
     pub fn commit(&mut self, request: Request, accepted: usize) -> Result<(), ExecutorError> {
@@ -19056,23 +11658,6 @@ impl<'ctx> Layer0Executor<'ctx> {
                     self.slots[index].qsa_ring_max_written.max(last_pos as i64);
             }
         }
-        let zero_copy_shared = self.fast_commit
-            && self.c1_shared_recurrent_base.is_some()
-            && !prefill
-            && accepted >= MAX_TOKENS;
-        if let Some(shared_base) = self.c1_shared_recurrent_base
-            && !prefill
-            && accepted >= MAX_TOKENS
-            && !zero_copy_shared
-        {
-            let rec_elems = self.model.gdn_recurrent_elements();
-            let src = (shared_base + (accepted - MAX_TOKENS)) * rec_elems;
-            let dst = (1 + index * MAX_TOKENS) * rec_elems;
-            for pool in self.states.iter().filter_map(LayerPools::gdn) {
-                self.stream
-                    .copy_device_range(&pool.recurrent, src, &pool.recurrent, dst, rec_elems)?;
-            }
-        }
         let slot = &mut self.slots[index];
         if !prefill {
             slot.conv_offset = if slot.used_conv_window_commit && accepted < MAX_TOKENS {
@@ -19083,7 +11668,6 @@ impl<'ctx> Layer0Executor<'ctx> {
         }
         slot.used_conv_window_commit = false;
         slot.used_qsa_ring_snapshot = false;
-        slot.uses_c1_shared_recurrent = false;
         // The sampler counts the reply tokens among them; a prefill chunk has none.
         if let Some(sampler) = &mut self.samplers[index] {
             sampler.commit(&slot.step_tokens[..=accepted], (slot.position + 1) as u64);
@@ -19115,15 +11699,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             if self.gdn_delta_replay {
                 slot.delta_pending = None;
             }
-            slot.recurrent_index = if prefill
-                || (self.c1_shared_recurrent_base.is_some()
-                    && accepted >= MAX_TOKENS
-                    && !zero_copy_shared)
-            {
-                0
-            } else {
-                accepted
-            };
+            slot.recurrent_index = if prefill { 0 } else { accepted };
         }
         slot.position += accepted as i64 + 1;
         slot.finish_step()
@@ -19136,11 +11712,6 @@ impl<'ctx> Layer0Executor<'ctx> {
             .get(index)
             .and_then(|s| s.as_ref().map(|slot| slot.sampling()))
             .copied()
-    }
-
-    /// Configured QSA `max_context` (or `None` if this rank has no QSA layers).
-    pub fn max_context_limit(&self) -> Option<usize> {
-        self.qsa.as_ref().map(|qsa| qsa.max_context)
     }
 
 }
@@ -19177,22 +11748,6 @@ fn check_constexprs(spec: &KernelSpec, model: QwenModelSpec) -> Result<(), Execu
         ("KV_HEADS", model.qsa_kv_heads),
         ("INDEX_HEADS", model.qsa_index_heads),
     ];
-    for (name, expected) in kernel_constants {
-        let expected = if is_k8 && matches!(name, "SNAPSHOT_TOKENS" | "MAX_TOKENS") {
-            MAX_EXTENDED_TOKENS
-        } else {
-            expected
-        };
-        if let Some(&actual) = spec.constexprs.get(name)
-            && actual as usize != expected
-        {
-            return Err(ExecutorError::Manifest(format!(
-                "{} was built with {name}={actual}, the executor uses {expected}",
-                spec.name
-            )));
-        }
-    }
-    // Additional model-specific checks on Triton kernels that declare shape constexprs.
     let check_opt = |key: &str, expected: usize| -> Result<(), ExecutorError> {
         if let Some(&actual) = spec.constexprs.get(key)
             && actual as usize != expected
@@ -19204,6 +11759,15 @@ fn check_constexprs(spec: &KernelSpec, model: QwenModelSpec) -> Result<(), Execu
         }
         Ok(())
     };
+    for (name, expected) in kernel_constants {
+        let expected = if is_k8 && matches!(name, "SNAPSHOT_TOKENS" | "MAX_TOKENS") {
+            MAX_EXTENDED_TOKENS
+        } else {
+            expected
+        };
+        check_opt(name, expected)?;
+    }
+    // Additional model-specific checks on Triton kernels that declare shape constexprs.
     check_opt("HV", model.gdn_num_v_heads)?;
     check_opt("NUM_VALUE_HEADS", model.gdn_num_v_heads)?;
     check_opt("VALUE_DIM", model.gdn_value_dim())?;
@@ -19214,7 +11778,6 @@ fn check_constexprs(spec: &KernelSpec, model: QwenModelSpec) -> Result<(), Execu
     check_opt("E", model.experts)?;
     check_opt("R", model.hc_lowrank)?;
     check_opt("C", model.hc_width())?;
-    check_opt("W", model.hc_width())?;
     if spec.name.starts_with("hc_")
         || spec.name.starts_with("ple_")
         || spec.name.starts_with("moe_reduce")
@@ -19230,28 +11793,16 @@ fn check_constexprs(spec: &KernelSpec, model: QwenModelSpec) -> Result<(), Execu
     if spec.name.starts_with("nvfp4_gate_up") || spec.name.starts_with("nvfp4_down") {
         check_opt("K", model.hidden_size)?;
     }
-    if is_k8 {
-        match spec.name.as_str() {
-            "gdn_conv_history_k8" | "gdn_restore_conv_k8" => {
-                if spec.constexprs.get("SNAPSHOT_TOKENS").copied()
-                    != Some(MAX_EXTENDED_TOKENS as u32)
-                {
-                    return Err(ExecutorError::Manifest(format!(
-                        "{} must declare SNAPSHOT_TOKENS={MAX_EXTENDED_TOKENS}",
-                        spec.name
-                    )));
-                }
-            }
-            "ple_short_conv_k8" | "ple_final_history_k8" | "qsa_ring_snapshot_k8" => {
-                if spec.constexprs.get("MAX_TOKENS").copied() != Some(MAX_EXTENDED_TOKENS as u32) {
-                    return Err(ExecutorError::Manifest(format!(
-                        "{} must declare MAX_TOKENS={MAX_EXTENDED_TOKENS}",
-                        spec.name
-                    )));
-                }
-            }
-            _ => {}
-        }
+    let required = match spec.name.as_str() {
+        "gdn_conv_history_k8" | "gdn_restore_conv_k8" => "SNAPSHOT_TOKENS",
+        "ple_short_conv_k8" | "ple_final_history_k8" | "qsa_ring_snapshot_k8" => "MAX_TOKENS",
+        _ => return Ok(()),
+    };
+    if spec.constexprs.get(required).copied() != Some(MAX_EXTENDED_TOKENS as u32) {
+        return Err(ExecutorError::Manifest(format!(
+            "{} must declare {required}={MAX_EXTENDED_TOKENS}",
+            spec.name
+        )));
     }
     Ok(())
 }
@@ -19274,39 +11825,28 @@ fn check_small_gemm_builds(kernels: &HashMap<String, KernelSpec>) -> Result<(), 
             "bf16_small_gemm was built with BLOCK_M={block_m}, the executor routes M up to {SMALL_GEMM_MAX_M}"
         )));
     }
-    let split_k = constant(small, "bf16_small_gemm", "SPLIT_K")?;
-    if split_k != SMALL_GEMM_SPLIT_K {
-        return Err(ExecutorError::Manifest(format!(
-            "bf16_small_gemm was built with SPLIT_K={split_k}, the executor uses {SMALL_GEMM_SPLIT_K}"
-        )));
-    }
+    let check_split_k = |spec: &KernelSpec, label: &str| match constant(spec, label, "SPLIT_K")? {
+        SMALL_GEMM_SPLIT_K => Ok(()),
+        split_k => Err(ExecutorError::Manifest(format!(
+            "{label} was built with SPLIT_K={split_k}, the executor uses {SMALL_GEMM_SPLIT_K}"
+        ))),
+    };
+    check_split_k(small, "bf16_small_gemm")?;
     let reduce = kernels["bf16_gemv_reduce"]
-        .variants
-        .iter()
-        .find(|build| build.name == "splitk8")
+        .variant("splitk8")
         .ok_or_else(|| {
             ExecutorError::Manifest(
                 "--small-gemm triton needs the bf16_gemv_reduce/splitk8 build".to_owned(),
             )
         })?;
-    let reduce_split_k = constant(reduce, "bf16_gemv_reduce/splitk8", "SPLIT_K")?;
-    if reduce_split_k != SMALL_GEMM_SPLIT_K {
-        return Err(ExecutorError::Manifest(format!(
-            "bf16_gemv_reduce/splitk8 was built with SPLIT_K={reduce_split_k}, the executor uses {SMALL_GEMM_SPLIT_K}"
-        )));
-    }
-    Ok(())
+    check_split_k(reduce, "bf16_gemv_reduce/splitk8")
 }
 
 fn read_qsa_manifest(
     directory: &Path,
     model: QwenModelSpec,
 ) -> Result<(KernelManifest, bool), ExecutorError> {
-    let path = directory.join("manifest.json");
-    let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-        path: path.clone(),
-        source,
-    })?;
+    let text = read_text(&directory.join("manifest.json"))?;
     let strict = [
         qsa::SELECT_TILES,
         qsa::SELECT_JOIN,
@@ -19402,6 +11942,31 @@ fn check_parallel_qsa_spec(
     Ok(())
 }
 
+fn qsa_score_constants(heads_pad: u32) -> BTreeMap<String, u32> {
+    BTreeMap::from([
+        ("INDEX_HEADS".to_owned(), qsa::INDEX_HEADS as u32),
+        ("HEADS_PAD".to_owned(), heads_pad),
+        ("D".to_owned(), INDEX_DIM as u32),
+        ("RATIO".to_owned(), COMPRESS_RATIO as u32),
+        ("PAGE".to_owned(), PAGE as u32),
+        ("BLOCK_N".to_owned(), 64),
+    ])
+}
+
+fn qsa_attention_constants(model: QwenModelSpec, direct: u32) -> BTreeMap<String, u32> {
+    BTreeMap::from([
+        ("BLOCK_M".to_owned(), 16),
+        ("BLOCK_N".to_owned(), 32),
+        ("D".to_owned(), model.qsa_head_dim as u32),
+        ("DIRECT".to_owned(), direct),
+        ("HEADS".to_owned(), model.qsa_num_heads as u32),
+        ("KV_HEADS".to_owned(), model.qsa_kv_heads as u32),
+        ("PAGE".to_owned(), PAGE as u32),
+        ("QKV_STRIDE".to_owned(), model.qsa_qkv_index_rows() as u32),
+        ("SEL_STRIDE".to_owned(), SELECTION_STRIDE as u32),
+    ])
+}
+
 fn check_full80_qsa_spec(
     spec: &KernelSpec,
     manifest: &KernelManifest,
@@ -19416,15 +11981,8 @@ fn check_full80_qsa_spec(
             )));
         }
     };
-    let constants = BTreeMap::from([
-        ("INDEX_HEADS".to_owned(), qsa::INDEX_HEADS as u32),
-        ("HEADS_PAD".to_owned(), 16),
-        ("D".to_owned(), INDEX_DIM as u32),
-        ("RATIO".to_owned(), COMPRESS_RATIO as u32),
-        ("PAGE".to_owned(), PAGE as u32),
-        ("BLOCK_N".to_owned(), 64),
-        ("STOCK_COLUMNS".to_owned(), stock_columns),
-    ]);
+    let mut constants = qsa_score_constants(16);
+    constants.insert("STOCK_COLUMNS".to_owned(), stock_columns);
     if spec.entry_symbol != "qsa_prefill_scores4_round2_kernel"
         || spec.grid != Grid::parse("(cdiv(M, 4), cdiv(N, 64), 1)")?
         || spec.num_warps != 4
@@ -19446,23 +12004,12 @@ fn check_flat_qsa_spec(
     manifest: &KernelManifest,
     model: QwenModelSpec,
 ) -> Result<(), ExecutorError> {
-    let constants = BTreeMap::from([
-        ("BLOCK_M".to_owned(), 16),
-        ("BLOCK_N".to_owned(), 32),
-        ("D".to_owned(), model.qsa_head_dim as u32),
-        ("DIRECT".to_owned(), 1),
-        ("HEADS".to_owned(), model.qsa_num_heads as u32),
-        ("KV_HEADS".to_owned(), model.qsa_kv_heads as u32),
-        ("PAGE".to_owned(), PAGE as u32),
-        ("QKV_STRIDE".to_owned(), model.qsa_qkv_index_rows() as u32),
-        ("SEL_STRIDE".to_owned(), SELECTION_STRIDE as u32),
-    ]);
     if spec.cubin != "qsa_attention_direct_pages.cubin"
         || spec.entry_symbol != "qsa_attention_direct_pages_kernel"
         || spec.grid != Grid::parse("(M, 2, 1)")?
         || spec.num_warps != 4
         || spec.shared_memory_bytes != 40_960
-        || spec.constexprs != constants
+        || spec.constexprs != qsa_attention_constants(model, 1)
         || !spec.variants.is_empty()
         || !unique_qsa_cubin(spec, manifest)
     {
@@ -19484,43 +12031,19 @@ fn check_decode_fast_qsa_spec(
             "qsa_decode_scores5_direct.cubin",
             "qsa_decode_scores5_direct_kernel",
             "(B, cdiv(N, 64), 1)",
-            BTreeMap::from([
-                ("INDEX_HEADS".to_owned(), qsa::INDEX_HEADS as u32),
-                ("HEADS_PAD".to_owned(), 32),
-                ("D".to_owned(), INDEX_DIM as u32),
-                ("RATIO".to_owned(), COMPRESS_RATIO as u32),
-                ("PAGE".to_owned(), PAGE as u32),
-                ("BLOCK_N".to_owned(), 64),
-            ]),
+            qsa_score_constants(32),
         ),
         qsa::DECODE_FAST_SCORES => (
             "qsa_index_scores_direct.cubin",
             "qsa_index_scores_direct_kernel",
             "(M, cdiv(N, 64), 1)",
-            BTreeMap::from([
-                ("INDEX_HEADS".to_owned(), qsa::INDEX_HEADS as u32),
-                ("HEADS_PAD".to_owned(), 16),
-                ("D".to_owned(), INDEX_DIM as u32),
-                ("RATIO".to_owned(), COMPRESS_RATIO as u32),
-                ("PAGE".to_owned(), PAGE as u32),
-                ("BLOCK_N".to_owned(), 64),
-            ]),
+            qsa_score_constants(16),
         ),
         qsa::DECODE_FAST_ATTENTION_SPLIT => (
             "qsa_attention_split_direct.cubin",
             "qsa_attention_split_direct_kernel",
             "(M, 2, N)",
-            BTreeMap::from([
-                ("BLOCK_M".to_owned(), 16),
-                ("BLOCK_N".to_owned(), 32),
-                ("D".to_owned(), model.qsa_head_dim as u32),
-                ("DIRECT".to_owned(), 0),
-                ("HEADS".to_owned(), model.qsa_num_heads as u32),
-                ("KV_HEADS".to_owned(), model.qsa_kv_heads as u32),
-                ("PAGE".to_owned(), PAGE as u32),
-                ("QKV_STRIDE".to_owned(), model.qsa_qkv_index_rows() as u32),
-                ("SEL_STRIDE".to_owned(), SELECTION_STRIDE as u32),
-            ]),
+            qsa_attention_constants(model, 0),
         ),
         _ => unreachable!(),
     };
@@ -19602,12 +12125,25 @@ fn load_qsa_kernels<'ctx>(
     Ok(())
 }
 
-fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
+fn read_text(path: &Path) -> Result<String, ExecutorError> {
+    std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
         path: path.to_owned(),
         source,
-    })?;
-    let tuning = W8a16Tuning::parse(&text)?;
+    })
+}
+
+fn check_tuned_variant(spec: &KernelSpec, variant: &str) -> Result<(), ExecutorError> {
+    if variant != DEFAULT_VARIANT && spec.variant(variant).is_none() {
+        return Err(ExecutorError::Tuning(format!(
+            "unknown {} variant {variant}",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
+fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorError> {
+    let tuning = W8a16Tuning::parse(&read_text(path)?)?;
     for entry in &tuning.entries {
         if entry.variant.starts_with("gemv_") && entry.m_max > GEMV_MAX_M {
             return Err(ExecutorError::Tuning(format!(
@@ -19632,17 +12168,7 @@ fn load_tuning(path: &Path, spec: &KernelSpec) -> Result<W8a16Tuning, ExecutorEr
                 QwenModelSpec::QWEN4_35B_A3B.moe_intermediate
             )));
         }
-        if entry.variant != DEFAULT_VARIANT
-            && !spec
-                .variants
-                .iter()
-                .any(|variant| variant.name == entry.variant)
-        {
-            return Err(ExecutorError::Tuning(format!(
-                "unknown w8a16_gemm variant {}",
-                entry.variant
-            )));
-        }
+        check_tuned_variant(spec, &entry.variant)?;
     }
     Ok(tuning)
 }
@@ -19652,11 +12178,7 @@ fn load_moe_tuning(
     gate_up: &KernelSpec,
     down: &KernelSpec,
 ) -> Result<MoeTuning, ExecutorError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ExecutorError::Io {
-        path: path.to_owned(),
-        source,
-    })?;
-    let tuning = MoeTuning::parse(&text)?;
+    let tuning = MoeTuning::parse(&read_text(path)?)?;
     for entry in &tuning.entries {
         let spec = match entry.kernel.as_str() {
             "nvfp4_gate_up" => gate_up,
@@ -19674,17 +12196,7 @@ fn load_moe_tuning(
                 entry.kernel, entry.variant
             )));
         }
-        if entry.variant != DEFAULT_VARIANT
-            && !spec
-                .variants
-                .iter()
-                .any(|variant| variant.name == entry.variant)
-        {
-            return Err(ExecutorError::Tuning(format!(
-                "unknown {} variant {}",
-                entry.kernel, entry.variant
-            )));
-        }
+        check_tuned_variant(spec, &entry.variant)?;
     }
     Ok(tuning)
 }
@@ -19719,50 +12231,37 @@ fn quantize_w8a16_rows(
     Ok(())
 }
 
-/// Quantizes only the source rows named by `row_ids` (in order, repeats
-/// allowed for GEMV-block pads), with exactly [`quantize_w8a16_rows`]'s
-/// per-row formula applied to the gathered rows.
-fn quantize_gathered_w8a16_rows(
-    source: &[u16],
-    columns: usize,
-    row_ids: &[i32],
-    quantized: &mut [i8],
-    scales: &mut [f32],
-) -> Result<(), ExecutorError> {
-    if columns == 0
-        || !source.len().is_multiple_of(columns)
-        || quantized.len() != row_ids.len() * columns
-        || scales.len() != row_ids.len()
-    {
-        return Err(ExecutorError::InvalidPackage(
-            "invalid gathered W8A16 quantization shapes".to_owned(),
-        ));
+fn bf16_tensor<'a, 'ctx>(
+    tensors: &'a HashMap<String, TensorBuffer<'ctx>>,
+    name: &str,
+) -> Result<&'a DeviceBuffer<'ctx, u16>, ExecutorError> {
+    match tensors.get(name) {
+        Some(TensorBuffer::Bf16(buffer)) => Ok(buffer),
+        _ => Err(ExecutorError::MissingTensor(name.to_owned())),
     }
-    let source_rows = source.len() / columns;
-    let mut gathered = Vec::with_capacity(row_ids.len() * columns);
-    for &id in row_ids {
-        let row = usize::try_from(id).map_err(|_| {
-            ExecutorError::InvalidPackage(format!("gathered lm_head row {id} is negative"))
-        })?;
-        if row >= source_rows {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "gathered lm_head row {id} is outside 0..{source_rows}"
-            )));
-        }
-        gathered.extend_from_slice(&source[row * columns..(row + 1) * columns]);
-    }
-    quantize_w8a16_rows(&gathered, columns, quantized, scales)
 }
 
-fn read_range<'ctx, T: crate::cuda::Element>(
+/// Reads the `elements` values of an uploaded BF16 tensor back to the host.
+fn read_bf16<'ctx>(
     stream: &Stream<'ctx>,
-    source: &DeviceBuffer<'ctx, T>,
-    offset: usize,
-    len: usize,
-) -> Result<Vec<T>, ExecutorError> {
-    let host = stream.allocate_pinned::<T>(len)?;
-    stream.copy_to_host_range(source, offset, &host)?;
-    Ok(host.as_slice()?.to_vec())
+    tensors: &HashMap<String, TensorBuffer<'ctx>>,
+    name: &str,
+    elements: usize,
+) -> Result<Vec<u16>, ExecutorError> {
+    let buffer = bf16_tensor(tensors, name)?;
+    // shortcut: shorter tensors are zero-padded so the mock's 1-element placeholders load;
+    // real packages are SHA-256 checked against their manifest shapes before this point.
+    if buffer.len() > elements {
+        return Err(ExecutorError::InvalidPackage(format!(
+            "{name} has {} elements, expected {elements}",
+            buffer.len()
+        )));
+    }
+    let host = stream.allocate_pinned::<u16>(buffer.len())?;
+    stream.copy_to_host_range(buffer, 0, &host)?;
+    let mut bits = host.as_slice()?.to_vec();
+    bits.resize(elements, 0);
+    Ok(bits)
 }
 
 /// Builds the int8 shared-expert copies for one layer from its uploaded
@@ -19791,52 +12290,17 @@ fn quantize_shared_expert<'ctx>(
             model.shared_down_k(),
         ),
     ] {
-        let name = format!("layers.{layer}.mlp.{weight}");
-        let Some(TensorBuffer::Bf16(buffer)) = tensors.get(&name) else {
-            return Err(ExecutorError::MissingTensor(name));
-        };
-        // shortcut: shorter tensors are zero-padded so the mock's 1-element placeholders load;
-        // real packages are SHA-256 checked against their manifest shapes before this point.
-        if buffer.len() > rows * k {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "{name} has {} elements, expected {}",
-                buffer.len(),
-                rows * k
-            )));
-        }
-        let mut bits = read_range(stream, buffer, 0, buffer.len())?;
-        bits.resize(rows * k, 0);
-        let mut quantized = vec![0_i8; rows * k];
-        let mut scales = vec![0.0_f32; rows];
-        quantize_w8a16_rows(&bits, k, &mut quantized, &mut scales)?;
-        let q_bytes: Vec<u8> = quantized.iter().map(|value| *value as u8).collect();
-        upload_tensor(
-            ctx,
-            stream,
-            &format!("layers.{layer}.mlp.{q_name}"),
-            DType::I8,
-            &q_bytes,
-            tensors,
-        )?;
-        let scale_bytes: Vec<u8> = scales
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        upload_tensor(
-            ctx,
-            stream,
-            &format!("layers.{layer}.mlp.{scale_name}"),
-            DType::F32,
-            &scale_bytes,
-            tensors,
-        )?;
+        let name = |suffix: &str| format!("layers.{layer}.mlp.{suffix}");
+        let (weight, q_name, scale_name) = (name(weight), name(q_name), name(scale_name));
+        quantize_bf16_tensor(ctx, stream, tensors, &weight, &q_name, &scale_name, rows, k)?;
     }
     stream.record_event()?.synchronize()?;
     Ok(())
 }
 
-/// CPU fallback quantizer for `--int8-projections` when running against a legacy 19-entry
-/// `marlin_dense` pack without `marlin_dense_quantize_bf16_rows`.
+/// CPU quantizer for `--shared-int8`, and for `--int8-projections` when running against a legacy
+/// 19-entry `marlin_dense` pack without `marlin_dense_quantize_bf16_rows`. Callers wait for the
+/// uploads it queues.
 #[allow(clippy::too_many_arguments)]
 fn quantize_bf16_tensor<'ctx>(
     ctx: &'ctx Context,
@@ -19848,18 +12312,7 @@ fn quantize_bf16_tensor<'ctx>(
     rows: usize,
     k: usize,
 ) -> Result<(), ExecutorError> {
-    let Some(TensorBuffer::Bf16(buffer)) = tensors.get(name) else {
-        return Err(ExecutorError::MissingTensor(name.to_owned()));
-    };
-    if buffer.len() > rows * k {
-        return Err(ExecutorError::InvalidPackage(format!(
-            "{name} has {} elements, expected {}",
-            buffer.len(),
-            rows * k
-        )));
-    }
-    let mut bits = read_range(stream, buffer, 0, buffer.len())?;
-    bits.resize(rows * k, 0);
+    let bits = read_bf16(stream, tensors, name, rows * k)?;
     let mut quantized = vec![0_i8; rows * k];
     let mut scales = vec![0.0_f32; rows];
     quantize_w8a16_rows(&bits, k, &mut quantized, &mut scales)?;
@@ -19870,7 +12323,6 @@ fn quantize_bf16_tensor<'ctx>(
         .flat_map(|value| value.to_le_bytes())
         .collect();
     upload_tensor(ctx, stream, scale_name, DType::F32, &scale_bytes, tensors)?;
-    stream.record_event()?.synchronize()?;
     Ok(())
 }
 
@@ -19897,22 +12349,7 @@ fn concat_fused_mlp_weight<'ctx>(
     .zip(&slices)
     {
         let name = format!("layers.{layer}.mlp.{weight}");
-        let Some(TensorBuffer::Bf16(buffer)) = tensors.get(&name) else {
-            return Err(ExecutorError::MissingTensor(name));
-        };
-        // As in `quantize_shared_expert`: shorter tensors are
-        // zero-padded so the mock's 1-element placeholders load; real
-        // packages are hash-checked against their manifest shapes.
-        if buffer.len() > slice.rows * hidden_size {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "{name} has {} elements, expected {}",
-                buffer.len(),
-                slice.rows * hidden_size
-            )));
-        }
-        let mut bits = read_range(stream, buffer, 0, buffer.len())?;
-        bits.resize(slice.rows * hidden_size, 0);
-        parts.push(bits);
+        parts.push(read_bf16(stream, tensors, &name, slice.rows * hidden_size)?);
     }
     let fused = concat_fused_mlp_bits_for(model, &parts[0], &parts[1], &parts[2]);
     let bytes: Vec<u8> = fused.iter().flat_map(|bits| bits.to_le_bytes()).collect();
@@ -19993,19 +12430,9 @@ struct QsaCaches<'ctx> {
 }
 
 impl<'ctx> QsaCaches<'ctx> {
-    /// Bytes of `key`, `value`, `compressed`, `ring`, optional k8 `ring_snapshots`, and optional `tree_compressed`.
-    fn slot_bytes_with_tree(
-        slots: usize,
-        max_context: usize,
-        slot_stride: usize,
-        tree_enabled: bool,
-    ) -> usize {
-        let ring_snap = if slot_stride > MAX_TOKENS || tree_enabled {
-            slot_stride * INDEX_DIM
-        } else {
-            0
-        };
-        let tree_comp = if tree_enabled {
+    /// Bytes of `key`, `value`, `compressed`, `ring` and optional k8 `ring_snapshots`.
+    fn slot_bytes(slots: usize, max_context: usize, slot_stride: usize) -> usize {
+        let ring_snap = if slot_stride > MAX_TOKENS {
             slot_stride * INDEX_DIM
         } else {
             0
@@ -20014,8 +12441,7 @@ impl<'ctx> QsaCaches<'ctx> {
             * (2 * max_context * QSA_ROW
                 + max_context / COMPRESS_RATIO * INDEX_DIM
                 + RING * INDEX_DIM
-                + ring_snap
-                + tree_comp)
+                + ring_snap)
     }
 
     fn step_scratch_bytes(model: QwenModelSpec, max_context: usize, flat: usize) -> usize {
@@ -20023,15 +12449,14 @@ impl<'ctx> QsaCaches<'ctx> {
             + 4 * flat * (SELECTION_STRIDE + max_context / COMPRESS_RATIO)
     }
 
-    fn device_bytes_with_tree(
+    fn device_bytes(
         model: QwenModelSpec,
         slots: usize,
         max_context: usize,
         slot_stride: usize,
         flat: usize,
-        tree_enabled: bool,
     ) -> usize {
-        Self::slot_bytes_with_tree(slots, max_context, slot_stride, tree_enabled)
+        Self::slot_bytes(slots, max_context, slot_stride)
             + Self::step_scratch_bytes(model, max_context, flat)
     }
 
@@ -20053,7 +12478,6 @@ impl<'ctx> QsaCaches<'ctx> {
         max_context: usize,
         slot_stride: usize,
         flat: usize,
-        tree_enabled: bool,
         shared_step: Option<(
             &DeviceBuffer<'ctx, u16>,
             &DeviceBuffer<'ctx, i32>,
@@ -20064,7 +12488,7 @@ impl<'ctx> QsaCaches<'ctx> {
         let value = ctx.allocate(slots * max_context * QSA_ROW)?;
         let compressed = ctx.allocate(slots * max_context / COMPRESS_RATIO * INDEX_DIM)?;
         let ring = ctx.allocate(slots * RING * INDEX_DIM)?;
-        let ring_snapshots = (slot_stride > MAX_TOKENS || tree_enabled)
+        let ring_snapshots = (slot_stride > MAX_TOKENS)
             .then(|| ctx.allocate(slots * slot_stride * INDEX_DIM))
             .transpose()?;
         let (gated, selection, scores) = if let Some((gated, selection, scores)) = shared_step {
@@ -20414,8 +12838,8 @@ struct StatePools<'ctx> {
 }
 
 impl<'ctx> StatePools<'ctx> {
-    fn recurrent_rows(slots: usize, recurrent_slot_stride: usize, extra_shared: usize) -> usize {
-        1 + slots * recurrent_slot_stride + extra_shared
+    fn recurrent_rows(slots: usize, recurrent_slot_stride: usize) -> usize {
+        1 + slots * recurrent_slot_stride
     }
 
     /// Bytes of `conv`, `recurrent` and `conv_snapshots`, the pools with one region per slot.
@@ -20424,14 +12848,13 @@ impl<'ctx> StatePools<'ctx> {
         slots: usize,
         conv_slot_stride: usize,
         recurrent_slot_stride: usize,
-        extra_shared: usize,
         delta_replay: bool,
     ) -> usize {
         let conv_dim = model.gdn_conv_dim();
         let conv_hist = model.gdn_conv_history_elements();
         let rec_elems = model.gdn_recurrent_elements();
         2 * ((slots + 1) * conv_dim * 7 + slots * conv_slot_stride * conv_hist)
-            + 4 * Self::recurrent_rows(slots, recurrent_slot_stride, extra_shared) * rec_elems
+            + 4 * Self::recurrent_rows(slots, recurrent_slot_stride) * rec_elems
             + if delta_replay {
                 GdnDeltaReplayPool::device_bytes(model, slots)
             } else {
@@ -20444,7 +12867,6 @@ impl<'ctx> StatePools<'ctx> {
         slots: usize,
         conv_slot_stride: usize,
         recurrent_slot_stride: usize,
-        extra_shared: usize,
         delta_replay: bool,
     ) -> usize {
         let conv_dim = model.gdn_conv_dim();
@@ -20454,7 +12876,6 @@ impl<'ctx> StatePools<'ctx> {
             slots,
             conv_slot_stride,
             recurrent_slot_stride,
-            extra_shared,
             delta_replay,
         ) + 2 * conv_dim * 7
             + 4 * recurrent_slot_stride * rec_elems
@@ -20466,7 +12887,6 @@ impl<'ctx> StatePools<'ctx> {
         slots: usize,
         conv_slot_stride: usize,
         recurrent_slot_stride: usize,
-        extra_shared: usize,
         delta_replay: bool,
     ) -> Result<Self, ExecutorError> {
         let delta_replay = if delta_replay {
@@ -20481,9 +12901,8 @@ impl<'ctx> StatePools<'ctx> {
             model,
             recurrent_slot_stride,
             conv: ctx.allocate((slots + 1) * conv_dim * 7)?,
-            recurrent: ctx.allocate(
-                Self::recurrent_rows(slots, recurrent_slot_stride, extra_shared) * rec_elems,
-            )?,
+            recurrent: ctx
+                .allocate(Self::recurrent_rows(slots, recurrent_slot_stride) * rec_elems)?,
             conv_snapshots: ctx.allocate(slots * conv_slot_stride * conv_hist)?,
             zero_conv: ctx.allocate(conv_dim * 7)?,
             zero_recurrent: ctx.allocate(recurrent_slot_stride * rec_elems)?,
@@ -20535,25 +12954,10 @@ impl<'ctx> StatePools<'ctx> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeviceHasPending {
-    Unknown,
-    AllZero,
-    AllOne,
-    Mixed,
-}
-
 struct Scratch<'ctx> {
-    model: QwenModelSpec,
     inputs: DeviceBuffer<'ctx, u16>,
     streams_a: DeviceBuffer<'ctx, u16>,
     streams_b: DeviceBuffer<'ctx, u16>,
-    /// Dedicated GPU-1 second peer receive slot (`[flat, HC_WIDTH]`), allocated only when
-    /// `options.pp_prefill_async_dma && final_head && !mtp_head` (Wave P2; 0 B otherwise).
-    peer_recv_staging: Option<DeviceBuffer<'ctx, u16>>,
-    /// Dedicated GPU-1 pre-uploaded MTP normed-embed buffer (`[flat, HIDDEN_SIZE]`), allocated
-    /// only when `options.pp_prefill_async_dma && mtp_head` (Wave P2; 0 B otherwise).
-    mtp_embed_device: Option<DeviceBuffer<'ctx, u16>>,
     normed: DeviceBuffer<'ctx, u16>,
     down_projection: DeviceBuffer<'ctx, u16>,
     lowrank: DeviceBuffer<'ctx, u16>,
@@ -20599,7 +13003,7 @@ struct Scratch<'ctx> {
     expert_block_count: DeviceBuffer<'ctx, i32>,
     expert_act: DeviceBuffer<'ctx, u16>,
     expert_partial: DeviceBuffer<'ctx, u16>,
-    /// Fused MLP-input GEMM output `[flat, FUSED_MLP_N]` for
+    /// Fused MLP-input GEMM output `[flat, fused_mlp_n]` for
     /// [`SmallGemm::Fused`]; split into the router/shared buffers below.
     small_gemm_fused: DeviceBuffer<'ctx, u16>,
     shared_gate_up: DeviceBuffer<'ctx, u16>,
@@ -20615,35 +13019,13 @@ struct Scratch<'ctx> {
     recurrent_accepted: DeviceBuffer<'ctx, i32>,
     has_pending: DeviceBuffer<'ctx, i32>,
     ones: DeviceBuffer<'ctx, i32>,
-    device_has_pending: DeviceHasPending,
-    /// Capture-only isolated-step inputs, one slot per layer after the first.
-    inject_streams: DeviceBuffer<'ctx, u16>,
-    inject_block: DeviceBuffer<'ctx, u16>,
-    inject_injection: DeviceBuffer<'ctx, u16>,
-    inject_has_pending: DeviceBuffer<'ctx, i32>,
     head_sample: DeviceBuffer<'ctx, u16>,
     head_logits: DeviceBuffer<'ctx, u16>,
     head_argmax: DeviceBuffer<'ctx, i32>,
     /// Padded output scratch for `--int8-projections` shapes whose N pads to a multiple of 128.
     int8_padded_output: Option<DeviceBuffer<'ctx, u16>>,
-    router_ids_history: DeviceBuffer<'ctx, i32>,
-    router_weights_history: DeviceBuffer<'ctx, f32>,
-    /// `--dump-worst` only (one dummy element otherwise): native MoE inputs.
-    moe_input_history: DeviceBuffer<'ctx, u16>,
-    diagnostics: bool,
-    output_streams: DeviceBuffer<'ctx, u16>,
-    output_pending_block: DeviceBuffer<'ctx, u16>,
-    output_pending_injection: DeviceBuffer<'ctx, u16>,
-    flat: usize,
     output_compact: Box<[Box<[usize]>]>,
     output_tokens: [usize; MAX_REQUESTS],
-    output_generation: [u64; MAX_REQUESTS],
-    /// Slots staged by the latest step: only their rows are in `streams_a`.
-    latest_step: [bool; MAX_REQUESTS],
-    /// Wave P4a: true when the latest batched MTP absorb compacted each request's
-    /// last row into `streams_a[0..batch]` via `mtp_gather_last_rows_cuda`.
-    last_step_head_compacted: bool,
-    output_compacted_row: [usize; MAX_REQUESTS],
 }
 
 #[derive(Clone, Copy)]
@@ -20651,13 +13033,9 @@ struct ScratchConfig {
     model: QwenModelSpec,
     layers: usize,
     final_head: bool,
-    head_vocab_rows: usize,
-    diagnostics: bool,
     fused_gdn: bool,
     gdn_chunk_cuda: bool,
     gdn_chunk_v5: bool,
-    #[cfg(test)]
-    gdn_fused_norm: bool,
     small_gemm_fused: bool,
     flat: usize,
     decode_slot_stride: usize,
@@ -20666,29 +13044,11 @@ struct ScratchConfig {
     splitk_partials_elems: usize,
     prefill_last_logits_compact: bool,
     int8_padded_rows: usize,
-    peer_recv_staging: bool,
-    mtp_embed_staging: bool,
 }
 
 impl ScratchConfig {
-    fn outputs_rows(self) -> usize {
-        if self.slim && !self.diagnostics {
-            0
-        } else {
-            self.flat * self.layers
-        }
-    }
-
-    fn inject_rows(self) -> usize {
-        if self.slim {
-            1
-        } else {
-            (self.layers.saturating_sub(1) * self.flat).max(1)
-        }
-    }
-
     fn router_logits_layers(self) -> usize {
-        if self.slim && !self.diagnostics {
+        if self.slim {
             usize::from(self.layers > 0)
         } else {
             self.layers
@@ -20725,11 +13085,8 @@ impl<'ctx> Scratch<'ctx> {
         let top_k = m.top_k;
         let inter = m.moe_intermediate;
         let flat = cfg.flat;
-        let outputs = cfg.outputs_rows();
         let head_flat = if cfg.final_head { flat } else { 0 };
         let head_logits_rows = cfg.head_logits_rows();
-        let diagnostics_rows = if cfg.diagnostics { outputs } else { 0 };
-        let inject = cfg.inject_rows();
         let router_logits_elems = cfg.router_logits_layers() * flat * m.experts;
         let fused_bf16 = if cfg.small_gemm_fused {
             flat * m.fused_mlp_n()
@@ -20737,12 +13094,6 @@ impl<'ctx> Scratch<'ctx> {
             1
         };
         let int8_padded = cfg.int8_padded_rows * INT8_PADDED_N;
-        let peer_recv_staging = if cfg.peer_recv_staging {
-            flat * hc_w
-        } else {
-            0
-        };
-        let mtp_embed_staging = if cfg.mtp_embed_staging { flat * h } else { 0 };
         let bf16 = flat
             * (5 * hc_w
                 + m.hc_down_n
@@ -20763,15 +13114,8 @@ impl<'ctx> Scratch<'ctx> {
             + fused_bf16
             + router_logits_elems
             + (head_flat * h).max(1)
-            + (head_logits_rows * cfg.head_vocab_rows).max(1)
-            + (diagnostics_rows * h).max(1)
-            + (outputs * hc_w).max(1)
-            + (outputs * h).max(1)
-            + (outputs * hc).max(1)
-            + inject * (hc_w + h + hc)
-            + int8_padded
-            + peer_recv_staging
-            + mtp_embed_staging;
+            + (head_logits_rows * m.vocab_size).max(1)
+            + int8_padded;
         let prepared = if cfg.fused_gdn {
             flat * (2 * key_dim + 2 * hv)
         } else {
@@ -20791,18 +13135,11 @@ impl<'ctx> Scratch<'ctx> {
             + MAX_REQUESTS * (1 + 2 * cfg.decode_slot_stride + 1 + 2)
             + 1
             + 1
-            + inject
             + head_flat.max(1)
-            + (outputs * top_k).max(1)
-            + (outputs * top_k).max(1)
             + prepared;
-        #[cfg(test)]
-        assert!(!cfg.gdn_fused_norm);
         2 * bf16 + 4 * four_byte + gdn_chunk_bytes
     }
 
-    /// Step-output snapshots are kept for every executed layer (or omitted as 1-element
-    /// placeholders under `--qwen-slim-scratch`).
     fn new(ctx: &'ctx Context, cfg: ScratchConfig) -> Result<Self, ExecutorError> {
         let m = cfg.model;
         let h = m.hidden_size;
@@ -20817,24 +13154,12 @@ impl<'ctx> Scratch<'ctx> {
         let top_k = m.top_k;
         let inter = m.moe_intermediate;
         let flat = cfg.flat;
-        let outputs = cfg.outputs_rows();
         let head_flat = if cfg.final_head { flat } else { 0 };
         let head_logits_rows = cfg.head_logits_rows();
-        let diagnostics_rows = if cfg.diagnostics { outputs } else { 0 };
-        let inject = cfg.inject_rows();
         Ok(Self {
-            model: m,
             inputs: ctx.allocate(flat * hc_w)?,
             streams_a: ctx.allocate(flat * hc_w)?,
             streams_b: ctx.allocate(flat * hc_w)?,
-            peer_recv_staging: cfg
-                .peer_recv_staging
-                .then(|| ctx.allocate(flat * hc_w))
-                .transpose()?,
-            mtp_embed_device: cfg
-                .mtp_embed_staging
-                .then(|| ctx.allocate(flat * h))
-                .transpose()?,
             normed: ctx.allocate(flat * hc_w)?,
             down_projection: ctx.allocate(flat * m.hc_down_n)?,
             lowrank: ctx.allocate(flat * m.hc_lowrank)?,
@@ -20874,7 +13199,7 @@ impl<'ctx> Scratch<'ctx> {
             core: ctx.allocate(flat * val_dim)?,
             gated: ctx.allocate(flat * val_dim)?,
             gdn_output: ctx.allocate(flat * h)?,
-            router_logits: if cfg.slim && !cfg.diagnostics && cfg.layers > 0 {
+            router_logits: if cfg.slim && cfg.layers > 0 {
                 let shared = ctx.allocate(flat * m.experts)?;
                 (0..cfg.layers).map(|_| shared.share()).collect()
             } else {
@@ -20908,198 +13233,19 @@ impl<'ctx> Scratch<'ctx> {
             recurrent_accepted: ctx.allocate(MAX_REQUESTS)?,
             has_pending: ctx.allocate(flat)?,
             ones: ctx.allocate(flat)?,
-            device_has_pending: DeviceHasPending::Unknown,
-            inject_streams: ctx.allocate(inject * hc_w)?,
-            inject_block: ctx.allocate(inject * h)?,
-            inject_injection: ctx.allocate(inject * hc)?,
-            inject_has_pending: ctx.allocate(inject)?,
             // Zero-length buffers are rejected; one dummy element stands in when unused.
             head_sample: ctx.allocate((head_flat * h).max(1))?,
-            head_logits: ctx.allocate((head_logits_rows * cfg.head_vocab_rows).max(1))?,
+            head_logits: ctx.allocate((head_logits_rows * m.vocab_size).max(1))?,
             head_argmax: ctx.allocate(head_flat.max(1))?,
             int8_padded_output: (cfg.int8_padded_rows > 0)
                 .then(|| ctx.allocate(cfg.int8_padded_rows * INT8_PADDED_N))
                 .transpose()?,
-            router_ids_history: ctx.allocate((outputs * top_k).max(1))?,
-            router_weights_history: ctx.allocate((outputs * top_k).max(1))?,
-            moe_input_history: ctx.allocate((diagnostics_rows * h).max(1))?,
-            diagnostics: cfg.diagnostics,
-            output_streams: ctx.allocate((outputs * hc_w).max(1))?,
-            output_pending_block: ctx.allocate((outputs * h).max(1))?,
-            output_pending_injection: ctx.allocate((outputs * hc).max(1))?,
-            flat,
             output_compact: (0..MAX_REQUESTS)
                 .map(|_| vec![0; flat].into_boxed_slice())
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             output_tokens: [0; MAX_REQUESTS],
-            output_generation: [0; MAX_REQUESTS],
-            latest_step: [false; MAX_REQUESTS],
-            last_step_head_compacted: false,
-            output_compacted_row: [0; MAX_REQUESTS],
         })
-    }
-
-    /// Copies the layer's step outputs into its rows of the output arrays. Rows are in compact
-    /// token order, so each array is one copy per layer whatever the batch shape.
-    fn save_snapshots(
-        &self,
-        stream: &Stream<'ctx>,
-        position: usize,
-        tokens: usize,
-    ) -> Result<(), ExecutorError> {
-        let first = position * self.flat;
-        let h = self.model.hidden_size;
-        let hc_w = self.model.hc_width();
-        let hc = self.model.hc_streams;
-        let top_k = self.model.top_k;
-        for (source, target, width) in [
-            (&self.streams_b, &self.output_streams, hc_w),
-            (&self.pending_block, &self.output_pending_block, h),
-            (&self.pending_injection, &self.output_pending_injection, hc),
-        ] {
-            stream.copy_device_range(source, 0, target, first * width, tokens * width)?;
-        }
-        stream.copy_device_range(
-            &self.router_ids,
-            0,
-            &self.router_ids_history,
-            first * top_k,
-            tokens * top_k,
-        )?;
-        stream.copy_device_range(
-            &self.router_weights,
-            0,
-            &self.router_weights_history,
-            first * top_k,
-            tokens * top_k,
-        )?;
-        if self.diagnostics {
-            // save_snapshots runs right after launch_moe, while mlp_input holds this layer's rows.
-            stream.copy_device_range(
-                &self.mlp_input,
-                0,
-                &self.moe_input_history,
-                first * h,
-                tokens * h,
-            )?;
-        }
-        Ok(())
-    }
-}
-
-/// Per-layer inputs of isolated requests: `[layer - 1, compact token, ...]`, staged with the
-/// step's inputs and copied over the previous layer's outputs before each layer's entry combine.
-struct LayerInputs<'ctx> {
-    model: QwenModelSpec,
-    flat: usize,
-    /// Whether the current step has any isolated request.
-    used: bool,
-    /// (first compact row, tokens) of each isolated request in the current step.
-    rows: Vec<(usize, usize)>,
-    staged_streams: PinnedBuffer<'ctx, u16>,
-    staged_block: PinnedBuffer<'ctx, u16>,
-    staged_injection: PinnedBuffer<'ctx, u16>,
-    streams: DeviceBuffer<'ctx, u16>,
-    block: DeviceBuffer<'ctx, u16>,
-    injection: DeviceBuffer<'ctx, u16>,
-}
-
-impl<'ctx> LayerInputs<'ctx> {
-    fn token_elements(model: QwenModelSpec) -> usize {
-        model.hc_width() + model.hidden_size + model.hc_streams
-    }
-
-    fn device_bytes(model: QwenModelSpec, layers: usize, flat: usize) -> usize {
-        2 * layers.saturating_sub(1).max(1) * flat * Self::token_elements(model)
-    }
-
-    fn new(
-        ctx: &'ctx Context,
-        model: QwenModelSpec,
-        layers: usize,
-        flat: usize,
-    ) -> Result<Self, ExecutorError> {
-        let rows = layers.saturating_sub(1).max(1) * flat;
-        let hc_w = model.hc_width();
-        let h = model.hidden_size;
-        let hc = model.hc_streams;
-        Ok(Self {
-            model,
-            flat,
-            used: false,
-            rows: Vec::new(),
-            staged_streams: ctx.allocate_pinned(rows * hc_w)?,
-            staged_block: ctx.allocate_pinned(rows * h)?,
-            staged_injection: ctx.allocate_pinned(rows * hc)?,
-            streams: ctx.allocate(rows * hc_w)?,
-            block: ctx.allocate(rows * h)?,
-            injection: ctx.allocate(rows * hc)?,
-        })
-    }
-
-    fn stage(
-        &mut self,
-        batch: &[DecodeRequest],
-        compact: &[Box<[usize]>],
-    ) -> Result<(), ExecutorError> {
-        let flat = self.flat;
-        let hc_w = self.model.hc_width();
-        let h = self.model.hidden_size;
-        let hc = self.model.hc_streams;
-        self.rows.clear();
-        for decode in batch
-            .iter()
-            .filter(|decode| !decode.layer_inputs.is_empty())
-        {
-            let slot = decode.request.slot_index();
-            // A request's tokens are contiguous in compact order (stage_inputs).
-            self.rows.push((compact[slot][0], decode.token_count_for(self.model)));
-            for (layer, input) in decode.layer_inputs.iter().enumerate() {
-                for token in 0..decode.token_count_for(self.model) {
-                    let row = layer * flat + compact[slot][token];
-                    for (source, target, width) in [
-                        (&input.streams_bf16, &mut self.staged_streams, hc_w),
-                        (&input.block_bf16, &mut self.staged_block, h),
-                        (&input.injection_bf16, &mut self.staged_injection, hc),
-                    ] {
-                        target.as_mut_slice()?[row * width..(row + 1) * width]
-                            .copy_from_slice(&source[token * width..(token + 1) * width]);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Overwrites the isolated requests' rows of the layer at `position`'s entry buffers.
-    fn apply(
-        &self,
-        stream: &Stream<'ctx>,
-        scratch: &Scratch<'ctx>,
-        position: usize,
-    ) -> Result<(), ExecutorError> {
-        let flat = self.flat;
-        let hc_w = self.model.hc_width();
-        let h = self.model.hidden_size;
-        let hc = self.model.hc_streams;
-        for &(first, tokens) in &self.rows {
-            let row = (position - 1) * flat + first;
-            for (source, target, width) in [
-                (&self.streams, &scratch.streams_b, hc_w),
-                (&self.block, &scratch.pending_block, h),
-                (&self.injection, &scratch.pending_injection, hc),
-            ] {
-                stream.copy_device_range(
-                    source,
-                    row * width,
-                    target,
-                    first * width,
-                    tokens * width,
-                )?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -21335,30 +13481,18 @@ fn load_offloaded_layer_raw_tensors<'ctx>(
         let name = format!("layers.{layer}.mlp.experts.{suffix}");
         if let Some((descriptor, ranges)) = host_tensors.and_then(|host| host.device(&name)) {
             let range_bytes: usize = ranges.iter().map(|r| r.byte_length).sum();
-            let zero_tail = usize::try_from(descriptor.zero_tail_bytes).map_err(|_| {
-                ExecutorError::InvalidPackage(format!(
-                    "device zero tail byte length overflow for {name}"
-                ))
-            })?;
-            let byte_length = range_bytes.checked_add(zero_tail).ok_or_else(|| {
-                ExecutorError::InvalidPackage(format!(
-                    "device tensor byte length overflow for {name}"
-                ))
-            })?;
+            let byte_length = with_zero_tail(descriptor, range_bytes)?;
             if let Some(uploader) = offload_uploader.as_deref_mut()
                 && byte_length <= uploader.staging_capacity()
             {
                 if !pending.is_empty() && pending_bytes + byte_length > uploader.staging_capacity()
                 {
-                    let (staged, hashed, uploaded) = uploader.enqueue_group(
+                    timing.add_upload(uploader.enqueue_group(
                         ctx,
                         stream,
                         std::mem::take(&mut pending),
                         tmp_tensors,
-                    )?;
-                    timing.pinned_staging_seconds += staged.as_secs_f64();
-                    timing.device_range_hash_seconds += hashed.as_secs_f64();
-                    timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                    )?);
                     pending_bytes = 0;
                 }
                 pending.push((descriptor.clone(), ranges));
@@ -21398,8 +13532,7 @@ fn load_offloaded_layer_raw_tensors<'ctx>(
                     &raw,
                     tmp_tensors,
                 )?;
-                timing.pinned_staging_seconds += staged.as_secs_f64();
-                timing.h2d_upload_seconds += uploaded.as_secs_f64();
+                timing.add_upload((staged, Duration::ZERO, uploaded));
             }
             continue;
         }
@@ -21410,16 +13543,11 @@ fn load_offloaded_layer_raw_tensors<'ctx>(
             .ok_or_else(|| ExecutorError::MissingTensor(name.clone()))?;
         let (staged, uploaded) =
             upload_tensor_allow_pageable(ctx, stream, &name, dtype, &bytes, tmp_tensors)?;
-        timing.pinned_staging_seconds += staged.as_secs_f64();
-        timing.h2d_upload_seconds += uploaded.as_secs_f64();
+        timing.add_upload((staged, Duration::ZERO, uploaded));
     }
     if let Some(uploader) = offload_uploader {
         if !pending.is_empty() {
-            let (staged, hashed, uploaded) =
-                uploader.enqueue_group(ctx, stream, pending, tmp_tensors)?;
-            timing.pinned_staging_seconds += staged.as_secs_f64();
-            timing.device_range_hash_seconds += hashed.as_secs_f64();
-            timing.h2d_upload_seconds += uploaded.as_secs_f64();
+            timing.add_upload(uploader.enqueue_group(ctx, stream, pending, tmp_tensors)?);
         }
         let drain_wait = uploader.finish(stream)?;
         timing.h2d_upload_seconds += drain_wait.as_secs_f64();
@@ -21427,15 +13555,42 @@ fn load_offloaded_layer_raw_tensors<'ctx>(
     Ok(())
 }
 
+/// Bytes of a device tensor: its checkpoint ranges and its zero tail.
+fn device_tensor_bytes(descriptor: &DeviceTensorDescriptor) -> u64 {
+    let ranges = descriptor.ranges.iter().map(|range| range.byte_length);
+    descriptor.zero_tail_bytes + ranges.sum::<u64>()
+}
+
+/// `range_bytes` of `descriptor` plus its zero tail, checked for overflow.
+fn with_zero_tail(
+    descriptor: &DeviceTensorDescriptor,
+    range_bytes: usize,
+) -> Result<usize, ExecutorError> {
+    let zero_tail = usize::try_from(descriptor.zero_tail_bytes).map_err(|_| {
+        ExecutorError::InvalidPackage(format!(
+            "device zero tail byte length overflow for {}",
+            descriptor.name
+        ))
+    })?;
+    range_bytes.checked_add(zero_tail).ok_or_else(|| {
+        ExecutorError::InvalidPackage(format!(
+            "device tensor byte length overflow for {}",
+            descriptor.name
+        ))
+    })
+}
+
+fn total_and_largest(sizes: impl Iterator<Item = u64>) -> (u64, u64) {
+    sizes.fold((0, 0), |(total, largest), bytes| {
+        (total + bytes, largest.max(bytes))
+    })
+}
+
 fn split_parallel_load_wall(
     load_wall: Duration,
     read_ns: u128,
     hash_ns: u128,
-    had_ranges: bool,
 ) -> (Duration, Duration) {
-    if !had_ranges {
-        return (Duration::ZERO, Duration::ZERO);
-    }
     let wall_ns = load_wall.as_nanos();
     if wall_ns == 0 {
         return (Duration::ZERO, Duration::ZERO);
@@ -21478,10 +13633,7 @@ impl<'a> LoadPackage<'a> {
         name: &str,
         host: Option<&'b HostTensors>,
     ) -> Option<(DType, &'b [std::num::NonZeroU64], Layout)> {
-        match self {
-            Self::Validated(pkg) => pkg.tensor_metadata_with_host(name, host),
-            Self::SinglePass(pkg) => pkg.tensor_metadata_with_host(name, host),
-        }
+        self.manifest().tensor_metadata_with_host(name, host)
     }
 
     fn verified_tensor_with_host<'b>(
@@ -21576,6 +13728,33 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
         self.staging_bytes
     }
 
+    /// Waits until the next staging slot is free, lets `fill` load a group into it and queue
+    /// its uploads, and records the event that frees the slot. Drains `stream` on an error.
+    fn fill_slot<E: From<CudaError>>(
+        &mut self,
+        stream: &Stream<'ctx>,
+        fill: impl FnOnce(&mut PinnedBuffer<'ctx, u8>) -> Result<UploadTimes, E>,
+    ) -> Result<UploadTimes, E> {
+        let slot = self.slot_index;
+        let filled = (|| {
+            let mut waited = Duration::ZERO;
+            if let Some(prev) = self.slot_events[slot].take() {
+                let wait_started = Instant::now();
+                prev.synchronize()?;
+                waited = wait_started.elapsed();
+            }
+            let (staged, hashed, enqueued) = fill(&mut self.staging_buffers[slot])?;
+            self.slot_events[slot] = Some(stream.record_event()?);
+            Ok((staged, hashed, waited + enqueued))
+        })();
+        if filled.is_ok() {
+            self.slot_index = (slot + 1) % self.staging_buffers.len();
+        } else {
+            self.abort(stream);
+        }
+        filled
+    }
+
     fn enqueue_inline_group(
         &mut self,
         ctx: &'ctx Context,
@@ -21583,46 +13762,19 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
         group: Vec<(usize, &crate::execution_package::TensorDescriptor, &[u8])>,
         tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
         verified_inline: &mut [bool],
-    ) -> Result<(Duration, Duration, Duration), InlineUploadError> {
-        if group.is_empty() {
-            return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
-        }
-        let slot = self.slot_index;
-        let mut uploaded = Duration::ZERO;
-        if let Some(prev) = self.slot_events[slot].take() {
-            let wait_started = Instant::now();
-            if let Err(error) = prev.synchronize() {
-                self.abort(stream);
-                return Err(error.into());
-            }
-            uploaded += wait_started.elapsed();
-        }
-        let (staged, hashed, enqueued) = match enqueue_inline_group_slot(
-            ctx,
-            stream,
-            &mut self.staging_buffers[slot],
-            group,
-            tensors,
-            verified_inline,
-            self.max_workers,
-        ) {
-            Ok(timings) => timings,
-            Err(error) => {
-                self.abort(stream);
-                return Err(error);
-            }
-        };
-        uploaded += enqueued;
-        let event = match stream.record_event() {
-            Ok(event) => event,
-            Err(error) => {
-                self.abort(stream);
-                return Err(error.into());
-            }
-        };
-        self.slot_events[slot] = Some(event);
-        self.slot_index = (slot + 1) % self.staging_buffers.len();
-        Ok((staged, hashed, uploaded))
+    ) -> Result<UploadTimes, InlineUploadError> {
+        let max_workers = self.max_workers;
+        self.fill_slot(stream, |staging| {
+            enqueue_inline_group_slot(
+                ctx,
+                stream,
+                staging,
+                group,
+                tensors,
+                verified_inline,
+                max_workers,
+            )
+        })
     }
 
     fn enqueue_group(
@@ -21631,47 +13783,21 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
         stream: &Stream<'ctx>,
         group: Vec<(DeviceTensorDescriptor, Vec<DeviceRangeSource>)>,
         tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
-    ) -> Result<(Duration, Duration, Duration), ExecutorError> {
-        if group.is_empty() {
-            return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
-        }
-        let slot = self.slot_index;
-        let mut uploaded = Duration::ZERO;
-        if let Some(prev) = self.slot_events[slot].take() {
-            let wait_started = Instant::now();
-            if let Err(error) = prev.synchronize() {
-                self.abort(stream);
-                return Err(error.into());
-            }
-            uploaded += wait_started.elapsed();
-        }
-        let (staged, hashed, enqueued) = match enqueue_device_group(
-            ctx,
-            stream,
-            &mut self.staging_buffers[slot],
-            group,
-            tensors,
-            self.fast_startup,
-            self.max_workers,
-            self.keep_page_cache,
-        ) {
-            Ok(timings) => timings,
-            Err(error) => {
-                self.abort(stream);
-                return Err(error);
-            }
-        };
-        uploaded += enqueued;
-        let event = match stream.record_event() {
-            Ok(event) => event,
-            Err(error) => {
-                self.abort(stream);
-                return Err(error.into());
-            }
-        };
-        self.slot_events[slot] = Some(event);
-        self.slot_index = (slot + 1) % self.staging_buffers.len();
-        Ok((staged, hashed, uploaded))
+    ) -> Result<UploadTimes, ExecutorError> {
+        let (fast_startup, max_workers) = (self.fast_startup, self.max_workers);
+        let keep_page_cache = self.keep_page_cache;
+        self.fill_slot(stream, |staging| {
+            enqueue_device_group(
+                ctx,
+                stream,
+                staging,
+                group,
+                tensors,
+                fast_startup,
+                max_workers,
+                keep_page_cache,
+            )
+        })
     }
 
     /// Waits for every remaining in-flight ping-pong slot to complete so all pinned
@@ -21704,6 +13830,60 @@ impl<'ctx> DeviceGroupUploader<'ctx> {
     }
 }
 
+/// Groups neighbours of equal byte length, at most eight: the width of a SHA-256 batch.
+fn equal_length_batches<T>(tasks: Vec<T>, byte_length: impl Fn(&T) -> usize) -> Vec<Vec<T>> {
+    let mut batches: Vec<Vec<T>> = Vec::new();
+    for task in tasks {
+        match batches.last_mut() {
+            Some(batch) if batch.len() < 8 && byte_length(&batch[0]) == byte_length(&task) => {
+                batch.push(task);
+            }
+            _ => batches.push(vec![task]),
+        }
+    }
+    batches
+}
+
+fn hash_workers(max_workers: Option<usize>, batches: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(max_workers.unwrap_or(usize::MAX).max(1))
+        .min(batches.max(1))
+}
+
+/// Allocates `name` and queues the upload of its `len` bytes at `start` of `staging`.
+/// Returns the time the copy call took.
+#[allow(clippy::too_many_arguments)]
+fn upload_staged<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    staging: &PinnedBuffer<'ctx, u8>,
+    start: usize,
+    len: usize,
+    name: &str,
+    dtype: DType,
+    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
+) -> Result<Duration, CudaError> {
+    macro_rules! upload {
+        ($type:ty, $variant:ident) => {{
+            let device = ctx.allocate::<$type>(len / std::mem::size_of::<$type>())?;
+            let started = Instant::now();
+            stream.copy_from_host_bytes_async(staging, start, &device)?;
+            let uploaded = started.elapsed();
+            tensors.insert(name.to_owned(), TensorBuffer::$variant(device));
+            uploaded
+        }};
+    }
+    Ok(match dtype {
+        DType::U8 | DType::Fp8E4m3 => upload!(u8, U8),
+        DType::I8 => upload!(i8, I8),
+        DType::I32 => upload!(i32, I32),
+        DType::I64 => upload!(i64, I64),
+        DType::Bf16 | DType::F16 => upload!(u16, Bf16),
+        DType::F32 => upload!(f32, F32),
+    })
+}
+
 fn enqueue_inline_group_slot<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
@@ -21712,11 +13892,7 @@ fn enqueue_inline_group_slot<'ctx>(
     tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
     verified_inline: &mut [bool],
     max_workers: Option<usize>,
-) -> Result<(Duration, Duration, Duration), InlineUploadError> {
-    if group.is_empty() {
-        return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
-    }
-
+) -> Result<UploadTimes, InlineUploadError> {
     struct InlineTask<'a> {
         inline_idx: usize,
         target: &'a mut [u8],
@@ -21756,23 +13932,8 @@ fn enqueue_inline_group_slot<'ctx>(
     // lowest-index mismatch reporting.
     let load_started = Instant::now();
     tasks.sort_by_key(|task| (Reverse(task.target.len()), task.inline_idx));
-    let mut batches: Vec<Vec<InlineTask<'_>>> = Vec::new();
-    for task in tasks {
-        let fits_last = batches
-            .last()
-            .is_some_and(|batch| batch.len() < 8 && batch[0].target.len() == task.target.len());
-        if fits_last {
-            batches.last_mut().unwrap().push(task);
-        } else {
-            let mut batch = Vec::with_capacity(8);
-            batch.push(task);
-            batches.push(batch);
-        }
-    }
-    let workers = std::thread::available_parallelism()
-        .map_or(4, usize::from)
-        .min(max_workers.unwrap_or(usize::MAX).max(1))
-        .min(batches.len().max(1));
+    let batches = equal_length_batches(tasks, |task| task.target.len());
+    let workers = hash_workers(max_workers, batches.len());
     let queue = Mutex::new(batches.into_iter());
     let earliest_mismatch = AtomicUsize::new(usize::MAX);
     let (total_copy_ns, total_hash_ns, first_mismatch) = std::thread::scope(|scope| {
@@ -21848,31 +14009,14 @@ fn enqueue_inline_group_slot<'ctx>(
         return Err(InlineUploadError::HashMismatch(mismatch_idx));
     }
     let load_wall = load_started.elapsed();
-    let (load_staged, hashed) =
-        split_parallel_load_wall(load_wall, total_copy_ns, total_hash_ns, true);
+    let (load_staged, hashed) = split_parallel_load_wall(load_wall, total_copy_ns, total_hash_ns);
     let staged = prep_elapsed + load_staged;
 
     let mut uploaded = Duration::ZERO;
     for (inline_idx, descriptor, start, len) in prepared {
         verified_inline[inline_idx] = true;
-        let name = &descriptor.name;
-        macro_rules! upload {
-            ($type:ty, $variant:ident) => {{
-                let device = ctx.allocate::<$type>(len / std::mem::size_of::<$type>())?;
-                let started = Instant::now();
-                stream.copy_from_host_bytes_async(staging, start, &device)?;
-                uploaded += started.elapsed();
-                tensors.insert(name.clone(), TensorBuffer::$variant(device));
-            }};
-        }
-        match descriptor.dtype {
-            DType::U8 | DType::Fp8E4m3 => upload!(u8, U8),
-            DType::I8 => upload!(i8, I8),
-            DType::I32 => upload!(i32, I32),
-            DType::I64 => upload!(i64, I64),
-            DType::Bf16 | DType::F16 => upload!(u16, Bf16),
-            DType::F32 => upload!(f32, F32),
-        }
+        let (name, dtype) = (&descriptor.name, descriptor.dtype);
+        uploaded += upload_staged(ctx, stream, staging, start, len, name, dtype, tensors)?;
     }
     Ok((staged, hashed, uploaded))
 }
@@ -21891,11 +14035,7 @@ fn enqueue_device_group<'ctx>(
     fast_startup: bool,
     max_workers: Option<usize>,
     keep_page_cache: bool,
-) -> Result<(Duration, Duration, Duration), ExecutorError> {
-    if group.is_empty() {
-        return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
-    }
-
+) -> Result<UploadTimes, ExecutorError> {
     struct RangeTask<'a> {
         tensor_idx: usize,
         range_idx: usize,
@@ -21938,18 +14078,7 @@ fn enqueue_device_group<'ctx>(
                 ))
             })?;
         }
-        let zero_tail = usize::try_from(descriptor.zero_tail_bytes).map_err(|_| {
-            ExecutorError::InvalidPackage(format!(
-                "device zero tail byte length overflow for {}",
-                descriptor.name
-            ))
-        })?;
-        let byte_length = range_bytes.checked_add(zero_tail).ok_or_else(|| {
-            ExecutorError::InvalidPackage(format!(
-                "device tensor byte length overflow for {}",
-                descriptor.name
-            ))
-        })?;
+        let byte_length = with_zero_tail(&descriptor, range_bytes)?;
         if byte_length > remaining.len() {
             return Err(ExecutorError::InvalidPackage(
                 "device range group exceeds its pinned staging buffer".to_owned(),
@@ -21988,23 +14117,8 @@ fn enqueue_device_group<'ctx>(
         if fast_startup {
             tasks.sort_by_key(|task| (Reverse(task.target.len()), task.tensor_idx, task.range_idx));
         }
-        let mut batches: Vec<Vec<RangeTask<'_>>> = Vec::new();
-        for task in tasks {
-            let fits_last = batches
-                .last()
-                .is_some_and(|batch| batch.len() < 8 && batch[0].target.len() == task.target.len());
-            if fits_last {
-                batches.last_mut().unwrap().push(task);
-            } else {
-                let mut batch = Vec::with_capacity(8);
-                batch.push(task);
-                batches.push(batch);
-            }
-        }
-        let workers = std::thread::available_parallelism()
-            .map_or(4, usize::from)
-            .min(max_workers.unwrap_or(usize::MAX).max(1))
-            .min(batches.len().max(1));
+        let batches = equal_length_batches(tasks, |task| task.target.len());
+        let workers = hash_workers(max_workers, batches.len());
         let queue = Mutex::new(batches.into_iter());
         let earliest_failed_key = AtomicU64::new(u64::MAX);
         let prepared_ref = &prepared;
@@ -22039,13 +14153,12 @@ fn enqueue_device_group<'ctx>(
                             let active = &mut batch[..active_len];
 
                             let read_started = Instant::now();
-                            let mut read_err: Option<(usize, (usize, usize, ExecutorError))> = None;
-                            let mut cancelled_len = active.len();
+                            let mut io_err = None;
+                            let mut loaded = active.len();
                             for (pos, task) in active.iter_mut().enumerate() {
-                                if device_task_key(task.tensor_idx, task.range_idx)
-                                    >= earliest_failed_key.load(Ordering::Acquire)
-                                {
-                                    cancelled_len = pos;
+                                let key = device_task_key(task.tensor_idx, task.range_idx);
+                                if key >= earliest_failed_key.load(Ordering::Acquire) {
+                                    loaded = pos;
                                     break;
                                 }
                                 if let Err(source_error) = task
@@ -22053,70 +14166,19 @@ fn enqueue_device_group<'ctx>(
                                     .file
                                     .read_exact_at(task.target, task.source.offset)
                                 {
-                                    read_err = Some((
-                                        pos,
-                                        (
-                                            task.tensor_idx,
-                                            task.range_idx,
-                                            ExecutorError::Io {
-                                                path: task.source.path.to_owned(),
-                                                source: source_error,
-                                            },
-                                        ),
-                                    ));
+                                    earliest_failed_key.fetch_min(key, Ordering::AcqRel);
+                                    let io = ExecutorError::Io {
+                                        path: task.source.path.to_owned(),
+                                        source: source_error,
+                                    };
+                                    io_err = Some((task.tensor_idx, task.range_idx, io));
+                                    loaded = pos;
                                     break;
                                 }
                             }
                             read_ns += read_started.elapsed().as_nanos();
-                            if let Some((err_pos, io_err)) = read_err {
-                                earliest_failed_key.fetch_min(
-                                    device_task_key(io_err.0, io_err.1),
-                                    Ordering::AcqRel,
-                                );
-                                // Check whether any earlier task in this batch already had a
-                                // HashMismatch so `(tensor_idx, range_idx)` error precedence
-                                // remains exact even when I/O error and corruption share a batch.
-                                let mut earlier_hash_err = None;
-                                if err_pos > 0 {
-                                    let mut slices: [&[u8]; 8] = [&[]; 8];
-                                    for (slot, task) in slices.iter_mut().zip(&active[..err_pos]) {
-                                        *slot = task.target;
-                                    }
-                                    let hash_started = Instant::now();
-                                    let digests = sha256_equal_batch(&slices[..err_pos]);
-                                    hash_ns += hash_started.elapsed().as_nanos();
-                                    for (task, actual) in active[..err_pos].iter().zip(digests) {
-                                        if actual != task.expected_sha256 {
-                                            earlier_hash_err = Some((
-                                                task.tensor_idx,
-                                                task.range_idx,
-                                                PackageError::HashMismatch(
-                                                    prepared_ref[task.tensor_idx].0.name.clone(),
-                                                )
-                                                .into(),
-                                            ));
-                                            break;
-                                        }
-                                    }
-                                }
-                                let chosen = earlier_hash_err.unwrap_or(io_err);
-                                earliest_failed_key.fetch_min(
-                                    device_task_key(chosen.0, chosen.1),
-                                    Ordering::AcqRel,
-                                );
-                                let earlier = error
-                                    .as_ref()
-                                    .is_none_or(|prev| (chosen.0, chosen.1) < (prev.0, prev.1));
-                                if earlier {
-                                    error = Some(chosen);
-                                }
-                                continue;
-                            }
-                            if cancelled_len == 0 {
-                                continue;
-                            }
-                            let to_hash = &active[..cancelled_len];
 
+                            let to_hash = &active[..loaded];
                             let mut slices: [&[u8]; 8] = [&[]; 8];
                             for (slot, task) in slices.iter_mut().zip(to_hash) {
                                 *slot = task.target;
@@ -22139,16 +14201,18 @@ fn enqueue_device_group<'ctx>(
                                     break;
                                 }
                             }
-                            if let Some(mismatch) = hash_err {
+                            // A corrupt range before the failed read keeps `(tensor_idx, range_idx)`
+                            // error precedence exact when both share a batch.
+                            if let Some(failed) = hash_err.or(io_err) {
                                 earliest_failed_key.fetch_min(
-                                    device_task_key(mismatch.0, mismatch.1),
+                                    device_task_key(failed.0, failed.1),
                                     Ordering::AcqRel,
                                 );
                                 let earlier = error
                                     .as_ref()
-                                    .is_none_or(|prev| (mismatch.0, mismatch.1) < (prev.0, prev.1));
+                                    .is_none_or(|prev| (failed.0, failed.1) < (prev.0, prev.1));
                                 if earlier {
-                                    error = Some(mismatch);
+                                    error = Some(failed);
                                 }
                                 continue;
                             }
@@ -22188,7 +14252,7 @@ fn enqueue_device_group<'ctx>(
             return Err(error);
         }
         let load_wall = load_started.elapsed();
-        split_parallel_load_wall(load_wall, total_read_ns, total_hash_ns, true)
+        split_parallel_load_wall(load_wall, total_read_ns, total_hash_ns)
     } else {
         (Duration::ZERO, Duration::ZERO)
     };
@@ -22201,50 +14265,9 @@ fn enqueue_device_group<'ctx>(
 
     let mut uploaded = Duration::ZERO;
     for (descriptor, start, len) in prepared {
-        let name = &descriptor.name;
-        macro_rules! upload {
-            ($type:ty, $variant:ident) => {{
-                let device = ctx.allocate::<$type>(len / std::mem::size_of::<$type>())?;
-                let started = Instant::now();
-                stream.copy_from_host_bytes_async(staging, start, &device)?;
-                uploaded += started.elapsed();
-                tensors.insert(name.clone(), TensorBuffer::$variant(device));
-            }};
-        }
-        match descriptor.dtype {
-            DType::U8 | DType::Fp8E4m3 => upload!(u8, U8),
-            DType::I8 => upload!(i8, I8),
-            DType::I32 => upload!(i32, I32),
-            DType::I64 => upload!(i64, I64),
-            DType::Bf16 | DType::F16 => upload!(u16, Bf16),
-            DType::F32 => upload!(f32, F32),
-        }
+        let (name, dtype) = (&descriptor.name, descriptor.dtype);
+        uploaded += upload_staged(ctx, stream, staging, start, len, name, dtype, tensors)?;
     }
-    Ok((staged, hashed, uploaded))
-}
-
-#[cfg(test)]
-fn upload_device_group<'ctx>(
-    ctx: &'ctx Context,
-    stream: &Stream<'ctx>,
-    staging: &mut PinnedBuffer<'ctx, u8>,
-    group: Vec<(DeviceTensorDescriptor, Vec<DeviceRangeSource>)>,
-    tensors: &mut HashMap<String, TensorBuffer<'ctx>>,
-) -> Result<(Duration, Duration, Duration), ExecutorError> {
-    if group.is_empty() {
-        return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO));
-    }
-    let (staged, hashed, mut uploaded) =
-        match enqueue_device_group(ctx, stream, staging, group, tensors, false, None, false) {
-            Ok(timings) => timings,
-            Err(error) => {
-                let _ = stream.synchronize();
-                return Err(error);
-            }
-        };
-    let started = Instant::now();
-    stream.record_event()?.synchronize()?;
-    uploaded += started.elapsed();
     Ok((staged, hashed, uploaded))
 }
 
@@ -22328,8 +14351,7 @@ fn validate_package(
     }
     // The final head is an extra section (docs/rank1.md), embedded or
     // by-reference; MTP tensors (`mtp.*`) are carried unexecuted and only counted.
-    // The mixer is all-or-none; `lm_head.weight` may be absent when the load
-    // installs a shared one instead (the MTP package, docs/mtp.md).
+    // The mixer is all-or-none; `lm_head.weight` may be absent.
     if head_specs
         .iter()
         .any(|spec| package.tensor_metadata_with_host(spec.name, host).is_some())
@@ -22823,397 +14845,16 @@ fn dimensions(shape: &[std::num::NonZeroU64]) -> Vec<u64> {
     shape.iter().map(|dimension| dimension.get()).collect()
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-struct TensorSpec {
-    /// Name below `layers.<L>.`.
-    name: &'static str,
-    dtype: DType,
-    shape: &'static [u64],
-    layout: Layout,
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-struct StateSpec {
-    name: &'static str,
-    dtype: DType,
-    shape: &'static [u64],
-    layout: Layout,
-}
-
-/// Final-head tensors (docs/rank1.md); present all-or-none in rank-1 packages.
-#[cfg(test)]
-const HEAD_TENSOR_SPECS: &[TensorSpec] = &[
-    TensorSpec {
-        name: "hyper_connection_mixer.hc_norm.weight",
-        dtype: DType::Bf16,
-        shape: &[10240],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "hyper_connection_mixer.input_mix_weight_down.weight",
-        dtype: DType::Bf16,
-        shape: &[320, 10240],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "hyper_connection_mixer.input_mix_weight_up.weight",
-        dtype: DType::Bf16,
-        shape: &[10240, 320],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "lm_head.weight",
-        dtype: DType::Bf16,
-        shape: &[248320, 2560],
-        layout: Layout::RowMajor,
-    },
-];
-
-#[cfg(test)]
-const TENSOR_SPECS: &[TensorSpec] = &[
-    TensorSpec {
-        name: "attn_hyper_connection.hc_norm.weight",
-        dtype: DType::Bf16,
-        shape: &[10240],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "attn_hyper_connection.input_mix_weight_down_block_inject.weight",
-        dtype: DType::Bf16,
-        shape: &[336, 10240],
-        layout: Layout::HcDownInjectV1,
-    },
-    TensorSpec {
-        name: "attn_hyper_connection.input_mix_weight_up.weight",
-        dtype: DType::Bf16,
-        shape: &[10240, 320],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "mlp_hyper_connection.hc_norm.weight",
-        dtype: DType::Bf16,
-        shape: &[10240],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "mlp_hyper_connection.input_mix_weight_down_block_inject.weight",
-        dtype: DType::Bf16,
-        shape: &[336, 10240],
-        layout: Layout::HcDownInjectV1,
-    },
-    TensorSpec {
-        name: "mlp_hyper_connection.input_mix_weight_up.weight",
-        dtype: DType::Bf16,
-        shape: &[10240, 320],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "linear_attn.in_proj_qkvz.weight",
-        dtype: DType::Bf16,
-        shape: &[16384, 2560],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "linear_attn.in_proj_qkvz.sm80_w8a16_q",
-        dtype: DType::I8,
-        shape: &[16384, 2560],
-        layout: Layout::W8a16Sm80V1,
-    },
-    TensorSpec {
-        name: "linear_attn.in_proj_qkvz.sm80_w8a16_scale",
-        dtype: DType::F32,
-        shape: &[16384],
-        layout: Layout::W8a16Sm80ScaleV1,
-    },
-    TensorSpec {
-        name: "linear_attn.in_proj_ba.weight",
-        dtype: DType::Bf16,
-        shape: &[96, 2560],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "linear_attn.conv1d.weight",
-        dtype: DType::Bf16,
-        shape: &[10240, 4],
-        layout: Layout::GdnConvV1,
-    },
-    TensorSpec {
-        name: "linear_attn.dt_bias",
-        dtype: DType::Bf16,
-        shape: &[48],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "linear_attn.A_log",
-        dtype: DType::F32,
-        shape: &[48],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "linear_attn.norm.weight",
-        dtype: DType::Bf16,
-        shape: &[128],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "linear_attn.out_proj.weight",
-        dtype: DType::Bf16,
-        shape: &[2560, 6144],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "mlp.gate.weight",
-        dtype: DType::Bf16,
-        shape: &[512, 2560],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "mlp.shared_expert_gate.weight",
-        dtype: DType::Bf16,
-        shape: &[1, 2560],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "mlp.shared_expert.gate_up_proj.weight",
-        dtype: DType::Bf16,
-        shape: &[1280, 2560],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "mlp.shared_expert.down_proj.weight",
-        dtype: DType::Bf16,
-        shape: &[2560, 640],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "mlp.experts.w13_weight",
-        dtype: DType::U8,
-        shape: &[512, 1280, 1280],
-        layout: Layout::ModeloptNvfp4WeightV1,
-    },
-    TensorSpec {
-        name: "mlp.experts.w13_weight_scale",
-        dtype: DType::Fp8E4m3,
-        shape: &[512, 1280, 160],
-        layout: Layout::ModeloptNvfp4BlockScaleV1,
-    },
-    TensorSpec {
-        name: "mlp.experts.w13_weight_scale_2",
-        dtype: DType::F32,
-        shape: &[512, 2],
-        layout: Layout::ModeloptNvfp4GlobalScaleV1,
-    },
-    TensorSpec {
-        name: "mlp.experts.w2_weight",
-        dtype: DType::U8,
-        shape: &[512, 2560, 320],
-        layout: Layout::ModeloptNvfp4WeightV1,
-    },
-    TensorSpec {
-        name: "mlp.experts.w2_weight_scale",
-        dtype: DType::Fp8E4m3,
-        shape: &[512, 2560, 40],
-        layout: Layout::ModeloptNvfp4BlockScaleV1,
-    },
-    TensorSpec {
-        name: "mlp.experts.w2_weight_scale_2",
-        dtype: DType::F32,
-        shape: &[512],
-        layout: Layout::ModeloptNvfp4GlobalScaleV1,
-    },
-];
-
-/// Names below `layers.<L>.ple.`; the FP8 table shards are host tensors, checked by PleHost.
-#[cfg(test)]
-const PLE_TENSOR_SPECS: &[TensorSpec] = &[
-    TensorSpec {
-        name: "kv_proj.weight",
-        dtype: DType::Bf16,
-        shape: &[PLE_KV_WIDTH as u64, PLE_EMBED as u64],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "norm_key.weight",
-        dtype: DType::Bf16,
-        shape: &[HC_WIDTH as u64],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "norm_query.weight",
-        dtype: DType::Bf16,
-        shape: &[HC_WIDTH as u64],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "norm_conv.weight",
-        dtype: DType::Bf16,
-        shape: &[HC_WIDTH as u64],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "conv1d.weight",
-        dtype: DType::Bf16,
-        shape: &[HC_WIDTH as u64, 4],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "ple_embedding.layer_multipliers",
-        dtype: DType::I64,
-        shape: &[3],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "ple_embedding.ngram_heads_vocab_sizes",
-        dtype: DType::I64,
-        shape: &[16],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "ple_embedding.ngram_heads_offsets",
-        dtype: DType::I64,
-        shape: &[16],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "ple_embedding.eos_token_id",
-        dtype: DType::I64,
-        shape: &[1],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "ple_embedding.ngram_embedding.weight_scale",
-        dtype: DType::Bf16,
-        shape: &[1],
-        layout: Layout::RowMajor,
-    },
-];
-
-#[cfg(test)]
-const PLE_STATE_SPECS: &[StateSpec] = &[
-    StateSpec {
-        name: "ple_conv",
-        dtype: DType::Bf16,
-        shape: &[HC_WIDTH as u64, PLE_STATE_LEN as u64],
-        layout: Layout::DimMajor,
-    },
-    StateSpec {
-        name: "ngram_context",
-        dtype: DType::I64,
-        shape: &[2],
-        layout: Layout::RowMajor,
-    },
-];
-
 /// A QSA layer's package carries this tensor below `layers.<L>.`.
 const QSA_MARKER: &str = "self_attn.qkv_index_proj.weight";
 
-/// Names below `layers.<L>.` of a QSA layer's attention (docs/kernels-qsa.md).
 #[cfg(test)]
-const QSA_TENSOR_SPECS: &[TensorSpec] = &[
-    TensorSpec {
-        name: QSA_MARKER,
-        dtype: DType::Bf16,
-        shape: &[qsa::QKV_INDEX_ROWS as u64, HIDDEN_SIZE as u64],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "self_attn.q_norm.weight",
-        dtype: DType::Bf16,
-        shape: &[qsa::HEAD_DIM as u64],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "self_attn.k_norm.weight",
-        dtype: DType::Bf16,
-        shape: &[qsa::HEAD_DIM as u64],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "self_attn.indexer.q_layernorm.weight",
-        dtype: DType::Bf16,
-        shape: &[INDEX_DIM as u64],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "self_attn.indexer.k_layernorm.weight",
-        dtype: DType::Bf16,
-        shape: &[INDEX_DIM as u64],
-        layout: Layout::RowMajor,
-    },
-    TensorSpec {
-        name: "self_attn.o_proj.weight",
-        dtype: DType::Bf16,
-        shape: &[HIDDEN_SIZE as u64, qsa::ATTENTION_WIDTH as u64],
-        layout: Layout::RowMajor,
-    },
-];
-
-/// Package-wide maxima at the native context limit; the executor allocates `--max-context`.
-#[cfg(test)]
-const QSA_STATE_SPECS: &[StateSpec] = &[
-    StateSpec {
-        name: "qsa_key",
-        dtype: DType::Bf16,
-        shape: &[262144, KV_HEADS as u64, qsa::HEAD_DIM as u64],
-        layout: Layout::QsaPagedV1,
-    },
-    StateSpec {
-        name: "qsa_value",
-        dtype: DType::Bf16,
-        shape: &[262144, KV_HEADS as u64, qsa::HEAD_DIM as u64],
-        layout: Layout::QsaPagedV1,
-    },
-    StateSpec {
-        name: "qsa_index_ring",
-        dtype: DType::Bf16,
-        shape: &[RING as u64, INDEX_DIM as u64],
-        layout: Layout::RowMajor,
-    },
-    StateSpec {
-        name: "qsa_index_compressed",
-        dtype: DType::Bf16,
-        shape: &[65536, INDEX_DIM as u64],
-        layout: Layout::QsaPagedV1,
-    },
-];
-
-#[cfg(test)]
-const STATE_SPECS: &[StateSpec] = &[
-    StateSpec {
-        name: "gdn_conv",
-        dtype: DType::Bf16,
-        shape: &[10240, 7],
-        layout: Layout::DimMajor,
-    },
-    StateSpec {
-        name: "gdn_recurrent",
-        dtype: DType::F32,
-        shape: &[5, 48, 128, 128],
-        layout: Layout::HeadValueKey,
-    },
-    StateSpec {
-        name: "hc_streams",
-        dtype: DType::Bf16,
-        shape: &[5, 4, 2560],
-        layout: Layout::RowMajor,
-    },
-    StateSpec {
-        name: "position",
-        dtype: DType::I64,
-        shape: &[1],
-        layout: Layout::RowMajor,
-    },
-];
-
-#[cfg(test)]
-mod qwen4_35b_tests;
+pub(crate) mod qwen4_35b_tests;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
-mod cuda_pack_test {
+pub(crate) mod cuda_pack_test {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -23226,6 +14867,7 @@ mod cuda_pack_test {
     fn loads_archived_v17_and_v18_packs() {
         use super::{gdn_cuda, hc_cuda, marlin_dense, qsa_prefill_cuda, router_cuda};
         use crate::cuda::{Context, ffi::mock};
+        const MODEL: super::QwenModelSpec = super::QwenModelSpec::QWEN38_FLASH_NEXT;
 
         let v17 = PathBuf::from(std::env::var_os("SM80_V17_PACKS").expect("SM80_V17_PACKS"));
         let v18 = PathBuf::from(std::env::var_os("SM80_V18_PACKS").expect("SM80_V18_PACKS"));
@@ -23234,7 +14876,7 @@ mod cuda_pack_test {
         for (version, root) in [(17, &v17), (18, &v18)] {
             let pack = |name| root.join(format!("{name}_v{version}"));
             let is_v18 = version == 18;
-            hc_cuda::HcCudaBackend::load(
+            hc_cuda::HcCudaBackend::load_with_spec(
                 &ctx,
                 &stream,
                 &pack("hc_cuda"),
@@ -23244,17 +14886,34 @@ mod cuda_pack_test {
                 true,
                 is_v18,
                 16,
+                MODEL,
             )
             .unwrap_or_else(|error| panic!("HC v{version}: {error}"));
-            router_cuda::RouterCudaBackend::load(&ctx, &pack("router_cuda"), is_v18, is_v18)
-                .unwrap_or_else(|error| panic!("router v{version}: {error}"));
-            qsa_prefill_cuda::QsaPrefillCudaBackend::load(&ctx, &pack("qsa_prefill_cuda"))
-                .unwrap_or_else(|error| panic!("QSA prefill v{version}: {error}"));
+            router_cuda::RouterCudaBackend::load_with_spec(
+                &ctx,
+                &pack("router_cuda"),
+                is_v18,
+                is_v18,
+                MODEL,
+            )
+            .unwrap_or_else(|error| panic!("router v{version}: {error}"));
+            qsa_prefill_cuda::QsaPrefillCudaBackend::load_with_spec(
+                &ctx,
+                &pack("qsa_prefill_cuda"),
+                MODEL,
+            )
+            .unwrap_or_else(|error| panic!("QSA prefill v{version}: {error}"));
         }
-        let gdn =
-            gdn_cuda::GdnCudaBackend::load(&ctx, &v17.join("gdn_cuda_v17"), true, false, true)
-                .unwrap();
-        assert!(gdn.has_tree() && gdn.has_delta_replay() && gdn.has_gated_rms_norm_v2());
+        let gdn = gdn_cuda::GdnCudaBackend::load_with_spec(
+            &ctx,
+            &v17.join("gdn_cuda_v17"),
+            true,
+            false,
+            true,
+            MODEL,
+        )
+        .unwrap();
+        assert!(gdn.has_delta_replay() && gdn.has_gated_rms_norm_v2());
         marlin_dense::MarlinDenseBackend::load_with_p1_options(
             &ctx,
             &stream,
@@ -23266,18 +14925,16 @@ mod cuda_pack_test {
             true,
             true,
             true,
-            true,
             0,
-            None,
             false,
         )
         .unwrap();
     }
 
-    pub(super) struct TempDir(pub PathBuf);
+    pub(crate) struct TempDir(pub PathBuf);
 
     impl TempDir {
-        pub(super) fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let path =
@@ -23293,7 +14950,7 @@ mod cuda_pack_test {
         }
     }
 
-    pub(super) fn write_pack(
+    pub(crate) fn write_pack(
         directory: &Path,
         cubin_name: &str,
         entries: impl IntoIterator<Item = Value>,
@@ -23347,7 +15004,7 @@ mod cuda_pack_test {
             .unwrap()
     }
 
-    pub(super) fn entry(
+    pub(crate) fn entry(
         name: &str,
         arguments: &[(&str, &str)],
         grid: &str,

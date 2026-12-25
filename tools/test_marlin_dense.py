@@ -11,7 +11,7 @@ for the qkvz shape [16384 x 2560] and a padded draft-head shape
 
 For the V4B A100 gate, build the marlin_dense pack and run with --execute
 --w4a16-only --bench 50. This checks grouped INT4 preprocessing and GEMMs,
-bit-exact m64 layout parity, and times W4A16 and W8A16 on four model shapes.
+and times W4A16 and W8A16 on four model shapes.
 
 Unit SSS: at M = 17, 24, 32, 40, 48, 64, 65, 80 the wide tiles
 (upstream marlin_mm's split onto thread_m_blocks 2..4, the runtime's
@@ -43,7 +43,7 @@ from tools.marlin_dense import (
     FAST_DECODE_GEMM_CONFIGS,
     N32_DECODE_GEMM_CONFIGS,
     QUANTIZE_BF16_ROWS,
-    QUANTIZE_U4, QUANTIZE_GATHER_U4, REPACK_U4, DEQUANT_U4, U4_GEMM_CONFIGS,
+    QUANTIZE_U4, REPACK_U4, DEQUANT_U4, U4_GEMM_CONFIGS,
     SK4_DECODE_GEMM_CONFIGS,
     build_marlin_dense,
     kernel_cache_size,
@@ -101,12 +101,12 @@ BATCH_DECODE_WIDE_SHAPES = (
     ("qsa_qkv_idx", 13952, 2560),
     ("padded_n1000", 1000, 2560),
 )
-BATCH_DECODE_MS = (9, 15, 16, 20, 25, 32, 40, 48, 49, 64)
+BATCH_DECODE_MS = (9, 15, 16, 20, 25, 32, 40, 48)
 MAX_M, WIDE_M = 16, 64
 
 
 def check_quantize_manifest():
-    def mock_cubin(_nvcc, source, output, *flags):
+    def mock_cubin(_nvcc, source, output, *flags, sm):
         output.write_bytes(" ".join((source.name, *flags)).encode())
 
     with tempfile.TemporaryDirectory() as tmp, patch(
@@ -114,7 +114,7 @@ def check_quantize_manifest():
     ):
         directory = Path(tmp)
         manifest = build_marlin_dense(directory, nvcc="mock")
-        assert len(manifest["kernels"]) == 47
+        assert len(manifest["kernels"]) == 44
         spec, = [k for k in manifest["kernels"] if k["name"] == QUANTIZE_BF16_ROWS]
         assert spec["entry_symbol"] == QUANTIZE_BF16_ROWS
         assert spec["cubin"] == "repack.cubin"
@@ -146,7 +146,7 @@ def check_quantize_manifest():
         ):
             entry = by_name[name]
             assert entry["entry_symbol"] == name
-            assert entry["cubin"] == ("marlin_dense_m64.cubin" if m_blocks == 4 else "marlin_dense.cubin")
+            assert entry["cubin"] == "marlin_dense.cubin"
             assert entry["num_warps"] == threads // 32
             assert entry["num_stages"] == stages == 3
             assert entry["shared_memory_bytes"] == kernel_cache_size(
@@ -187,14 +187,14 @@ def check_quantize_manifest():
         assert re.search(rf"MARLIN_DENSE_U8_N64_SK4_S3_ENTRY\({name},", dense_source), name
     for name, *_ in BATCH_DECODE_GEMM_CONFIGS:
         macro = "MARLIN_DENSE_U8_N64_SK4_S3_ENTRY" if name.endswith("_sk4") else "MARLIN_DENSE_U8_S3_ENTRY"
-        assert re.search(rf"(?:{macro}\({name},|void {name}\()", dense_source), name
+        assert re.search(rf"{macro}\({name},", dense_source), name
     for name, *_ in U4_GEMM_CONFIGS:
         assert f"MARLIN_DENSE_U4_G128_ENTRY({name}," in dense_source
     # Wave D8: verify m8 dynamic local-array indexing is eliminated (STACK: 0).
     template_source = (ROOT / "kernels/marlin_dense/marlin_template.h").read_text()
-    assert "reinterpret_cast<c_scalar_t*>(&frag_s_half2[i])[idx]" not in template_source
-    assert "reinterpret_cast<scalar_t*>(&b_bias[0])[(threadIdx.x % 8) / 4]" not in template_source
-    assert "reinterpret_cast<scalar_t*>(&s[0])[(threadIdx.x % 8) / 4]" not in template_source
+    assert "reinterpret_cast<nv_bfloat16*>(&frag_s_half2[i])[idx]" not in template_source
+    assert "reinterpret_cast<nv_bfloat16*>(&b_bias[0])[(threadIdx.x % 8) / 4]" not in template_source
+    assert "reinterpret_cast<nv_bfloat16*>(&s[0])[(threadIdx.x % 8) / 4]" not in template_source
     print(
         "PASS BF16 quant/dequant + Wave Q18 s3 + Wave D5 n32 + Wave D8 sk4 + Wave P1 batch manifest, ABI, and SM80 launch shape",
         flush=True,
@@ -203,6 +203,38 @@ def check_quantize_manifest():
 
 def launch(driver, functions, name, grid, block, shared, arguments, stream):
     driver.launch(functions[name], grid, (block, 1, 1), shared, arguments, stream)
+
+
+def gemm_call(driver, functions, name, grid, shared, x, w, s, y, locks, tmp, stream):
+    """One dense GEMM launch of x @ w into y, as a callable."""
+    m, k = x.shape
+    args = [x, w, y, tmp, w, tmp, s, tmp, w, m, y.shape[1], k, k, locks, 0, 0, 1, shared]
+    def run(on_stream=stream):
+        launch(driver, functions, name, (grid, 1, 1), functions[name][0]["num_warps"] * 32, shared, args, on_stream)
+    return run
+
+
+def dense_call(driver, functions, name, grid, x, w, s, y, locks, tmp, stream):
+    """gemm_call with the kernel's own shared memory size."""
+    spec, fn = functions[name]
+    shared = spec["shared_memory_bytes"]
+    if shared > 48 * 1024:
+        driver.set_max_dynamic_shared(fn, shared)
+    return gemm_call(driver, functions, name, grid, shared, x, w, s, y, locks, tmp, stream)
+
+
+def time_us(run, reps):
+    """Mean microseconds per launch over `reps` launches, after 5 to warm up."""
+    for _ in range(5):
+        run()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(reps):
+        run()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) * 1000 / reps
 
 
 def padded_n(size_n):
@@ -305,6 +337,15 @@ def repack(driver, functions, weight_i8, scales_f32, sms, stream):
            ((padded + 255) // 256, 1, 1), 256, 0,
            [scales_f32, scales_out, size_n, padded], stream)
     return packed, weight_out, scales_out, padded
+
+
+def random_weights(driver, functions, size_n, size_k, sms, stream, device):
+    """Random int8 weight and row scales, their packed form with its padded N, and the dequantized weight."""
+    weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
+    scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
+    _, marlin_weight, marlin_scales, padded = repack(driver, functions, weight, scales, sms, stream)
+    dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
+    return weight, scales, marlin_weight, marlin_scales, padded, dequantized
 
 
 def reference_pack(weight_i8, padded):
@@ -431,10 +472,9 @@ def marlin_gemm(driver, functions, x, weight, scales, out, tiles, sms, max_share
     for offset, rows in split_m(tokens, padded, tiles):
         name = choose(functions, rows, padded, K, sms, max_shared)
         names.append(name)
-        launch(driver, functions, name, (sms, 1, 1),
-               functions[name][0]["num_warps"] * 32, max_shared,
-               [x[offset:].data_ptr(), weight, out[offset:].data_ptr(), c_tmp, weight, c_tmp,
-                scales, c_tmp, weight, rows, padded, K, K, locks, 0, 0, 1, max_shared], stream)
+        block = slice(offset, offset + rows)
+        gemm_call(driver, functions, name, sms, max_shared, x[block], weight, scales, out[block],
+                  locks, c_tmp, stream)()
     return names
 
 
@@ -446,14 +486,11 @@ def check_gemm(driver, functions, sms, max_shared, stream, device):
     c_tmp = torch.empty(sms * WIDE_M * 256, dtype=torch.float32, device=device)
     for spec, function in functions.values():
         if spec["name"].startswith("marlin_dense_u8_"):
-            driver.check(driver.lib.cuFuncSetAttribute(function, 8, max_shared))
+            driver.set_max_dynamic_shared(function, max_shared)
     for size_n in (QKVZ_N, PAD_N):
-        weight = torch.randint(-127, 128, (size_n, K), dtype=torch.int8, device=device)
-        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
-        _, marlin_weight, marlin_scales, padded = repack(
-            driver, functions, weight, scales, sms, stream
+        weight, scales, marlin_weight, marlin_scales, padded, dequantized = random_weights(
+            driver, functions, size_n, K, sms, stream, device
         )
-        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
         for tokens in (*range(1, 6), 16):
             x = (torch.rand(tokens, K, dtype=torch.float32, device=device) - 0.5).to(torch.bfloat16)
             triton_out = torch.empty(tokens, size_n, dtype=torch.bfloat16, device=device)
@@ -473,13 +510,7 @@ def check_gemm(driver, functions, sms, max_shared, stream, device):
                     f"N={size_n} M={tokens}: padded columns are not zero"
             reference = (x.float() @ dequantized.t()).to(torch.bfloat16).float()
             for label, expected in (("triton", triton_out.float()), ("reference", reference)):
-                difference = (actual - expected).abs()
-                tolerance = 0.02 + 0.02 * expected.abs()
-                assert bool((difference <= tolerance).all()), (
-                    f"N={size_n} M={tokens} vs {label}: max={difference.max().item():.6g}, "
-                    f"failing={int((difference > tolerance).sum())}/{difference.numel()}, "
-                    f"max|ref|={expected.abs().max().item():.6g}"
-                )
+                check_close(label, actual, expected, size_n, tokens)
             print(f"PASS gemm N={size_n} (padded {padded}) M={tokens} via {name}: "
                   f"max_abs_vs_triton={(actual - triton_out.float()).abs().max().item():.6g}",
                   flush=True)
@@ -506,12 +537,9 @@ def check_wide(driver, functions, sms, max_shared, stream, device, bench):
     timings = []
     inexact = []
     for size_n in (QKVZ_N, PAD_N, *DRAFT_NS):
-        weight = torch.randint(-127, 128, (size_n, K), dtype=torch.int8, device=device)
-        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
-        _, marlin_weight, marlin_scales, padded = repack(
-            driver, functions, weight, scales, sms, stream
+        weight, scales, marlin_weight, marlin_scales, padded, dequantized = random_weights(
+            driver, functions, size_n, K, sms, stream, device
         )
-        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
         for tokens in WIDE_MS:
             x = (torch.rand(tokens, K, dtype=torch.float32, device=device) - 0.5).to(torch.bfloat16)
             outputs, names = {}, {}
@@ -551,16 +579,7 @@ def check_wide(driver, functions, sms, max_shared, stream, device, bench):
                     out = outputs[tiles]
                     run = lambda: marlin_gemm(driver, functions, x, marlin_weight, marlin_scales,
                                               out, tiles, sms, max_shared, locks, c_tmp, stream)
-                    for _ in range(5):
-                        run()
-                    start = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
-                    start.record()
-                    for _ in range(bench):
-                        run()
-                    end.record()
-                    end.synchronize()
-                    row.append(start.elapsed_time(end) * 1000 / bench)
+                    row.append(time_us(run, bench))
                 timings.append(row)
         del weight, marlin_weight, dequantized
         torch.cuda.empty_cache()
@@ -587,20 +606,17 @@ def check_fast_decode(driver, functions, sms, max_shared, stream, device):
         spec, function = functions[name]
         shared = spec["shared_memory_bytes"]
         if shared > 48 * 1024:
-            driver.check(driver.lib.cuFuncSetAttribute(function, 8, shared))
+            driver.set_max_dynamic_shared(function, shared)
     for label, size_n, size_k in FAST_DECODE_SHAPES:
-        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
-        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
-        _, marlin_weight, marlin_scales, padded = repack(
-            driver, functions, weight, scales, sms, stream
+        _, _, marlin_weight, marlin_scales, padded, dequantized = random_weights(
+            driver, functions, size_n, size_k, sms, stream, device
         )
-        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
         for tokens in FAST_DECODE_MS:
             x = (torch.rand(tokens, size_k, dtype=torch.float32, device=device) - 0.5).to(
                 torch.bfloat16
             )
             reference = (x.float() @ dequantized.t()).to(torch.bfloat16).float()
-            for name, thread_k, thread_n, threads, _, _, _ in FAST_DECODE_GEMM_CONFIGS:
+            for name, thread_k, thread_n, *_ in FAST_DECODE_GEMM_CONFIGS:
                 if padded % thread_n != 0 or size_k % thread_k != 0:
                     continue
                 spec, _ = functions[name]
@@ -611,20 +627,8 @@ def check_fast_decode(driver, functions, sms, max_shared, stream, device):
                     out = torch.full(
                         (tokens, padded), float("nan"), dtype=torch.bfloat16, device=device
                     )
-                    launch(
-                        driver,
-                        functions,
-                        name,
-                        (sms * allow, 1, 1),
-                        threads,
-                        shared,
-                        [
-                            x.data_ptr(), marlin_weight, out.data_ptr(), c_tmp,
-                            marlin_weight, c_tmp, marlin_scales, c_tmp, marlin_weight,
-                            tokens, padded, size_k, size_k, locks, 0, 0, 1, shared,
-                        ],
-                        stream,
-                    )
+                    gemm_call(driver, functions, name, sms * allow, shared, x, marlin_weight, marlin_scales,
+                              out, locks, c_tmp, stream)()
                     torch.cuda.synchronize()
                     assert not torch.isnan(out).any(), (
                         f"{name} {label} [{size_n},{size_k}] M={tokens} allow={allow}: NaN output"
@@ -639,7 +643,7 @@ def check_fast_decode(driver, functions, sms, max_shared, stream, device):
                 f"multi-CTA exact-smem parity vs float reference",
                 flush=True,
             )
-        del weight, marlin_weight, dequantized
+        del marlin_weight, dequantized
         torch.cuda.empty_cache()
 
 
@@ -651,12 +655,9 @@ def check_n32_decode(driver, functions, sms, max_shared, stream, device, bench):
     c_tmp = torch.empty(sms * 4 * MAX_M * 256, dtype=torch.float32, device=device)
     timings = []
     for label, size_n, size_k in N32_DECODE_SHAPES:
-        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
-        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
-        _, marlin_weight, marlin_scales, padded = repack(
-            driver, functions, weight, scales, sms, stream
+        _, _, marlin_weight, marlin_scales, padded, dequantized = random_weights(
+            driver, functions, size_n, size_k, sms, stream, device
         )
-        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
         for tokens in N32_DECODE_MS:
             x = (torch.rand(tokens, size_k, dtype=torch.float32, device=device) - 0.5).to(
                 torch.bfloat16
@@ -672,42 +673,20 @@ def check_n32_decode(driver, functions, sms, max_shared, stream, device, bench):
                 n32_name = "marlin_dense_u8_m32_k128_n32_t128_s3"
                 base_name = "marlin_dense_u8_m32_k128_n64_t128"
 
+            def call(name, grid, shared, out):
+                return gemm_call(driver, functions, name, grid, shared, x, marlin_weight, marlin_scales,
+                                 out, locks, c_tmp, stream)
+
             n32_spec, _ = functions[n32_name]
             n32_shared = n32_spec["shared_memory_bytes"]
             n32_grid = padded // 32
             n32_out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
-            launch(
-                driver,
-                functions,
-                n32_name,
-                (n32_grid, 1, 1),
-                128,
-                n32_shared,
-                [
-                    x.data_ptr(), marlin_weight, n32_out.data_ptr(), c_tmp,
-                    marlin_weight, c_tmp, marlin_scales, c_tmp, marlin_weight,
-                    tokens, padded, size_k, size_k, locks, 0, 0, 1, n32_shared,
-                ],
-                stream,
-            )
+            call(n32_name, n32_grid, n32_shared, n32_out)()
 
             base_spec, _ = functions[base_name]
             base_shared = base_spec["shared_memory_bytes"] if base_name.endswith("_s3") else max_shared
             base_out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
-            launch(
-                driver,
-                functions,
-                base_name,
-                (sms, 1, 1),
-                128,
-                base_shared,
-                [
-                    x.data_ptr(), marlin_weight, base_out.data_ptr(), c_tmp,
-                    marlin_weight, c_tmp, marlin_scales, c_tmp, marlin_weight,
-                    tokens, padded, size_k, size_k, locks, 0, 0, 1, base_shared,
-                ],
-                stream,
-            )
+            call(base_name, sms, base_shared, base_out)()
             torch.cuda.synchronize()
             assert not torch.isnan(n32_out).any(), f"{n32_name} {label} M={tokens}: NaN output"
             assert bool((locks == 0).all()), f"{n32_name} {label} M={tokens}: locks modified"
@@ -721,38 +700,10 @@ def check_n32_decode(driver, functions, sms, max_shared, stream, device, bench):
                 flush=True,
             )
             if bench and label in ("gdn_out", "mtp_fc"):
-                def time_kernel(kname, kgrid, kshared, kout):
-                    for _ in range(5):
-                        launch(
-                            driver, functions, kname, (kgrid, 1, 1), 128, kshared,
-                            [
-                                x.data_ptr(), marlin_weight, kout.data_ptr(), c_tmp,
-                                marlin_weight, c_tmp, marlin_scales, c_tmp, marlin_weight,
-                                tokens, padded, size_k, size_k, locks, 0, 0, 1, kshared,
-                            ],
-                            stream,
-                        )
-                    start = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
-                    start.record()
-                    for _ in range(bench):
-                        launch(
-                            driver, functions, kname, (kgrid, 1, 1), 128, kshared,
-                            [
-                                x.data_ptr(), marlin_weight, kout.data_ptr(), c_tmp,
-                                marlin_weight, c_tmp, marlin_scales, c_tmp, marlin_weight,
-                                tokens, padded, size_k, size_k, locks, 0, 0, 1, kshared,
-                            ],
-                            stream,
-                        )
-                    end.record()
-                    end.synchronize()
-                    return start.elapsed_time(end) * 1000 / bench
-
-                base_us = time_kernel(base_name, sms, base_shared, base_out)
-                n32_us = time_kernel(n32_name, n32_grid, n32_shared, n32_out)
+                base_us = time_us(call(base_name, sms, base_shared, base_out), bench)
+                n32_us = time_us(call(n32_name, n32_grid, n32_shared, n32_out), bench)
                 timings.append((label, size_n, size_k, tokens, base_name, base_us, n32_name, n32_us))
-        del weight, marlin_weight, dequantized
+        del marlin_weight, dequantized
         torch.cuda.empty_cache()
     if timings:
         print(f"\n| shape | M | baseline | base us | n32 | n32 us | n32/base | ({bench} reps)")
@@ -780,12 +731,9 @@ def check_sk4_decode(driver, functions, sms, max_shared, stream, device, bench):
     s3_shared = functions[s3_name][0]["shared_memory_bytes"]
     timings = []
     for label, size_n, size_k in SK4_DECODE_SHAPES:
-        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
-        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
-        _, marlin_weight, marlin_scales, padded = repack(
-            driver, functions, weight, scales, sms, stream
+        _, _, marlin_weight, marlin_scales, padded, dequantized = random_weights(
+            driver, functions, size_n, size_k, sms, stream, device
         )
-        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
         sk4_grid = (padded // 64) * 4
         assert (padded // 64) * 4 * 8 * 64 <= c_tmp.numel()
         assert (padded // 64) <= locks.numel()
@@ -800,28 +748,16 @@ def check_sk4_decode(driver, functions, sms, max_shared, stream, device, bench):
             s4_out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
             s3_out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
 
-            def run_once(kname, kgrid, kshared, kout):
-                launch(
-                    driver,
-                    functions,
-                    kname,
-                    (kgrid, 1, 1),
-                    128,
-                    kshared,
-                    [
-                        x.data_ptr(), marlin_weight, kout.data_ptr(), c_tmp,
-                        marlin_weight, c_tmp, marlin_scales, c_tmp, marlin_weight,
-                        tokens, padded, size_k, size_k, locks, 0, 0, 1, kshared,
-                    ],
-                    stream,
-                )
+            def call(name, grid, shared, out):
+                return gemm_call(driver, functions, name, grid, shared, x, marlin_weight, marlin_scales,
+                                 out, locks, c_tmp, stream)
 
-            run_once(sk4_name, sk4_grid, sk4_shared, sk4_out)
+            call(sk4_name, sk4_grid, sk4_shared, sk4_out)()
             torch.cuda.synchronize()
             assert bool((locks == 0).all()), f"{sk4_name} {label} M={tokens}: locks not self-cleaned"
-            run_once(sk4_name, sk4_grid, sk4_shared, sk4_out2)
-            run_once(s4_name, sms, max_shared, s4_out)
-            run_once(s3_name, sms, s3_shared, s3_out)
+            call(sk4_name, sk4_grid, sk4_shared, sk4_out2)()
+            call(s4_name, sms, max_shared, s4_out)()
+            call(s3_name, sms, s3_shared, s3_out)()
             torch.cuda.synchronize()
 
             assert not torch.isnan(sk4_out).any(), f"{sk4_name} {label} M={tokens}: NaN output"
@@ -841,23 +777,11 @@ def check_sk4_decode(driver, functions, sms, max_shared, stream, device, bench):
                 flush=True,
             )
             if bench and label in ("gdn_out", "qsa_out", "mtp_fc"):
-                def time_kernel(kname, kgrid, kshared, kout):
-                    for _ in range(5):
-                        run_once(kname, kgrid, kshared, kout)
-                    start = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
-                    start.record()
-                    for _ in range(bench):
-                        run_once(kname, kgrid, kshared, kout)
-                    end.record()
-                    end.synchronize()
-                    return start.elapsed_time(end) * 1000 / bench
-
-                s4_us = time_kernel(s4_name, sms, max_shared, s4_out)
-                s3_us = time_kernel(s3_name, sms, s3_shared, s3_out)
-                sk4_us = time_kernel(sk4_name, sk4_grid, sk4_shared, sk4_out)
+                s4_us = time_us(call(s4_name, sms, max_shared, s4_out), bench)
+                s3_us = time_us(call(s3_name, sms, s3_shared, s3_out), bench)
+                sk4_us = time_us(call(sk4_name, sk4_grid, sk4_shared, sk4_out), bench)
                 timings.append((label, size_n, size_k, tokens, s4_us, s3_us, sk4_us))
-        del weight, marlin_weight, dequantized
+        del marlin_weight, dequantized
         torch.cuda.empty_cache()
     if timings:
         print(
@@ -878,7 +802,7 @@ def check_p1_zero_spills(driver, functions):
     cu_func_attribute_num_regs = 4
     names = [
         DEQUANT_BF16,
-        QUANTIZE_U4, QUANTIZE_GATHER_U4, REPACK_U4, DEQUANT_U4,
+        QUANTIZE_U4, REPACK_U4, DEQUANT_U4,
     ]
     names += [cfg[0] for cfg in BATCH_DECODE_GEMM_CONFIGS + U4_GEMM_CONFIGS]
     for name in names:
@@ -907,16 +831,14 @@ def check_dequant_bf16(driver, functions, sms, stream, device, bench):
         )
         out_bf16 = torch.full((size_n, size_k), float("nan"), dtype=torch.bfloat16, device=device)
         grid = (padded // 64, (size_k + 63) // 64, 1)
-        launch(
-            driver,
-            functions,
-            DEQUANT_BF16,
-            grid,
-            128,
-            0,
-            [marlin_weight, marlin_scales, out_bf16, size_n, size_k, padded],
-            stream,
-        )
+
+        def dequant():
+            launch(
+                driver, functions, DEQUANT_BF16, grid, 128, 0,
+                [marlin_weight, marlin_scales, out_bf16, size_n, size_k, padded], stream,
+            )
+
+        dequant()
         torch.cuda.synchronize()
         expected_bf16 = (
             weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
@@ -942,22 +864,7 @@ def check_dequant_bf16(driver, functions, sms, stream, device, bench):
             flush=True,
         )
         if bench and label in ("in_proj_qkvz", "qsa_qkv_idx", "gdn_out", "qsa_out", "mtp_fc"):
-            for _ in range(5):
-                launch(
-                    driver, functions, DEQUANT_BF16, grid, 128, 0,
-                    [marlin_weight, marlin_scales, out_bf16, size_n, size_k, padded], stream,
-                )
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record()
-            for _ in range(bench):
-                launch(
-                    driver, functions, DEQUANT_BF16, grid, 128, 0,
-                    [marlin_weight, marlin_scales, out_bf16, size_n, size_k, padded], stream,
-                )
-            end.record()
-            end.synchronize()
-            us = start.elapsed_time(end) * 1000 / bench
+            us = time_us(dequant, bench)
             bytes_moved = padded * size_k + padded * 2 + size_n * size_k * 2
             gbps = bytes_moved / (us * 1e-6) / 1e9
             timings.append((label, size_n, size_k, us, gbps))
@@ -994,34 +901,31 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
         spec, function = functions[name]
         shared = spec["shared_memory_bytes"]
         if shared > 48 * 1024:
-            driver.check(driver.lib.cuFuncSetAttribute(function, 8, shared))
+            driver.set_max_dynamic_shared(function, shared)
 
-    def run_gemm(kname, kgrid, kshared, x, w, s, out, tokens, padded, size_k):
-        threads = functions[kname][0]["num_warps"] * 32
-        launch(
-            driver,
-            functions,
-            kname,
-            (kgrid, 1, 1),
-            threads,
-            kshared,
-            [
-                x.data_ptr(), w, out.data_ptr(), c_tmp,
-                w, c_tmp, s, c_tmp, w,
-                tokens, padded, size_k, size_k, locks, 0, 0, 1, kshared,
-            ],
-            stream,
-        )
+    def call(name, grid, shared, x, w, s, out):
+        return gemm_call(driver, functions, name, grid, shared, x, w, s, out, locks, c_tmp, stream)
+
+    def check_m64(name, label, size_n, size_k, w, s, padded, dequantized):
+        """Only four-stage tiles have 64 rows, so they are compared with the float reference."""
+        for tokens in (49, 64):
+            x = (torch.rand(tokens, size_k, dtype=torch.float32, device=device) - 0.5).to(torch.bfloat16)
+            reference = (x.float() @ dequantized.t()).to(torch.bfloat16).float()
+            out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
+            call(name, sms, max_shared, x, w, s, out)()
+            torch.cuda.synchronize()
+            assert not torch.isnan(out).any(), f"{name} {label} M={tokens}: NaN output"
+            assert bool((locks == 0).all()), f"{name} {label} M={tokens}: locks not reset"
+            assert bool((out[:, size_n:] == 0).all()), f"{name} {label} M={tokens}: padded cols nonzero"
+            check_close(f"{name}@ref", out[:, :size_n].float(), reference, size_n, tokens)
+            print(f"PASS batch-m64 {label} [{size_n},{size_k}] M={tokens} via {name}", flush=True)
 
     timings = []
     # Narrow-N Split-K=4 tiles.
     for label, size_n, size_k in BATCH_DECODE_SK4_SHAPES:
-        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
-        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
-        _, marlin_weight, marlin_scales, padded = repack(
-            driver, functions, weight, scales, sms, stream
+        _, _, marlin_weight, marlin_scales, padded, dequantized = random_weights(
+            driver, functions, size_n, size_k, sms, stream, device
         )
-        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
         sk4_grid = (padded // 64) * 4
         for tokens in BATCH_DECODE_MS:
             tile = f"m{16 * ((tokens + 15) // 16)}"
@@ -1040,11 +944,11 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
             out2 = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
             base_out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
 
-            run_gemm(sk4_name, sk4_grid, sk4_shared, x, marlin_weight, marlin_scales, out1, tokens, padded, size_k)
+            call(sk4_name, sk4_grid, sk4_shared, x, marlin_weight, marlin_scales, out1)()
             torch.cuda.synchronize()
             assert bool((locks == 0).all()), f"{sk4_name} {label} M={tokens}: locks not reset"
-            run_gemm(sk4_name, sk4_grid, sk4_shared, x, marlin_weight, marlin_scales, out2, tokens, padded, size_k)
-            run_gemm(base_name, sms, max_shared, x, marlin_weight, marlin_scales, base_out, tokens, padded, size_k)
+            call(sk4_name, sk4_grid, sk4_shared, x, marlin_weight, marlin_scales, out2)()
+            call(base_name, sms, max_shared, x, marlin_weight, marlin_scales, base_out)()
             torch.cuda.synchronize()
 
             assert not torch.isnan(out1).any(), f"{sk4_name} {label} M={tokens}: NaN output"
@@ -1058,33 +962,20 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
                 f"(grid={sk4_grid}, smem={sk4_shared}): bit-exact repeat, locks=0",
                 flush=True,
             )
-            if bench and label == "gdn_out" and tokens in (15, 20, 40, 64):
-                def time_one(kname, kgrid, kshared, kout):
-                    for _ in range(5):
-                        run_gemm(kname, kgrid, kshared, x, marlin_weight, marlin_scales, kout, tokens, padded, size_k)
-                    start = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
-                    start.record()
-                    for _ in range(bench):
-                        run_gemm(kname, kgrid, kshared, x, marlin_weight, marlin_scales, kout, tokens, padded, size_k)
-                    end.record()
-                    end.synchronize()
-                    return start.elapsed_time(end) * 1000 / bench
-
-                b_us = time_one(base_name, sms, max_shared, base_out)
-                p_us = time_one(sk4_name, sk4_grid, sk4_shared, out1)
+            if bench and label == "gdn_out" and tokens in (15, 20, 40):
+                b_us = time_us(call(base_name, sms, max_shared, x, marlin_weight, marlin_scales, base_out), bench)
+                p_us = time_us(call(sk4_name, sk4_grid, sk4_shared, x, marlin_weight, marlin_scales, out1), bench)
                 timings.append((label, tokens, base_name, b_us, sk4_name, p_us))
-        del weight, marlin_weight, dequantized
+        check_m64("marlin_dense_u8_m64_k128_n64_t128", label, size_n, size_k,
+                  marlin_weight, marlin_scales, padded, dequantized)
+        del marlin_weight, dequantized
         torch.cuda.empty_cache()
 
-    # Wide and padded N, including the m64 three-stage tile.
+    # Wide and padded N.
     for label, size_n, size_k in BATCH_DECODE_WIDE_SHAPES:
-        weight = torch.randint(-127, 128, (size_n, size_k), dtype=torch.int8, device=device)
-        scales = torch.rand(size_n, dtype=torch.float32, device=device) * 0.01 + 0.001
-        _, marlin_weight, marlin_scales, padded = repack(
-            driver, functions, weight, scales, sms, stream
+        _, _, marlin_weight, marlin_scales, padded, dequantized = random_weights(
+            driver, functions, size_n, size_k, sms, stream, device
         )
-        dequantized = weight.to(torch.float32) * scales.to(torch.bfloat16).to(torch.float32)[:, None]
         n_tiles = padded // 128
         for tokens in BATCH_DECODE_MS:
             if tokens <= 16:
@@ -1093,12 +984,9 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
             elif tokens <= 32:
                 kname = "marlin_dense_u8_m32_k64_n128_t128_s3"
                 base_name = "marlin_dense_u8_m32_k64_n256_t256" if padded % 256 == 0 else "marlin_dense_u8_m32_k64_n128_t128"
-            elif tokens <= 48:
+            else:
                 kname = "marlin_dense_u8_m48_k64_n128_t128_s3"
                 base_name = "marlin_dense_u8_m48_k64_n256_t256" if padded % 256 == 0 else "marlin_dense_u8_m48_k64_n128_t128"
-            else:
-                kname = "marlin_dense_u8_m64_k64_n128_t128_s3"
-                base_name = "marlin_dense_u8_m64_k64_n128_t128"
             kshared = functions[kname][0]["shared_memory_bytes"]
             kgrid = n_tiles if n_tiles >= sms else sms
             x = (torch.rand(tokens, size_k, dtype=torch.float32, device=device) - 0.5).to(
@@ -1107,8 +995,8 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
             reference = (x.float() @ dequantized.t()).to(torch.bfloat16).float()
             out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
             base_out = torch.full((tokens, padded), float("nan"), dtype=torch.bfloat16, device=device)
-            run_gemm(kname, kgrid, kshared, x, marlin_weight, marlin_scales, out, tokens, padded, size_k)
-            run_gemm(base_name, sms, max_shared, x, marlin_weight, marlin_scales, base_out, tokens, padded, size_k)
+            call(kname, kgrid, kshared, x, marlin_weight, marlin_scales, out)()
+            call(base_name, sms, max_shared, x, marlin_weight, marlin_scales, base_out)()
             torch.cuda.synchronize()
             assert not torch.isnan(out).any(), f"{kname} {label} M={tokens}: NaN output"
             assert bool((locks == 0).all()), f"{kname} {label} M={tokens}: locks not reset"
@@ -1122,23 +1010,13 @@ def check_batch_decode(driver, functions, sms, max_shared, stream, device, bench
                 f"(grid={kgrid}, smem={kshared})",
                 flush=True,
             )
-            if bench and label in ("in_proj_qkvz", "qsa_qkv_idx") and tokens in (15, 20, 40, 64):
-                def time_one(kn, kg, ks, ko):
-                    for _ in range(5):
-                        run_gemm(kn, kg, ks, x, marlin_weight, marlin_scales, ko, tokens, padded, size_k)
-                    start = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
-                    start.record()
-                    for _ in range(bench):
-                        run_gemm(kn, kg, ks, x, marlin_weight, marlin_scales, ko, tokens, padded, size_k)
-                    end.record()
-                    end.synchronize()
-                    return start.elapsed_time(end) * 1000 / bench
-
-                b_us = time_one(base_name, sms, max_shared, base_out)
-                p_us = time_one(kname, kgrid, kshared, out)
+            if bench and label in ("in_proj_qkvz", "qsa_qkv_idx") and tokens in (15, 20, 40):
+                b_us = time_us(call(base_name, sms, max_shared, x, marlin_weight, marlin_scales, base_out), bench)
+                p_us = time_us(call(kname, kgrid, kshared, x, marlin_weight, marlin_scales, out), bench)
                 timings.append((label, tokens, base_name, b_us, kname, p_us))
-        del weight, marlin_weight, dequantized
+        check_m64("marlin_dense_u8_m64_k64_n128_t128", label, size_n, size_k,
+                  marlin_weight, marlin_scales, padded, dequantized)
+        del marlin_weight, dequantized
         torch.cuda.empty_cache()
 
     if timings:
@@ -1192,31 +1070,15 @@ def reference_u4(input_bits):
     return packed, tiled, permuted, (dequant.astype(np.uint32) << 16).view(np.float32)
 
 
-def prepare_u4(driver, functions, weight, sms, stream, ids=None):
+def prepare_u4(driver, functions, weight, sms, stream):
     rows, k = weight.shape
-    if ids is not None:
-        rows = ids.numel()
     n = padded_n(rows)
     raw = torch.empty((k // 8, n), dtype=torch.int32, device=weight.device)
     tiled = torch.empty_like(raw)
     scales = torch.empty((k // 128, n), dtype=torch.bfloat16, device=weight.device)
-    args = [weight, raw, scales] + ([] if ids is None else [ids]) + [rows, k]
-    launch(driver, functions, QUANTIZE_U4 if ids is None else QUANTIZE_GATHER_U4,
-           (n // 4, k // 128, 1), 128, 0, args, stream)
+    launch(driver, functions, QUANTIZE_U4, (n // 4, k // 128, 1), 128, 0, [weight, raw, scales, rows, k], stream)
     launch(driver, functions, REPACK_U4, (sms, 1, 1), 256, 4096, [raw, tiled, k, n], stream)
     return raw, tiled, scales
-
-
-def dense_call(driver, functions, name, grid, x, w, s, y, locks, tmp, stream):
-    spec, fn = functions[name]
-    shared = spec["shared_memory_bytes"]
-    if shared > 48 * 1024:
-        driver.check(driver.lib.cuFuncSetAttribute(fn, 8, shared))
-    m, k = x.shape
-    args = [x, w, y, tmp, w, tmp, s, tmp, w, m, y.shape[1], k, k, locks, 0, 0, 1, shared]
-    def run(on_stream=stream):
-        launch(driver, functions, name, (grid, 1, 1), spec["num_warps"] * 32, shared, args, on_stream)
-    return run
 
 
 def check_w4a16(driver, functions, sms, stream, device):
@@ -1232,13 +1094,10 @@ def check_w4a16(driver, functions, sms, stream, device):
     source[1, 0] = 0
     source[1, 0, :8] = torch.tensor([7, -7, .5, -.5, 1.5, -1.5, 2.5, -2.5])
     source = source.reshape(rows, k).bfloat16()
-    gpu = source.to(device)
     locks = torch.zeros(4 * sms, dtype=torch.int32, device=device)
     tmp = torch.empty(sms * 64 * 256, dtype=torch.float32, device=device)
-    for indices in (None, torch.arange(rows - 1, 4, -1, dtype=torch.int32)):
-        selected = source if indices is None else source[indices.long()]
-        raw, w, scales = prepare_u4(driver, functions, gpu, sms, stream,
-                                    None if indices is None else indices.to(device))
+    for selected in (source, source.flip(0)[:rows - 5]):
+        raw, w, scales = prepare_u4(driver, functions, selected.to(device), sms, stream)
         packed, tiled, scale_bits, expected = reference_u4(selected.view(torch.int16).numpy())
         np.testing.assert_array_equal(raw.cpu().numpy().view(np.uint32), packed)
         np.testing.assert_array_equal(w.cpu().numpy().view(np.uint32).reshape(tiled.shape), tiled)
@@ -1265,35 +1124,7 @@ def check_w4a16(driver, functions, sms, stream, device):
                 run()
                 assert torch.equal(repeat, out) and bool((out[:, count:] == 0).all()), name
         assert bool((locks == 0).all())
-    print("PASS W4A16 normal and gathered pack, group scales, repack, BF16 expansion and six GEMMs", flush=True)
-
-
-def check_m64_exact(driver, functions, sms, stream, device):
-    """Compare each new row/warp layout with two legacy m32 launches of the same reduction."""
-    torch.manual_seed(6404)
-    locks = torch.zeros(4 * sms, dtype=torch.int32, device=device)
-    tmp = torch.empty(sms * 64 * 256, dtype=torch.float32, device=device)
-    for suffix, n, k, grid in (("k64_n128_t128_s3", 1024, 2560, 8),
-                               ("k64_n128_t128_s3", 16384, 2560, 64),
-                               ("k128_n64_t128_s3_sk4", 2560, 640, 160),
-                               ("k128_n64_t128_s3_sk4", 2560, 6144, 160)):
-        weights = torch.randint(-127, 128, (n, k), dtype=torch.int8, device=device)
-        scales = torch.rand(n, device=device)
-        _, packed, permuted, _ = repack(driver, functions, weights, scales, sms, stream)
-        for m in (49, 63, 64):
-            x = torch.randn(m, k, device=device).bfloat16()
-            out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=device)
-            ref = torch.zeros_like(out)
-            ref_grid = n // 128 if suffix.endswith("_s3") else grid
-            for start in (0, 32):
-                dense_call(driver, functions, f"marlin_dense_u8_m32_{suffix}", ref_grid,
-                           x[start:start+32], packed, permuted, ref[start:start+32], locks, tmp, stream)()
-            for _ in range(2):
-                dense_call(driver, functions, f"marlin_dense_u8_m64_{suffix}", grid,
-                           x, packed, permuted, out, locks, tmp, stream)()
-                assert torch.equal(out, ref), f"{suffix} M={m} K={k}: {(out != ref).sum().item()} unequal"
-                assert bool((locks == 0).all()), suffix
-    print("PASS U8 m64 S3 and SK4 bit-for-bit against matched legacy m32 tiles", flush=True)
+    print("PASS W4A16 pack, group scales, repack, BF16 expansion and six GEMMs", flush=True)
 
 
 def benchmark_w4a16(driver, functions, sms, stream, device, reps):
@@ -1383,7 +1214,7 @@ def main():
     torch.cuda.init()
     assert torch.cuda.get_device_capability(args.device) == (8, 0)
     driver = Driver()
-    _, functions = driver.load_modules(args.kernels, expected_format=None)
+    functions = driver.load_pack(args.kernels, expected_format=None)
     if QUANTIZE_BF16_ROWS not in functions:
         parser.error(f"rebuild {args.kernels} to test {QUANTIZE_BF16_ROWS}")
     missing_s3 = [name for name, *_ in FAST_DECODE_GEMM_CONFIGS if name not in functions]
@@ -1402,7 +1233,7 @@ def main():
         parser.error(
             f"rebuild {args.kernels} to test Wave P1b batch-decode kernels: {', '.join(missing_batch)}"
         )
-    w4_names = [cfg[0] for cfg in U4_GEMM_CONFIGS] + [QUANTIZE_U4, QUANTIZE_GATHER_U4, REPACK_U4, DEQUANT_U4]
+    w4_names = [cfg[0] for cfg in U4_GEMM_CONFIGS] + [QUANTIZE_U4, REPACK_U4, DEQUANT_U4]
     missing_w4 = [name for name in w4_names if name not in functions]
     if missing_w4:
         parser.error(f"rebuild {args.kernels} for W4A16: {', '.join(missing_w4)}")
@@ -1411,7 +1242,6 @@ def main():
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     torch.backends.cuda.matmul.allow_tf32 = False
     check_p1_zero_spills(driver, functions)
-    check_m64_exact(driver, functions, sms, stream, args.device)
     check_w4a16(driver, functions, sms, stream, args.device)
     benchmark_w4a16(driver, functions, sms, stream, args.device, args.bench)
     if args.w4a16_only:

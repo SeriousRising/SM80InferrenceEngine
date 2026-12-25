@@ -231,11 +231,6 @@ impl QwenModelSpec {
         self.hc_width() * self.hc_lowrank
     }
 
-    /// Logical unpadded rows of `hc_down_block_inject` (`R + HC`: `324` vs `260`).
-    pub const fn hc_down_out_cols(self) -> usize {
-        self.hc_lowrank + self.hc_streams
-    }
-
     pub const fn fused_mlp_rows(self) -> usize {
         self.experts + self.shared_gate_up_n() + 1
     }
@@ -250,31 +245,6 @@ impl QwenModelSpec {
 
     pub const fn fused_mlp_layer_bytes(self) -> usize {
         self.fused_mlp_n() * self.hidden_size * 2
-    }
-
-    pub fn pp_layer_ranges(self, split: u32) -> Result<super::PpLayerRanges, ExecutorError> {
-        if !(super::MIN_PP_SPLIT..=self.last_layer).contains(&split) {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "PP split must be in {}..={} so PLE stays on rank 0 and both ranks are nonempty",
-                super::MIN_PP_SPLIT,
-                self.last_layer
-            )));
-        }
-        Ok(((0, split - 1), (split, self.last_layer)))
-    }
-
-    pub fn validate_pp_layers(self, rank0: &[u32], rank1: &[u32]) -> Result<(), ExecutorError> {
-        let split = rank0.last().map_or(0, |last| last.saturating_add(1));
-        let (expected0, expected1) = self.pp_layer_ranges(split)?;
-        let expected0: Vec<_> = (expected0.0..=expected0.1).collect();
-        let expected1: Vec<_> = (expected1.0..=expected1.1).collect();
-        if rank0 != expected0 || rank1 != expected1 {
-            return Err(ExecutorError::InvalidPackage(format!(
-                "two-rank generation needs complementary contiguous ranges 0..S-1 and S..{} with PLE on rank 0; got {rank0:?} and {rank1:?}",
-                self.last_layer
-            )));
-        }
-        Ok(())
     }
 
     pub const fn moe_gate_up_n(self) -> usize {
@@ -344,10 +314,6 @@ impl QwenModelSpec {
 
     pub const fn qsa_prep_grid_y(self) -> u32 {
         (self.qsa_num_heads + 2 * self.qsa_kv_heads + self.qsa_index_heads + 1) as u32
-    }
-
-    pub const fn qsa_tree_qk_grid_y(self) -> u32 {
-        (self.qsa_num_heads + 2 * self.qsa_kv_heads) as u32
     }
 
     pub const fn qsa_merge_grid_y(self) -> u32 {
@@ -480,7 +446,6 @@ const _: () = {
     assert!(q38.qsa_attention_width() == 6_144);
     assert!(q38.qsa_qkv_index_rows() == 13_952);
     assert!(q38.qsa_prep_grid_y() == 33);
-    assert!(q38.qsa_tree_qk_grid_y() == 28);
     assert!(q38.qsa_merge_grid_y() == 6);
     assert!(q38.ple_kv_width() == 12_800);
     assert!(q38.ple_conv_grid_y() == 20);
@@ -509,7 +474,6 @@ const _: () = {
     assert!(q4.qsa_attention_width() == 4_096);
     assert!(q4.qsa_qkv_index_rows() == 9_856);
     assert!(q4.qsa_prep_grid_y() == 25);
-    assert!(q4.qsa_tree_qk_grid_y() == 20);
     assert!(q4.qsa_merge_grid_y() == 4);
     assert!(q4.ple_kv_width() == 10_240);
     assert!(q4.ple_conv_grid_y() == 16);

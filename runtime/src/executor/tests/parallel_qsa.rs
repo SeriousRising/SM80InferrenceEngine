@@ -1,7 +1,7 @@
 use super::*;
 use crate::cuda::ffi::mock::LaunchRecord;
 
-fn opt_in_kernels() -> Directory {
+fn opt_in_kernels() -> TempDir {
     let directory = qsa_kernels();
     let mut manifest = read_manifest(&directory);
     let entries = manifest["kernels"].as_array_mut().unwrap();
@@ -66,7 +66,7 @@ fn opt_in_kernels() -> Directory {
             "name": name, "entry_symbol": symbol, "arguments": arguments,
             "hidden_arguments": entries[0]["hidden_arguments"], "constexprs": constants,
             "grid": grid, "num_warps": warps, "shared_memory_bytes": shared,
-            "cubin": cubin, "sha256": digest_hex(sha256(image.as_bytes()).as_bytes()),
+            "cubin": cubin, "sha256": sha256(image.as_bytes()).hex(),
         }));
     }
     write_manifest(&directory, &manifest);
@@ -159,7 +159,7 @@ fn parallel_qsa_manifest_rejects_partial_empty_and_wrong_abi() {
     assert!(matches!(error, ExecutorError::KernelHashMismatch(name) if name == qsa::SELECT_TILES));
 
     let mut broken = valid;
-    broken["kernels"][8]["sha256"] = json!(digest_hex(sha256(&[]).as_bytes()));
+    broken["kernels"][8]["sha256"] = json!(sha256(&[]).hex());
     std::fs::write(qsa.0.join("qsa_select_tiles.cubin"), []).unwrap();
     std::fs::write(path, broken.to_string()).unwrap();
     let error = load_with(&ctx, &package, &directory, &options)
@@ -177,7 +177,6 @@ fn parallel_qsa_native_verify_uses_two_disjoint_buffers_across_layers_at_max_con
     let mut options = ExecutorOptions {
         slots: Some(5),
         max_context: Some(262_144),
-        pipeline_payload: true,
         ..hybrid_options(&package, &table, &legacy)
     };
     let legacy = load_with(&ctx, &package, &directory, &options).unwrap();
@@ -264,7 +263,6 @@ fn parallel_qsa_graphs_cross_exact_visible_boundaries_and_reuse_after_reordering
         slots: Some(3),
         max_context: Some(262_144),
         cuda_graph: true,
-        pipeline_payload: true,
         ..hybrid_options(&package, &table, &qsa)
     };
     let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
@@ -303,9 +301,12 @@ fn parallel_qsa_graphs_cross_exact_visible_boundaries_and_reuse_after_reordering
         let batch = order.map(|request| decode(request, 1));
         mock::clear_launches();
         mock::clear_graph_launches();
-        let (_, timing) = executor.step_generation_timed(&batch).unwrap();
-        assert_eq!(timing.graph.replay, replay, "position {max_position}");
-        assert_eq!(mock::graph_launch_count(), usize::from(replay));
+        executor.step_generation_timed(&batch).unwrap();
+        assert_eq!(
+            mock::graph_launch_count(),
+            usize::from(replay),
+            "position {max_position}"
+        );
         let scratch = executor.qsa.as_ref().unwrap();
         assert_eq!(
             scratch.staged_positions.as_slice().unwrap()[index % 2],
@@ -341,15 +342,16 @@ fn parallel_qsa_graphs_cross_exact_visible_boundaries_and_reuse_after_reordering
     executor.slots[high.slot_index()].position = 16_386;
     let batch = [decode(low, 1), decode(high, 1)];
     mock::clear_launches();
-    let (_, timing) = executor.step_generation_prompt(&batch, true, true).unwrap();
-    assert!(!timing.graph.replay);
+    mock::clear_graph_launches();
+    executor.step_generation_prompt(&batch).unwrap();
+    assert_eq!(mock::graph_launch_count(), 0);
     assert_eq!(
         selector_launches(mock::launches()).last().unwrap().name,
         "qsa_select_kernel"
     );
 }
 
-fn decode_fast_pack(qsa: &Directory) {
+fn decode_fast_pack(qsa: &TempDir) {
     let mut manifest = read_manifest(qsa);
     let entries = manifest["kernels"].as_array_mut().unwrap();
     for (base, name, shared, grid) in [
@@ -402,10 +404,10 @@ fn decode_fast_pack(qsa: &Directory) {
 
 #[test]
 fn qsa_decode_fast_dispatches_direct_pages_packed5_and_bucketed_scores() {
-    assert_eq!(qsa::default_splits(5, 8192), 13);
-    assert_eq!(qsa::default_splits(20, 8192), 4);
-    assert_eq!(qsa::default_splits(40, 8192), 2);
-    assert_eq!(qsa::default_splits(80, 8192), 1);
+    assert_eq!(qsa::default_splits_for_sms(5, 8192, 74), 13);
+    assert_eq!(qsa::default_splits_for_sms(20, 8192, 74), 4);
+    assert_eq!(qsa::default_splits_for_sms(40, 8192, 74), 2);
+    assert_eq!(qsa::default_splits_for_sms(80, 8192, 74), 1);
     assert_eq!(qsa::score_rows_fast(2048, 262_144, true, false), 4096);
     assert_eq!(qsa::score_rows_fast(24_000, 262_144, true, false), 24_576);
     assert_eq!(qsa::score_rows_fast(46_250, 262_144, true, false), 49_152);
@@ -435,7 +437,6 @@ fn qsa_decode_fast_dispatches_direct_pages_packed5_and_bucketed_scores() {
     let options = ExecutorOptions {
         slots: Some(8),
         max_context: Some(65_536),
-        pipeline_payload: true,
         cuda_graph: true,
         qsa_decode_fast: true,
         ..hybrid_options(&package, &table, &qsa_fast)
@@ -457,7 +458,7 @@ fn qsa_decode_fast_dispatches_direct_pages_packed5_and_bucketed_scores() {
         }
         let batch: Vec<_> = reqs[..count].iter().map(|&req| decode(req, rows)).collect();
         mock::clear_launches();
-        executor.step(&batch).unwrap();
+        executor.step_generation_timed(&batch).unwrap();
         let launches = mock::launches();
         assert!(
             launches
@@ -471,7 +472,7 @@ fn qsa_decode_fast_dispatches_direct_pages_packed5_and_bucketed_scores() {
         let commits: Vec<_> = reqs[..count].iter().map(|&r| (r, rows - 1)).collect();
         executor.commit_many(&commits).unwrap();
         mock::clear_calls();
-        executor.step(&batch).unwrap();
+        executor.step_generation_timed(&batch).unwrap();
         assert!(mock::calls().contains(&Operation::GraphLaunch));
         executor.commit_many(&commits).unwrap();
     }
@@ -481,7 +482,9 @@ fn qsa_decode_fast_dispatches_direct_pages_packed5_and_bucketed_scores() {
     executor.slots[reqs[0].slot_index()].position = 4096 * 4 + 100;
     mock::clear_launches();
     mock::clear_calls();
-    executor.step(&[decode(reqs[0], 5)]).unwrap();
+    executor
+        .step_generation_timed(&[decode(reqs[0], 5)])
+        .unwrap();
     let crossed_launches = mock::launches();
     assert!(
         crossed_launches
@@ -530,14 +533,13 @@ fn qsa_decode_cuda_switches_at_the_context_boundary_and_respects_scratch() {
     let base = ExecutorOptions {
         slots: Some(8),
         max_context: Some(65_536),
-        pipeline_payload: true,
         cuda_graph: true,
         qsa_decode_fast: true,
         ..hybrid_options(&package, &table, &qsa)
     };
     let footprint = load_with(&ctx, &package, &directory, &base)
         .unwrap()
-        .footprint()
+        .footprint
         .clone();
     for requested in [1, 2, 16] {
         let options = ExecutorOptions {
@@ -547,7 +549,7 @@ fn qsa_decode_cuda_switches_at_the_context_boundary_and_respects_scratch() {
             ..base.clone()
         };
         let mut executor = load_with(&ctx, &package, &directory, &options).unwrap();
-        assert_eq!(executor.footprint(), &footprint);
+        assert_eq!(executor.footprint, footprint);
         let req = executor.acquire().unwrap();
         executor.initialize_fresh(req).unwrap();
         let batch = [decode(req, 5)];
@@ -599,7 +601,6 @@ fn qsa_cuda_scorer_uses_bounded_tiles_and_tracks_contiguous_pages() {
     let base = ExecutorOptions {
         slots: Some(2),
         max_context: Some(65_536),
-        pipeline_payload: true,
         ..hybrid_options(&package, &table, &qsa)
     };
     let off = load_with(&ctx, &package, &directory, &base).unwrap();
@@ -615,7 +616,7 @@ fn qsa_cuda_scorer_uses_bounded_tiles_and_tracks_contiguous_pages() {
         },
     )
     .unwrap();
-    assert_eq!(executor.footprint(), off.footprint());
+    assert_eq!(executor.footprint, off.footprint);
 
     let req = executor.acquire().unwrap();
     executor.initialize_fresh(req).unwrap();

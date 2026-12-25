@@ -24,7 +24,6 @@ Build and export these once from a `main` checkout on VM131. Paths are relative 
 | `../.local/packages/layers0-27.ref.qep` | `tools/export_package.py --layers 0-27 --embedding --reference-weights` | Rank 0 package (`--pp-split 26` loads 0–25) |
 | `../.local/packages/layers24-47.ref.qep` | `tools/export_package.py --layers 24-47 --head --reference-weights` | Rank 1 package (`--pp-split 26` loads 26–47) |
 | `../.local/packages/mtp.ref.qep` | MTP drafter package ([mtp.md](https://github.com/SeriousRising/SM80InferrenceEngine/blob/660fd5d7d69165c1d55cdeb0d473d5b726f00e90/docs/mtp.md)) | Layer 48 drafter |
-| `../.local/draft-ids-65536.json` | `tools/draft_vocab.py` | Pruned 64k W8A16 draft vocabulary |
 | `../.local/timing/w8a16-tuning-uu.json` | Saved W8A16 schedule (archived `layer0-run --tune` in a `660fd5d7` checkout; [execution.md](execution.md)) | W8A16 dense Marlin schedule |
 | `../.local/timing/cublaslt-serve-tuning.json` | One-time `sm80-serve --cublaslt-autotune-startup --cublaslt-tuning-save ...` | **Config B (`chunk=80`) only** — omit on Config A (`chunk=256`) |
 | `../.local/cublas/libcublasLt.so.13` | cuBLASLt shared library | Loaded dynamically by `--gemm cublas` |
@@ -60,7 +59,7 @@ SM80_TOKENIZER_PREFIX_CACHE=1 sm80-serve --listen 127.0.0.1:18432 --pp-peer on \
   --fast-pipeline-stage --fast-ple-stage --fast-tokenizer-ipc \
   --rebalance-groups --overlap-mixed-turns \
   --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
-  --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json \
+  --draft-head w8a16 \
   --adaptive-mtp --fast-draft-sampling --topk-cuda-kernels ../build/kernels/topk_cuda \
   --cuda-graph --device0 0 --device1 1 \
   --tokenizer-command ../tools/tokenize_image.sh \
@@ -97,7 +96,7 @@ SM80_TOKENIZER_PREFIX_CACHE=1 sm80-serve --listen 127.0.0.1:18432 --pp-peer on \
   --fast-pipeline-stage --fast-ple-stage --fast-tokenizer-ipc \
   --rebalance-groups --overlap-mixed-turns \
   --mtp 4 --mtp-package ../.local/packages/mtp.ref.qep \
-  --draft-head w8a16 --draft-vocab ../.local/draft-ids-65536.json \
+  --draft-head w8a16 \
   --adaptive-mtp --fast-draft-sampling --topk-cuda-kernels ../build/kernels/topk_cuda \
   --cuda-graph --device0 0 --device1 1 \
   --tokenizer-command ../tools/tokenize_image.sh \
@@ -143,7 +142,7 @@ For a dedicated single-user server, set `--max-batch 1 --slots 1` (serial path) 
 | `--marlin-dense-tiles wide` | SSS | Wide W8A16 tiles for `qkvz` above 16 rows |
 | `--pp-pipeline-mtp` | OOO | Two request groups overlap both devices (`c8` +15%, `c16` +21%) |
 | `--pp-overlap-prefill` | Nov 13 | Overlaps both ranks during batched/shared prefills (`9k` 12-client median `9.29 → 5.02 s`) |
-| `--draft-vocab` + `--draft-head w8a16` | XX/SS | Faster pruned 64k W8A16 drafter head with no acceptance loss |
+| `--draft-head w8a16` | XX/SS | Faster W8A16 drafter head with no acceptance loss (measured with a 64k draft vocabulary, which `sm80-serve` no longer has) |
 | `--group-prefix-cache` + `--prefix-cache 2` | Nov 19 | Synchronized group prefix reuse (`96k` 3-client revisit `68.48 → 1.02 s`) |
 
 ### Options not recommended / held experiments

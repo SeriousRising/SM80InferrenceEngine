@@ -131,7 +131,6 @@ def moe_align_block_size_kernel(
     valid = ~in_range | ((ids >= 0) & (ids < E))
     tl.device_assert(tl.sum(valid.to(tl.int32), axis=0) == BLOCK_PAIRS)
 
-    experts = tl.arange(0, E)
     counts = tl.histogram(ids, E, mask=in_range)
     blocks = (counts + BLOCK_M - 1) // BLOCK_M
     block_ends = tl.cumsum(blocks, axis=0)
@@ -381,6 +380,20 @@ def moe_reduce_shared_gate_kernel(
 
 
 @triton.jit
+def _gated_up(acc_gate, acc_up, global_scales, expert, valid, GSTRIDE: tl.constexpr):
+    # nvfp4_gate_up keeps its own copy: a call there changes the register allocation of its sm86 builds.
+    gate_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
+    up_scale = tl.load(
+        global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0),
+        mask=valid,
+        other=0.0,
+    )
+    gate = acc_gate * gate_scale
+    up = acc_up * up_scale
+    return gate * tl.sigmoid(gate) * up
+
+
+@triton.jit
 def nvfp4_gate_up_gemv_kernel(
     x,
     w,
@@ -424,15 +437,7 @@ def nvfp4_gate_up_gemv_kernel(
             ).to(tl.float32)
             acc_gate += tl.sum(_gemv_word_slice(words_g, sg, 4 * lane) * a[None, :], axis=1)
             acc_up += tl.sum(_gemv_word_slice(words_u, su, 4 * lane) * a[None, :], axis=1)
-    gate_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
-    up_scale = tl.load(
-        global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0),
-        mask=valid,
-        other=0.0,
-    )
-    gate = acc_gate * gate_scale
-    up = acc_up * up_scale
-    result = gate * tl.sigmoid(gate) * up
+    result = _gated_up(acc_gate, acc_up, global_scales, expert, valid, GSTRIDE)
     tl.store(act + pair * N + offs_n, result.to(tl.bfloat16), mask=valid)
 
 
@@ -568,15 +573,7 @@ def nvfp4_gate_up_splitk_finalize_kernel(
         base = sorted_pairs + ((split * (M * TOPK) + pair) * 2) * N + offs
         gate += tl.load(base, mask=live, other=0.0)
         up += tl.load(base + N, mask=live, other=0.0)
-    gate_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
-    up_scale = tl.load(
-        global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0),
-        mask=valid,
-        other=0.0,
-    )
-    gate = gate * gate_scale
-    up = up * up_scale
-    result = gate * tl.sigmoid(gate) * up
+    result = _gated_up(gate, up, global_scales, expert, valid, GSTRIDE)
     tl.store(act + pair * N + offs, result.to(tl.bfloat16), mask=live)
 
 
@@ -705,8 +702,6 @@ def _lut16_gate_up_impl(
     topk_ids,
     act,
     sorted_pairs,
-    block_expert_ids,
-    block_count,
     M,
     K: tl.constexpr,
     N: tl.constexpr,
@@ -755,15 +750,7 @@ def _lut16_gate_up_impl(
         acc_gate += tl.sum(partial_gate * sg, axis=1)
         acc_up += tl.sum(partial_up * su, axis=1)
     if MOE_SPLITS == 1:
-        gate_scale = tl.load(global_scales + expert * GSTRIDE, mask=valid, other=0.0)
-        up_scale = tl.load(
-            global_scales + expert * GSTRIDE + (1 if GSTRIDE == 2 else 0),
-            mask=valid,
-            other=0.0,
-        )
-        gate = acc_gate * gate_scale
-        up = acc_up * up_scale
-        result = gate * tl.sigmoid(gate) * up
+        result = _gated_up(acc_gate, acc_up, global_scales, expert, valid, GSTRIDE)
         tl.store(act + pair * N + offs_n, result.to(tl.bfloat16), mask=valid)
     else:
         base = sorted_pairs + ((split * (M * TOPK) + pair) * 2) * N + offs_n
@@ -792,7 +779,7 @@ def nvfp4_gate_up_lut16_kernel(
 ):
     _lut16_gate_up_impl(
         x, w, scales, global_scales, topk_ids, act, sorted_pairs,
-        block_expert_ids, block_count, M, K, N, TOPK, GSTRIDE, BLOCK_N, BLOCK_K, 1,
+        M, K, N, TOPK, GSTRIDE, BLOCK_N, BLOCK_K, 1,
     )
 
 
@@ -818,7 +805,7 @@ def nvfp4_gate_up_lut16_splitk_kernel(
 ):
     _lut16_gate_up_impl(
         x, w, scales, global_scales, topk_ids, act, sorted_pairs,
-        block_expert_ids, block_count, M, K, N, TOPK, GSTRIDE, BLOCK_N, BLOCK_K, MOE_SPLITS,
+        M, K, N, TOPK, GSTRIDE, BLOCK_N, BLOCK_K, MOE_SPLITS,
     )
 
 
@@ -832,8 +819,6 @@ def _lut16_down_impl(
     topk_ids,
     out,
     sorted_pairs,
-    block_expert_ids,
-    block_count,
     M,
     K: tl.constexpr,
     N: tl.constexpr,
@@ -902,7 +887,7 @@ def nvfp4_down_lut16_kernel(
 ):
     _lut16_down_impl(
         act, w, scales, global_scales, topk_weights, topk_ids, out, sorted_pairs,
-        block_expert_ids, block_count, M, K, N, TOPK, BLOCK_N, BLOCK_K, 1,
+        M, K, N, TOPK, BLOCK_N, BLOCK_K, 1,
     )
 
 
@@ -928,5 +913,5 @@ def nvfp4_down_lut16_splitk_kernel(
 ):
     _lut16_down_impl(
         act, w, scales, global_scales, topk_weights, topk_ids, out, sorted_pairs,
-        block_expert_ids, block_count, M, K, N, TOPK, BLOCK_N, BLOCK_K, MOE_SPLITS,
+        M, K, N, TOPK, BLOCK_N, BLOCK_K, MOE_SPLITS,
     )

@@ -1,5 +1,11 @@
 # Project status
 
+## December 24 dead and duplicate code removed
+
+**About 62,200 lines of unused and copied code are gone, and every check shows the programs doing the same work as before.** 55 of 430 CUDA kernels left the packs, because no program launches them. The other 375 compile to the same machine code for the CMP 170HX and the A100, apart from one with a few instructions in another order and bit-identical results. Three flags of `sm80-serve` that did nothing, the request lifecycle prototype and five unused scripts are gone too. All 324 Rust and 315 Python tests pass. The [22 GPU checks on VM131](docs/dead-code-2026-12-24.md#gpu-checks-on-vm131) found no fault from the clean-up. All four new servers also started there and gave [the same replies as the old ones in 44 chats](docs/dead-code-2026-12-24.md#server-starts-on-vm131), at the same speed. Nothing is deployed. Never give an old server a new pack, and replace the Muse server together with its pack. See the [full list of changes, open decisions and old problems](docs/dead-code-2026-12-24.md).
+
+The [audit of slow agent tool calls](docs/slow-tool-calls-2026-12-24.md) covers 188,214 calls since October 29. Agents waited 470 hours for them. Fixed timers took 31%, evaluation runs 22% and test runs 21%.
+
 ## December 24 Qwen4 reasoning
 
 The [opt-in Qwen4 request profile](profiles/qwen4-35b-reasoning.json) uses native `high` with a 4,096-token thinking budget. In [four text V7 runs on GPU 1](docs/qwen4-reasoning.md), that combination used 20.4% fewer output tokens and finished 19.3% sooner than the same-day control. It passed 342/400 against 341/400, with no truncations across 570 turns. Review and multi-step each lost three passes. Serving defaults are unchanged. NemoChonk is restored and verified. Muse stayed online.

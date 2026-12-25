@@ -1,5 +1,4 @@
 import contextlib
-import hashlib
 import importlib.util
 import io
 import json
@@ -16,7 +15,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from export_package import ExportError, export_package, main as export_main
+from export_package import export_package, main as export_main
 from reference_layer0 import (
     DecoderLayer,
     Layer0Reference,
@@ -27,41 +26,11 @@ from reference_layer0 import (
     run_decode_step_range,
 )
 from reference_qsa import QSACache, QSALayerReference, qsa_config
+from test_export_package import device_payload, encode, parse_package, payload, write_safetensors
 
 _TP_SPEC = importlib.util.spec_from_file_location("tokenize_prompt", ROOT / "tools/tokenize_prompt.py")
 tokenize_prompt = importlib.util.module_from_spec(_TP_SPEC)
 _TP_SPEC.loader.exec_module(tokenize_prompt)
-
-
-def _fill_bytes(dtype, shape, value):
-    count = 1
-    for dim in shape:
-        count *= dim
-    if dtype == "BF16":
-        return struct.pack("<H", value) * count
-    if dtype == "F32":
-        return struct.pack("<f", value) * count
-    if dtype == "I64":
-        return struct.pack("<q", value) * count
-    if dtype in ("U8", "F8_E4M3"):
-        return bytes([value]) * count
-    raise AssertionError(dtype)
-
-
-def _write_safetensors(path, tensors):
-    entries = {}
-    payload = bytearray()
-    for name, (dtype, shape, data) in tensors.items():
-        start = len(payload)
-        payload.extend(data)
-        entries[name] = {
-            "dtype": dtype,
-            "shape": list(shape),
-            "data_offsets": [start, len(payload)],
-        }
-    header = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
-    header += b" " * ((-len(header)) % 8)
-    path.write_bytes(struct.pack("<Q", len(header)) + header + payload)
 
 
 def _write_aliased_safetensors(path, specs, backing_size):
@@ -95,70 +64,6 @@ def _write_aliased_safetensors(path, specs, backing_size):
     header = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
     header += b" " * ((-len(header)) % 8)
     path.write_bytes(struct.pack("<Q", len(header)) + header + backing)
-
-
-def _parse_package(data):
-    header_end = data.index(b"end\n") + 4
-    lines = data[:header_end].decode("ascii").splitlines()
-    tensors, host, device, provenance = {}, {}, {}, {}
-    for line in lines:
-        fields = line.split()
-        kind = fields[0]
-        if kind == "tensor":
-            tensors[fields[1]] = {
-                "dtype": fields[2],
-                "shape": fields[3],
-                "layout": fields[4],
-                "offset": int(fields[5]),
-                "byte_length": int(fields[6]),
-                "sha256": fields[7],
-            }
-        elif kind == "host_tensor":
-            host[fields[1]] = {
-                "dtype": fields[2],
-                "shape": fields[3],
-                "layout": fields[4],
-                "file": fields[5],
-                "offset": int(fields[6]),
-                "byte_length": int(fields[7]),
-                "sha256": fields[8],
-            }
-        elif kind == "device_tensor":
-            device[fields[1]] = {
-                "dtype": fields[2],
-                "shape": fields[3],
-                "layout": fields[4],
-                "range_count": int(fields[5]),
-                "zero_tail": int(fields[6]),
-                "ranges": [],
-            }
-        elif kind == "device_range":
-            device[fields[1]]["ranges"].append(
-                {
-                    "file": fields[2],
-                    "offset": int(fields[3]),
-                    "byte_length": int(fields[4]),
-                    "sha256": fields[5],
-                }
-            )
-        elif kind == "provenance":
-            provenance[fields[1]] = (fields[2], fields[3].split(","))
-    return lines, tensors, host, device, provenance
-
-
-def _payload(data, descriptor):
-    return data[descriptor["offset"] : descriptor["offset"] + descriptor["byte_length"]]
-
-
-def _reconstruct_device(checkpoint, descriptor):
-    chunks = []
-    for r in descriptor["ranges"]:
-        raw = (checkpoint / r["file"]).read_bytes()
-        part = raw[r["offset"] : r["offset"] + r["byte_length"]]
-        assert hashlib.sha256(part).hexdigest() == r["sha256"]
-        chunks.append(part)
-    chunks.append(bytes(descriptor["zero_tail"]))
-    return b"".join(chunks)
 
 
 def _qwen4_35b_text_config(
@@ -253,7 +158,6 @@ def _make_scaled_40layer_checkpoint(
     a_log_dtype="BF16",
     ple_scale_dtype="F32",
     include_layer_types=True,
-    include_mtp=True,
     include_mtp_layer_types=True,
 ):
     """Build a complete 40-layer Qwen4-35B-A3B-topology checkpoint (30 GDN + 10 QSA + PLE@1 + Head + MTP)."""
@@ -319,7 +223,7 @@ def _make_scaled_40layer_checkpoint(
 
     def add_layer(prefix, *, is_qsa, bf16_experts=False):
         def add_bf16(suffix, shape, bits=0x3F80):
-            shard[f"{prefix}.{suffix}"] = ("BF16", shape, _fill_bytes("BF16", shape, bits))
+            shard[f"{prefix}.{suffix}"] = ("BF16", shape, encode("BF16", shape, bits))
 
         for branch in ("attn_hyper_connection", "mlp_hyper_connection"):
             add_bf16(f"{branch}.hc_norm.weight", (w,), 0x3D00)
@@ -344,7 +248,7 @@ def _make_scaled_40layer_checkpoint(
             add_bf16("linear_attn.conv1d.weight", (qkv_rows, 1, 4), 0x3E00)
             add_bf16("linear_attn.dt_bias", (v_heads,), 0x3D00)
             if a_log_dtype == "F32":
-                shard[f"{prefix}.linear_attn.A_log"] = ("F32", (v_heads,), _fill_bytes("F32", (v_heads,), -1.25))
+                shard[f"{prefix}.linear_attn.A_log"] = ("F32", (v_heads,), encode("F32", (v_heads,), -1.25))
             else:
                 add_bf16("linear_attn.A_log", (v_heads,), 0xBFA0)
             add_bf16("linear_attn.norm.weight", (v_dim,), 0x3F80)
@@ -368,8 +272,8 @@ def _make_scaled_40layer_checkpoint(
                     n = shape[0] * shape[1]
                     shard[f"{base}.weight"] = ("U8", shape, bytes((11 * (e + 1) + i) % 256 for i in range(n)))
                     sc_shape = (shape[0], shape[1] * 2 // 16)
-                    shard[f"{base}.weight_scale"] = ("F8_E4M3", sc_shape, _fill_bytes("F8_E4M3", sc_shape, 0x38))
-                    shard[f"{base}.weight_scale_2"] = ("F32", scale2_shape, _fill_bytes("F32", scale2_shape, gs))
+                    shard[f"{base}.weight_scale"] = ("F8_E4M3", sc_shape, encode("F8_E4M3", sc_shape, 0x38))
+                    shard[f"{base}.weight_scale_2"] = ("F32", scale2_shape, encode("F32", scale2_shape, gs))
 
     for layer in range(40):
         add_layer(f"{model_prefix}.layers.{layer}", is_qsa=(layer + 1) % 4 == 0)
@@ -377,11 +281,11 @@ def _make_scaled_40layer_checkpoint(
     # PLE on 0-based layer 1 (ple_layer_ids = [2])
     ple_p = f"{model_prefix}.layers.1.ple"
     emb_dim = text["ple_embed_dim"]
-    shard[f"{ple_p}.key_proj.weight"] = ("BF16", (w, emb_dim), _fill_bytes("BF16", (w, emb_dim), 0x3E80))
-    shard[f"{ple_p}.value_proj.weight"] = ("BF16", (h, emb_dim), _fill_bytes("BF16", (h, emb_dim), 0x3E40))
+    shard[f"{ple_p}.key_proj.weight"] = ("BF16", (w, emb_dim), encode("BF16", (w, emb_dim), 0x3E80))
+    shard[f"{ple_p}.value_proj.weight"] = ("BF16", (h, emb_dim), encode("BF16", (h, emb_dim), 0x3E40))
     for norm in ("norm_key", "norm_query", "norm_conv"):
-        shard[f"{ple_p}.{norm}.weight"] = ("BF16", (w,), _fill_bytes("BF16", (w,), 0x3D00))
-    shard[f"{ple_p}.conv1d.weight"] = ("BF16", (w, 1, 4), _fill_bytes("BF16", (w, 1, 4), 0x3E00))
+        shard[f"{ple_p}.{norm}.weight"] = ("BF16", (w,), encode("BF16", (w,), 0x3D00))
+    shard[f"{ple_p}.conv1d.weight"] = ("BF16", (w, 1, 4), encode("BF16", (w, 1, 4), 0x3E00))
     emb_p = f"{ple_p}.ple_embedding"
     shard[f"{emb_p}.layer_multipliers"] = ("I64", (3,), struct.pack("<3q", 1, 3, 5))
     shard[f"{emb_p}.ngram_heads_vocab_sizes"] = ("I64", (4,), struct.pack("<4q", 7, 11, 13, 17))
@@ -389,7 +293,7 @@ def _make_scaled_40layer_checkpoint(
     if ple_scale_dtype == "F32":
         shard[f"{emb_p}.ngram_embedding.weight_scale"] = ("F32", (1,), struct.pack("<f", 0.375))
     else:
-        shard[f"{emb_p}.ngram_embedding.weight_scale"] = ("BF16", (1,), _fill_bytes("BF16", (1,), 0x3EC0))
+        shard[f"{emb_p}.ngram_embedding.weight_scale"] = ("BF16", (1,), encode("BF16", (1,), 0x3EC0))
     # total=48, divisible_by=16 -> padded=48, split_ngram_parts=4 -> 12 rows per shard, head_dim=4
     for s_idx in range(4):
         name = f"{emb_p}.ngram_embedding.shard_{s_idx}.weight"
@@ -399,26 +303,25 @@ def _make_scaled_40layer_checkpoint(
     shard[f"{model_prefix}.embed_tokens.weight"] = (
         "BF16",
         (text["vocab_size"], h),
-        _fill_bytes("BF16", (text["vocab_size"], h), 0x3D80),
+        encode("BF16", (text["vocab_size"], h), 0x3D80),
     )
     mixer = f"{model_prefix}.hyper_connection_mixer"
-    shard[f"{mixer}.hc_norm.weight"] = ("BF16", (w,), _fill_bytes("BF16", (w,), 0x3C00))
-    shard[f"{mixer}.input_mix_weight_down.weight"] = ("BF16", (lr, w), _fill_bytes("BF16", (lr, w), 0x3C40))
-    shard[f"{mixer}.input_mix_weight_up.weight"] = ("BF16", (w, lr), _fill_bytes("BF16", (w, lr), 0x3C80))
-    shard["lm_head.weight"] = ("BF16", (text["vocab_size"], h), _fill_bytes("BF16", (text["vocab_size"], h), 0x3CC0))
+    shard[f"{mixer}.hc_norm.weight"] = ("BF16", (w,), encode("BF16", (w,), 0x3C00))
+    shard[f"{mixer}.input_mix_weight_down.weight"] = ("BF16", (lr, w), encode("BF16", (lr, w), 0x3C40))
+    shard[f"{mixer}.input_mix_weight_up.weight"] = ("BF16", (w, lr), encode("BF16", (w, lr), 0x3C80))
+    shard["lm_head.weight"] = ("BF16", (text["vocab_size"], h), encode("BF16", (text["vocab_size"], h), 0x3CC0))
 
-    if include_mtp:
-        add_layer("mtp.layers.0", is_qsa=True, bf16_experts=True)
-        mtp_m = "mtp.hyper_connection_mixer"
-        shard[f"{mtp_m}.hc_norm.weight"] = ("BF16", (w,), _fill_bytes("BF16", (w,), 0x3C00))
-        shard[f"{mtp_m}.input_mix_weight_down.weight"] = ("BF16", (lr, w), _fill_bytes("BF16", (lr, w), 0x3C40))
-        shard[f"{mtp_m}.input_mix_weight_up.weight"] = ("BF16", (w, lr), _fill_bytes("BF16", (w, lr), 0x3C80))
-        shard["mtp.fc_embedding.weight"] = ("BF16", (h, h), _fill_bytes("BF16", (h, h), 0x3D40))
-        shard["mtp.fc_hidden.weight"] = ("BF16", (h, h), _fill_bytes("BF16", (h, h), 0x3D80))
-        shard["mtp.pre_fc_norm_embedding.weight"] = ("BF16", (h,), _fill_bytes("BF16", (h,), 0x3DC0))
-        shard["mtp.pre_fc_norm_hidden.weight"] = ("BF16", (w,), _fill_bytes("BF16", (w,), 0x3E00))
+    add_layer("mtp.layers.0", is_qsa=True, bf16_experts=True)
+    mtp_m = "mtp.hyper_connection_mixer"
+    shard[f"{mtp_m}.hc_norm.weight"] = ("BF16", (w,), encode("BF16", (w,), 0x3C00))
+    shard[f"{mtp_m}.input_mix_weight_down.weight"] = ("BF16", (lr, w), encode("BF16", (lr, w), 0x3C40))
+    shard[f"{mtp_m}.input_mix_weight_up.weight"] = ("BF16", (w, lr), encode("BF16", (w, lr), 0x3C80))
+    shard["mtp.fc_embedding.weight"] = ("BF16", (h, h), encode("BF16", (h, h), 0x3D40))
+    shard["mtp.fc_hidden.weight"] = ("BF16", (h, h), encode("BF16", (h, h), 0x3D80))
+    shard["mtp.pre_fc_norm_embedding.weight"] = ("BF16", (h,), encode("BF16", (h,), 0x3DC0))
+    shard["mtp.pre_fc_norm_hidden.weight"] = ("BF16", (w,), encode("BF16", (w,), 0x3E00))
 
-    _write_safetensors(root / "model-00001-of-00001.safetensors", shard)
+    write_safetensors(root / "model-00001-of-00001.safetensors", shard)
     (root / "model.safetensors.index.json").write_text(
         json.dumps(
             {
@@ -532,7 +435,8 @@ class Qwen435BExportTests(unittest.TestCase):
             out = root / "layers0-3.ref.qep"
             result = export_package((0, 3), ckpt, out, embedding=True, reference_weights=True)
             data = out.read_bytes()
-            lines, tensors, host, device, provenance = _parse_package(data)
+            host, device = {}, {}
+            lines, tensors, provenance = parse_package(data, host, device)
 
             self.assertEqual(lines[0], "sm80-exec/v2")
             self.assertIn("model qwen4_moe", lines)
@@ -608,7 +512,7 @@ class Qwen435BExportTests(unittest.TestCase):
                 self.assertEqual(device[f"layers.1.ple.{norm}.weight"]["shape"], "8192")
             ws = device["layers.1.ple.ple_embedding.ngram_embedding.weight_scale"]
             self.assertEqual((ws["dtype"], ws["shape"], ws["layout"]), ("f32", "1", "row-major"))
-            self.assertEqual(struct.unpack("<f", _reconstruct_device(ckpt, ws))[0], 0.125)
+            self.assertEqual(struct.unpack("<f", device_payload(ckpt, ws))[0], 0.125)
             # 128 PLE shards + embed_tokens.weight = 129 host tensors.
             self.assertEqual(result["host_tensor_count"], 129)
             self.assertEqual((host["embed_tokens.weight"]["dtype"], host["embed_tokens.weight"]["shape"]), ("bf16", "64,2048"))
@@ -653,7 +557,8 @@ class Qwen435BExportTests(unittest.TestCase):
             ), contextlib.redirect_stdout(stdout):
                 export_main()
             full_meta = json.loads(stdout.getvalue())
-            lines, tensors, host, device, _ = _parse_package(full_out.read_bytes())
+            host, device = {}, {}
+            lines, _, _ = parse_package(full_out.read_bytes(), host, device)
 
             self.assertIn("model qwen4_moe", lines)
             self.assertIn("shape hybrid_decode 0-39 1 16 4", lines)
@@ -677,7 +582,7 @@ class Qwen435BExportTests(unittest.TestCase):
             # PLE weight_scale F32 preserved by-reference.
             ws = device["layers.1.ple.ple_embedding.ngram_embedding.weight_scale"]
             self.assertEqual((ws["dtype"], ws["shape"]), ("f32", "1"))
-            self.assertEqual(struct.unpack("<f", _reconstruct_device(ckpt, ws))[0], 0.375)
+            self.assertEqual(struct.unpack("<f", device_payload(ckpt, ws))[0], 0.375)
 
             # 2. Standalone --mtp --reference-weights CLI -> executable MTP package at layer 40!
             mtp_out = root / "mtp.ref.qep"
@@ -697,7 +602,8 @@ class Qwen435BExportTests(unittest.TestCase):
             ), contextlib.redirect_stdout(stdout):
                 export_main()
             mtp_data = mtp_out.read_bytes()
-            mtp_lines, mtp_tensors, mtp_host, mtp_device, mtp_prov = _parse_package(mtp_data)
+            mtp_host, mtp_device = {}, {}
+            mtp_lines, mtp_tensors, mtp_prov = parse_package(mtp_data, mtp_host, mtp_device)
 
             self.assertIn("model qwen4_moe", mtp_lines)
             self.assertIn("shape hybrid_decode 40 1 16 4", mtp_lines)
@@ -719,9 +625,9 @@ class Qwen435BExportTests(unittest.TestCase):
                 self.assertIn(glue_host, mtp_host)
 
             # Verify quantized MTP experts round-trip back to 1.0.
-            packed = np.frombuffer(_payload(mtp_data, mtp_tensors["layers.40.mlp.experts.w13_weight"]), dtype=np.uint8).reshape(4, 32, 16)
-            scales = np.frombuffer(_payload(mtp_data, mtp_tensors["layers.40.mlp.experts.w13_weight_scale"]), dtype=np.uint8).reshape(4, 32, 2)
-            globals_ = np.frombuffer(_payload(mtp_data, mtp_tensors["layers.40.mlp.experts.w13_weight_scale_2"]), dtype="<f4").reshape(4, 2)
+            packed = np.frombuffer(payload(mtp_data, mtp_tensors["layers.40.mlp.experts.w13_weight"]), dtype=np.uint8).reshape(4, 32, 16)
+            scales = np.frombuffer(payload(mtp_data, mtp_tensors["layers.40.mlp.experts.w13_weight_scale"]), dtype=np.uint8).reshape(4, 32, 2)
+            globals_ = np.frombuffer(payload(mtp_data, mtp_tensors["layers.40.mlp.experts.w13_weight_scale_2"]), dtype="<f4").reshape(4, 2)
             for e in range(4):
                 restored = dequantize_nvfp4(packed[e], scales[e], float(globals_[e, 0]))
                 self.assertTrue(np.all(np.abs(restored - 1.0) < 0.05))
@@ -761,7 +667,8 @@ class Qwen435BExportTests(unittest.TestCase):
             )
             full_out = root / "flat.ref.qep"
             export_package((0, 39), ckpt, full_out, embedding=True, head=True, reference_weights=True)
-            lines, tensors, host, device, provenance = _parse_package(full_out.read_bytes())
+            host, device = {}, {}
+            lines, tensors, provenance = parse_package(full_out.read_bytes(), host, device)
             self.assertIn("shape hybrid_decode 0-39 1 16 4", lines)
             # F32 A_log is byte-preserving so it stays by-reference as a device_tensor!
             self.assertIn("layers.0.linear_attn.A_log", device)
@@ -778,7 +685,8 @@ class Qwen435BExportTests(unittest.TestCase):
             # MTP package also works without explicit layer_types or mtp.layer_types.
             mtp_out = root / "flat-mtp.ref.qep"
             export_package(None, ckpt, mtp_out, reference_weights=True, mtp_package=True)
-            mtp_lines, _, _, mtp_device, _ = _parse_package(mtp_out.read_bytes())
+            mtp_device = {}
+            mtp_lines, _, _ = parse_package(mtp_out.read_bytes(), device=mtp_device)
             self.assertIn("shape hybrid_decode 40 1 16 4", mtp_lines)
             self.assertIn("layers.40.self_attn.qkv_index_proj.weight", mtp_device)
 

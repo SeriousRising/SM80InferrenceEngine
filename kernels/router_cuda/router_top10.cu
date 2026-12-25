@@ -4,6 +4,7 @@
 // - Zero-copy strided shared-expert SiLU*mul and MoE reduce+shared-gate kernels
 // - Single-launch vectorized split kernels replacing cuMemcpy2DAsync split copies
 
+#include "../marlin_common/marlin_moe_align8.h"
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <math.h>
@@ -40,6 +41,46 @@
 #define ROUTER_PLE_C 10240
 #endif
 
+namespace {
+
+// First half of the router softmax, one warp per row: writes exp(logit - row maximum)
+// of the lane's experts (lane + i * 32) to `probs` and returns the sum over the row.
+__device__ __forceinline__ float softmax_terms(
+    const __nv_bfloat16* row, int lane, float (&probs)[ROUTER_EXPERTS / 32]) {
+  constexpr int vals_per_lane = ROUTER_EXPERTS / 32;
+  float vals[vals_per_lane];
+  float local_max = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < vals_per_lane; ++i) {
+    const float v = __bfloat162float(row[(i << 5) + lane]);
+    vals[i] = v;
+    local_max = fmaxf(local_max, v);
+  }
+
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other = __shfl_xor_sync(0xffffffffu, local_max, offset);
+    local_max = fmaxf(local_max, other);
+  }
+  const float max_logit = local_max;
+
+  float local_sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < vals_per_lane; ++i) {
+    const float e = expf(vals[i] - max_logit);
+    probs[i] = e;
+    local_sum += e;
+  }
+
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
+  }
+  return local_sum;
+}
+
+}  // namespace
+
 // 1 warp (32 lanes) per token, 4 warps (128 threads) per CTA, 0 bytes shared memory.
 // Each lane holds ROUTER_EXPERTS / 32 experts in registers (lane + i * 32).
 // Exact FP32 softmax over all ROUTER_EXPERTS logits, ROUTER_TOPK-round warp-shuffle
@@ -67,36 +108,8 @@ extern "C" __global__ void router_top10_cuda(
   const __nv_bfloat16* row =
       logits + static_cast<int64_t>(token) * static_cast<int64_t>(logits_stride);
 
-  float vals[VALS_PER_LANE];
-  float local_max = -INFINITY;
-#pragma unroll
-  for (int i = 0; i < VALS_PER_LANE; ++i) {
-    const float v = __bfloat162float(row[(i << 5) + lane]);
-    vals[i] = v;
-    local_max = fmaxf(local_max, v);
-  }
-
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    const float other = __shfl_xor_sync(0xffffffffu, local_max, offset);
-    local_max = fmaxf(local_max, other);
-  }
-  const float max_logit = local_max;
-
   float probs[VALS_PER_LANE];
-  float local_sum = 0.0f;
-#pragma unroll
-  for (int i = 0; i < VALS_PER_LANE; ++i) {
-    const float e = expf(vals[i] - max_logit);
-    probs[i] = e;
-    local_sum += e;
-  }
-
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
-  }
-  const float total_sum = local_sum;
+  const float total_sum = softmax_terms(row, lane, probs);
 
   // Guard NaN, +Inf, and all--Inf inputs: never write OOB expert IDs or fabricate
   // finite weights; emit safe in-bounds IDs 0..TOPK-1 and propagate quiet NaN weights.
@@ -379,6 +392,48 @@ extern "C" __global__ void split_hc_down_bf16(
 
 namespace {
 
+// Sum of `value` over this lane and all lower lanes of the warp.
+__device__ __forceinline__ int warp_inclusive_sum(int value, int lane) {
+#pragma unroll
+  for (int delta = 1; delta < 32; delta <<= 1) {
+    const int previous = __shfl_up_sync(0xffffffffu, value, delta);
+    if (lane >= delta) {
+      value += previous;
+    }
+  }
+  return value;
+}
+
+// Fills sorted_token_ids[0..total) with the sentinel `pairs` (int4 stores between an
+// unaligned head and tail) and writes the owning expert of each block to expert_ids.
+template <int threads, int moe_block_size>
+__device__ __forceinline__ void fill_expert_blocks(
+    int32_t* __restrict__ sorted_token_ids, int32_t* __restrict__ expert_ids,
+    const int32_t* offsets, int total, int pairs) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int misalignment =
+      (reinterpret_cast<uintptr_t>(sorted_token_ids) / sizeof(int32_t)) & 3u;
+  const int to_alignment = (4 - misalignment) & 3;
+  const int head = total < to_alignment ? total : to_alignment;
+  const int vectors = (total - head) / 4;
+  if (tid < head) {
+    sorted_token_ids[tid] = pairs;
+  }
+  for (int i = tid; i < vectors; i += threads) {
+    reinterpret_cast<int4*>(sorted_token_ids + head)[i] =
+        make_int4(pairs, pairs, pairs, pairs);
+  }
+  const int tail = head + vectors * 4 + tid;
+  if (tail < total) {
+    sorted_token_ids[tail] = pairs;
+  }
+  if (tid < ROUTER_EXPERTS) {
+    for (int index = offsets[tid]; index < offsets[tid + 1]; index += moe_block_size) {
+      expert_ids[index / moe_block_size] = tid;
+    }
+  }
+}
+
 template <int moe_block_size, int fast_single_pass_tokens = 2048, int max_tokens = 4096>
 __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
     const int32_t* __restrict__ topk_ids,
@@ -480,12 +535,7 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
       count = next;
     }
     padded = (count + moe_block_size - 1) / moe_block_size * moe_block_size;
-    inclusive = padded;
-#pragma unroll
-    for (int delta = 1; delta < 32; delta *= 2) {
-      const int previous = __shfl_up_sync(full_warp, inclusive, delta);
-      if (lane >= delta) inclusive += previous;
-    }
+    inclusive = warp_inclusive_sum(padded, lane);
     if (lane == 31) warp_sums[warp] = inclusive;
   }
   __syncthreads();
@@ -509,21 +559,8 @@ __device__ __forceinline__ void marlin_moe_align_fast_e512_k10_impl(
     expert_ids[b] = -1;
   }
 
-  const int misalignment = (reinterpret_cast<uintptr_t>(sorted_token_ids) / sizeof(int32_t)) & 3u;
-  const int to_alignment = (4 - misalignment) & 3;
-  const int head = total < to_alignment ? total : to_alignment;
-  const int vectors = (total - head) / 4;
-  if (tid < head) sorted_token_ids[tid] = pairs;
-  for (int i = tid; i < vectors; i += threads) {
-    reinterpret_cast<int4*>(sorted_token_ids + head)[i] = make_int4(pairs, pairs, pairs, pairs);
-  }
-  const int tail = head + vectors * 4 + tid;
-  if (tail < total) sorted_token_ids[tail] = pairs;
-  if (tid < experts) {
-    for (int index = offsets[tid]; index < offsets[tid + 1]; index += moe_block_size) {
-      expert_ids[index / moe_block_size] = tid;
-    }
-  }
+  fill_expert_blocks<threads, moe_block_size>(
+      sorted_token_ids, expert_ids, offsets, total, pairs);
   __syncthreads();
 
   // Contiguous warp ranges and step/lane ranks preserve ascending pair order.
@@ -668,36 +705,8 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_fused_e512
     const __nv_bfloat16* row =
         logits + static_cast<int64_t>(warp_id) * static_cast<int64_t>(logits_stride);
 
-    float vals[vals_per_lane];
-    float local_max = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < vals_per_lane; ++i) {
-      const float v = __bfloat162float(row[(i << 5) + lane]);
-      vals[i] = v;
-      local_max = fmaxf(local_max, v);
-    }
-
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      const float other = __shfl_xor_sync(full_warp, local_max, offset);
-      local_max = fmaxf(local_max, other);
-    }
-    const float max_logit = local_max;
-
     float probs[vals_per_lane];
-    float local_sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < vals_per_lane; ++i) {
-      const float e = expf(vals[i] - max_logit);
-      probs[i] = e;
-      local_sum += e;
-    }
-
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      local_sum += __shfl_xor_sync(full_warp, local_sum, offset);
-    }
-    const float total_sum = local_sum;
+    const float total_sum = softmax_terms(row, lane, probs);
 
     if (!isfinite(total_sum) || !(total_sum > 0.0f)) {
       if (lane < topk) {
@@ -782,8 +791,8 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_fused_e512
 
   // Phase 2a: Warps 0..active_warps-1 histogram s_ids into per-warp counts
   // and compute intra-warp stable ranks.
-  int my_expert = -1;
   int my_rank_in_warp = 0;
+  int my_expert = -1;
   if (warp_id < active_warps) {
     const int e = (tid < pairs) ? s_ids[tid] : -1;
     const bool valid = static_cast<unsigned>(e) < static_cast<unsigned>(experts);
@@ -799,8 +808,8 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_fused_e512
 
   // Phase 2b: Threads 0..experts-1 (1 thread per expert) compute per-warp
   // exclusive prefix sums and padded block_size=8 offsets across all experts.
-  int padded = 0;
   int inclusive = 0;
+  int padded = 0;
   if (tid < experts) {
     uint32_t count = 0u;
     for (int w = 0; w < active_warps; ++w) {
@@ -810,14 +819,7 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_fused_e512
     }
     padded = static_cast<int>(
         (count + moe_block_size - 1u) / moe_block_size * moe_block_size);
-    inclusive = padded;
-#pragma unroll
-    for (int delta = 1; delta < 32; delta <<= 1) {
-      const int previous = __shfl_up_sync(full_warp, inclusive, delta);
-      if (lane >= delta) {
-        inclusive += previous;
-      }
-    }
+    inclusive = warp_inclusive_sum(padded, lane);
     if (lane == 31) {
       warp_sums[warp_id] = inclusive;
     }
@@ -853,27 +855,8 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_fused_e512
     expert_ids[b] = -1;
   }
 
-  const int misalignment =
-      (reinterpret_cast<uintptr_t>(sorted_token_ids) / sizeof(int32_t)) & 3u;
-  const int to_alignment = (4 - misalignment) & 3;
-  const int head = total < to_alignment ? total : to_alignment;
-  const int vectors = (total - head) / 4;
-  if (tid < head) {
-    sorted_token_ids[tid] = pairs;
-  }
-  for (int i = tid; i < vectors; i += threads) {
-    reinterpret_cast<int4*>(sorted_token_ids + head)[i] =
-        make_int4(pairs, pairs, pairs, pairs);
-  }
-  const int tail = head + vectors * 4 + tid;
-  if (tail < total) {
-    sorted_token_ids[tail] = pairs;
-  }
-  if (tid < experts) {
-    for (int index = offsets[tid]; index < offsets[tid + 1]; index += moe_block_size) {
-      expert_ids[index / moe_block_size] = tid;
-    }
-  }
+  fill_expert_blocks<threads, moe_block_size>(
+      sorted_token_ids, expert_ids, offsets, total, pairs);
   __syncthreads();
 
   if (my_expert >= 0) {
@@ -952,6 +935,28 @@ __device__ __forceinline__ void warp_bitonic_sort64(
   warp_bitonic_merge64(a, b, lane, ascending);
 }
 
+// Sort key of one logit: order-preserving bits above the inverted expert ID, so the
+// largest key is the largest logit and ties go to the lower ID. Flags NaN and +Inf.
+__device__ __forceinline__ uint32_t pack_key(
+    uint16_t raw, uint32_t expert, uint32_t& bad_flag) {
+  if ((raw & 0x7fffu) >= 0x7f80u && raw != 0xff80u) {
+    bad_flag = 1u;
+  }
+  return (bf16_to_order_key(raw) << 16) |
+         (static_cast<uint32_t>(ROUTER_EXPERTS - 1) - expert);
+}
+
+__device__ __forceinline__ void unpack_halves(uint4 vec, uint16_t* raw) {
+  raw[0] = static_cast<uint16_t>(vec.x & 0xffffu);
+  raw[1] = static_cast<uint16_t>(vec.x >> 16);
+  raw[2] = static_cast<uint16_t>(vec.y & 0xffffu);
+  raw[3] = static_cast<uint16_t>(vec.y >> 16);
+  raw[4] = static_cast<uint16_t>(vec.z & 0xffffu);
+  raw[5] = static_cast<uint16_t>(vec.z >> 16);
+  raw[6] = static_cast<uint16_t>(vec.w & 0xffffu);
+  raw[7] = static_cast<uint16_t>(vec.w >> 16);
+}
+
 }  // namespace
 
 // Wave D9 (Q49): Fused single-CTA no-512-exp/div top-10 router + M<=8 bitonic
@@ -1026,14 +1031,7 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_m8_v2_e512
     if constexpr (vals_per_lane == 8) {
       if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u) {
         const uint4 vec = reinterpret_cast<const uint4*>(row)[t_lane];
-        raw_vals[0] = static_cast<uint16_t>(vec.x & 0xffffu);
-        raw_vals[1] = static_cast<uint16_t>(vec.x >> 16);
-        raw_vals[2] = static_cast<uint16_t>(vec.y & 0xffffu);
-        raw_vals[3] = static_cast<uint16_t>(vec.y >> 16);
-        raw_vals[4] = static_cast<uint16_t>(vec.z & 0xffffu);
-        raw_vals[5] = static_cast<uint16_t>(vec.z >> 16);
-        raw_vals[6] = static_cast<uint16_t>(vec.w & 0xffffu);
-        raw_vals[7] = static_cast<uint16_t>(vec.w >> 16);
+        unpack_halves(vec, raw_vals);
       } else {
         const uint16_t* row_u16 =
             reinterpret_cast<const uint16_t*>(row) + base_expert;
@@ -1063,12 +1061,7 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_m8_v2_e512
     uint32_t bad_flag = 0u;
 #pragma unroll
     for (int i = 0; i < vals_per_lane; ++i) {
-      const uint16_t r = raw_vals[i];
-      if ((r & 0x7fffu) >= 0x7f80u && r != 0xff80u) {
-        bad_flag = 1u;
-      }
-      const uint32_t expert = static_cast<uint32_t>(base_expert + i);
-      keys[i] = (bf16_to_order_key(r) << 16) | (static_cast<uint32_t>(experts - 1) - expert);
+      keys[i] = pack_key(raw_vals[i], static_cast<uint32_t>(base_expert + i), bad_flag);
     }
 
 #pragma unroll
@@ -1207,14 +1200,7 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_m8_v2_e512
       const int32_t prev_e =
           (valid && idx > 0) ? static_cast<int32_t>(s_sorted[idx - 1] >> 8) : -2;
       const int is_start = (valid && (idx == 0 || e != prev_e)) ? 1 : 0;
-      int inc = is_start;
-#pragma unroll
-      for (int delta = 1; delta < 32; delta <<= 1) {
-        const int prev = __shfl_up_sync(full_warp, inc, delta);
-        if (lane >= delta) {
-          inc += prev;
-        }
-      }
+      const int inc = warp_inclusive_sum(is_start, lane);
       if (is_start) {
         const int b_idx = base_blocks + inc - 1;
         s_block_start[b_idx] = idx;
@@ -1251,10 +1237,8 @@ extern "C" __global__ __launch_bounds__(512) void router_top10_align8_m8_v2_e512
   }
 }
 
-// Byte-packed per-warp histograms for large prefill chunks (Unit P22):
-// supports up to 256 tokens (2,560 pairs = 80 warps) in one CTA within the
-// 48 KB default SM80 shared-memory limit. Identical to the entry in
-// kernels/marlin_moe/repack.cu so rebuilding router_cuda alone enables M <= 256.
+// The marlin_moe_align8_chunk256 of kernels/marlin_moe/repack.cu, so that
+// rebuilding router_cuda alone enables M <= 256.
 // Grid: (1, 1, 1), Block: (256, 1, 1) (8 warps, 0 dynamic smem).
 extern "C" __global__ void marlin_moe_align8_chunk256(
     const int32_t* __restrict__ topk_ids,
@@ -1262,117 +1246,8 @@ extern "C" __global__ void marlin_moe_align8_chunk256(
     int32_t* __restrict__ expert_ids,
     int32_t* __restrict__ total_tokens_post_pad, int tokens,
     int max_num_tokens_padded, int max_num_m_blocks) {
-#ifndef MARLIN_ALIGN_EXPERTS
-#ifdef ROUTER_EXPERTS
-#define MARLIN_ALIGN_EXPERTS ROUTER_EXPERTS
-#else
-#define MARLIN_ALIGN_EXPERTS 512
-#endif
-#endif
-#ifndef MARLIN_ALIGN_TOPK
-#ifdef ROUTER_TOPK
-#define MARLIN_ALIGN_TOPK ROUTER_TOPK
-#else
-#define MARLIN_ALIGN_TOPK 10
-#endif
-#endif
-  constexpr int experts = MARLIN_ALIGN_EXPERTS;
-  constexpr int topk = MARLIN_ALIGN_TOPK;
-  constexpr int max_warps = (256 * topk + 31) / 32;  // 80 (k=10) or 64 (k=8)
-  static_assert(experts == 512 || experts == 256,
-                "MARLIN_ALIGN_EXPERTS must be 512 or 256");
-  __shared__ uint32_t counts[max_warps][experts / 4];
-  __shared__ int offsets[experts + 1];
-  __shared__ int warp_sums[8];
-  const int pairs = tokens * topk;
-  if (tokens < 0 || pairs > max_warps * 32 || blockDim.x != 256) __trap();
-  const int warps = (pairs + 31) / 32;
-  const int tid = threadIdx.x;
-  const int lane = tid % 32;
-  (void)max_num_tokens_padded;
-  (void)max_num_m_blocks;
-
-  uint32_t* const flat_counts = &counts[0][0];
-  const int count_words = warps * (experts / 4);
-  for (int i = tid; i < count_words; i += 256) flat_counts[i] = 0;
-  __syncthreads();
-  for (int base = 0; base < pairs; base += 256) {
-    const int pair = base + tid;
-    const int expert = pair < pairs ? topk_ids[pair] : -1;
-    const unsigned peers = __match_any_sync(0xffffffff, expert);
-    if (expert >= 0 && expert < experts && lane == __ffs(peers) - 1) {
-      // Each byte holds <= 32. Atomic additions cannot carry into the
-      // adjacent expert's byte lane, even when four experts share a word.
-      atomicAdd(&counts[pair / 32][expert / 4],
-                static_cast<unsigned>(__popc(peers)) << ((expert & 3) * 8));
-    }
-  }
-  __syncthreads();
-  int padded0 = 0;
-  int local = 0;
-  if constexpr (experts == 512) {
-    int padded[2] = {0, 0};
-    const int word_col = tid / 2;
-    const int byte_base = (tid & 1) * 16;
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      int count = 0;
-      const int shift = byte_base + half * 8;
-      for (int w = 0; w < warps; ++w)
-        count += (counts[w][word_col] >> shift) & 0xff;
-      padded[half] = (count + 7) / 8 * 8;
-    }
-    padded0 = padded[0];
-    local = padded[0] + padded[1];
-  } else {
-    const int word_col = tid / 4;
-    const int shift = (tid & 3) * 8;
-    int count = 0;
-    for (int w = 0; w < warps; ++w)
-      count += (counts[w][word_col] >> shift) & 0xff;
-    local = (count + 7) / 8 * 8;
-  }
-  int inclusive = local;
-#pragma unroll
-  for (int delta = 1; delta < 32; delta *= 2) {
-    const int previous = __shfl_up_sync(0xffffffff, inclusive, delta);
-    if (lane >= delta) inclusive += previous;
-  }
-  if (lane == 31) warp_sums[tid / 32] = inclusive;
-  __syncthreads();
-  int offset = inclusive - local;
-  for (int w = 0; w < tid / 32; ++w) offset += warp_sums[w];
-  if constexpr (experts == 512) {
-    offsets[2 * tid] = offset;
-    offsets[2 * tid + 1] = offset + padded0;
-  } else {
-    offsets[tid] = offset;
-  }
-  if (tid == 255) {
-    offsets[experts] = offset + local;
-    *total_tokens_post_pad = offset + local;
-  }
-  __syncthreads();
-  const int total = offsets[experts];
-  for (int index = tid; index < total; index += 256)
-    sorted_token_ids[index] = pairs;
-  for (int expert = tid; expert < experts; expert += 256)
-    for (int index = offsets[expert]; index < offsets[expert + 1]; index += 8)
-      expert_ids[index / 8] = expert;
-  __syncthreads();
-  for (int base = 0; base < pairs; base += 256) {
-    const int pair = base + tid;
-    const int expert = pair < pairs ? topk_ids[pair] : -1;
-    const unsigned peers = __match_any_sync(0xffffffff, expert);
-    if (expert >= 0 && expert < experts) {
-      int rank = __popc(peers & ((1u << lane) - 1));
-      const int col = expert / 4;
-      const int shift = (expert & 3) * 8;
-      for (int w = 0; w < pair / 32; ++w)
-        rank += (counts[w][col] >> shift) & 0xff;
-      sorted_token_ids[offsets[expert] + rank] = pair;
-    }
-  }
+  marlin_moe_align8_chunk256_body<ROUTER_EXPERTS, ROUTER_TOPK>(
+      topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, tokens);
 }
 
 // Wave v16 (Neon A3): GPU-side 1x embed broadcast (4 HC streams) + raw FP8 PLE LUT dequant.
@@ -1512,7 +1387,7 @@ extern "C" __global__ __launch_bounds__(128) void ple_short_conv_prefill_cuda(
       acc3 += w3[k] * t3;
     }
 
-    // Match eager/Triton BF16 intermediate rounding boundaries (kernels/layer0/ple.py:177-184).
+    // Match eager/Triton BF16 intermediate rounding boundaries (`_short_conv` in kernels/layer0/ple.py).
     const float c0 = __bfloat162float(__float2bfloat16_rn(acc0));
     const float c1 = __bfloat162float(__float2bfloat16_rn(acc1));
     const float c2 = __bfloat162float(__float2bfloat16_rn(acc2));
@@ -1549,188 +1424,6 @@ extern "C" __global__ __launch_bounds__(128) void ple_short_conv_prefill_cuda(
     out_v.y = *reinterpret_cast<const uint32_t*>(&o23);
     *reinterpret_cast<uint2*>(out_ptr + row_off) = out_v;
   }
-}
-
-// Wave V3 (Astra A13, --pp-prefill-lossless-pack): Lossless bit-exact BF16 exponent-delta
-// block encoder (128 BF16 = 256 raw bytes per warp; 4 warps/CTA).
-// Stream layout in `packed_buf` (uint8_t*):
-//   [0..16):              uint32_t meta[4] = { total_packed_bytes, num_blocks, raw_bytes, data_base_off }
-//                         Caller initializes meta[0] = data_base_off before launch.
-//   [16..data_base_off):  uint32_t block_offsets[num_blocks] (8-byte-aligned byte offsets)
-//   [data_base_off..):    Variable-length 8-byte-aligned records:
-//                           8B header: uint32_t word0 = min_exp | (bw << 8), word1 = block_idx
-//                           bw in 0..=7 (compressed, 136 + 16*bw <= 248 B < 256 B):
-//                             [+8 .. +136):         128 B sign+7-bit mantissa (4 B/lane coalesced)
-//                             [+136 .. +136+16*bw): 4*bw uint32_t bitplanes (__ballot_sync)
-//                           bw == 8 (literal fallback, 264 B):
-//                             [+8 .. +264):         256 B raw BF16 (uint2/lane coalesced)
-// 100% bit-exact across ALL 65,536 BF16 bit patterns (NaNs, Infs, +/-0, subnormals, normals).
-// Grid: (cdiv(num_blocks, 4), 1, 1), Block: (128, 1, 1) (0 B smem, 0 B spills).
-extern "C" __global__ __launch_bounds__(128) void bf16_pp_pack_cuda(
-    const __nv_bfloat16* __restrict__ src,
-    uint8_t* __restrict__ packed_buf,
-    int32_t num_blocks,
-    int32_t max_packed_bytes) {
-  constexpr unsigned full_warp = 0xffffffffu;
-  const int warp_id = static_cast<int>(threadIdx.x >> 5);
-  const int lane = static_cast<int>(threadIdx.x & 31u);
-  const int block_idx = static_cast<int>(blockIdx.x) * 4 + warp_id;
-  if (block_idx >= num_blocks) {
-    return;
-  }
-
-  const uint2 raw_v =
-      reinterpret_cast<const uint2*>(src)[static_cast<int64_t>(block_idx) * 32 + lane];
-  const uint32_t r0 = raw_v.x & 0xffffu;
-  const uint32_t r1 = raw_v.x >> 16;
-  const uint32_t r2 = raw_v.y & 0xffffu;
-  const uint32_t r3 = raw_v.y >> 16;
-
-  const uint32_t e0 = (r0 >> 7) & 0xffu;
-  const uint32_t e1 = (r1 >> 7) & 0xffu;
-  const uint32_t e2 = (r2 >> 7) & 0xffu;
-  const uint32_t e3 = (r3 >> 7) & 0xffu;
-
-  uint32_t min_e = e0 < e1 ? e0 : e1;
-  const uint32_t t_min = e2 < e3 ? e2 : e3;
-  min_e = min_e < t_min ? min_e : t_min;
-
-  uint32_t max_e = e0 > e1 ? e0 : e1;
-  const uint32_t t_max = e2 > e3 ? e2 : e3;
-  max_e = max_e > t_max ? max_e : t_max;
-
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    const uint32_t o_min = __shfl_xor_sync(full_warp, min_e, offset);
-    const uint32_t o_max = __shfl_xor_sync(full_warp, max_e, offset);
-    min_e = o_min < min_e ? o_min : min_e;
-    max_e = o_max > max_e ? o_max : max_e;
-  }
-
-  const uint32_t span = max_e - min_e;
-  const uint32_t bw =
-      (span == 0u) ? 0u : static_cast<uint32_t>(32 - __clz(static_cast<int>(span)));
-  const uint32_t block_bytes = (bw <= 7u) ? (136u + 16u * bw) : 264u;
-
-  uint32_t* meta = reinterpret_cast<uint32_t*>(packed_buf);
-  uint32_t* block_offsets = meta + 4;
-  uint32_t data_off = 0u;
-  if (lane == 0) {
-    data_off = atomicAdd(&meta[0], block_bytes);
-    block_offsets[block_idx] = data_off;
-  }
-  data_off = __shfl_sync(full_warp, data_off, 0);
-
-  if (max_packed_bytes < 0 ||
-      static_cast<uint64_t>(data_off) + static_cast<uint64_t>(block_bytes) >
-          static_cast<uint64_t>(static_cast<uint32_t>(max_packed_bytes))) {
-    return;
-  }
-
-  uint8_t* rec = packed_buf + data_off;
-  if (lane == 0) {
-    uint2 hdr;
-    hdr.x = (min_e & 0xffu) | ((bw & 0xffu) << 8);
-    hdr.y = static_cast<uint32_t>(block_idx);
-    *reinterpret_cast<uint2*>(rec) = hdr;
-  }
-
-  if (bw >= 8u) {
-    reinterpret_cast<uint2*>(rec + 8)[lane] = raw_v;
-    return;
-  }
-
-  const uint32_t sm0 = ((r0 >> 8) & 0x80u) | (r0 & 0x7fu);
-  const uint32_t sm1 = ((r1 >> 8) & 0x80u) | (r1 & 0x7fu);
-  const uint32_t sm2 = ((r2 >> 8) & 0x80u) | (r2 & 0x7fu);
-  const uint32_t sm3 = ((r3 >> 8) & 0x80u) | (r3 & 0x7fu);
-  const uint32_t sm_word = sm0 | (sm1 << 8) | (sm2 << 16) | (sm3 << 24);
-  reinterpret_cast<uint32_t*>(rec + 8)[lane] = sm_word;
-
-  const uint32_t d0 = e0 - min_e;
-  const uint32_t d1 = e1 - min_e;
-  const uint32_t d2 = e2 - min_e;
-  const uint32_t d3 = e3 - min_e;
-
-  uint32_t* planes = reinterpret_cast<uint32_t*>(rec + 136);
-  for (uint32_t b = 0u; b < bw; ++b) {
-    const uint32_t p0 = __ballot_sync(full_warp, static_cast<int>((d0 >> b) & 1u));
-    const uint32_t p1 = __ballot_sync(full_warp, static_cast<int>((d1 >> b) & 1u));
-    const uint32_t p2 = __ballot_sync(full_warp, static_cast<int>((d2 >> b) & 1u));
-    const uint32_t p3 = __ballot_sync(full_warp, static_cast<int>((d3 >> b) & 1u));
-    if (lane < 4) {
-      const uint32_t p = (lane == 0) ? p0 : ((lane == 1) ? p1 : ((lane == 2) ? p2 : p3));
-      planes[b * 4u + static_cast<uint32_t>(lane)] = p;
-    }
-  }
-}
-
-// Wave V3 (Astra A13, --pp-prefill-lossless-pack): Lossless bit-exact BF16 exponent-delta
-// block decoder (128 BF16 per warp; 4 warps/CTA; 0 B smem, 0 B spills).
-// Grid: (cdiv(num_blocks, 4), 1, 1), Block: (128, 1, 1).
-extern "C" __global__ __launch_bounds__(128) void bf16_pp_unpack_cuda(
-    const uint8_t* __restrict__ packed_buf,
-    __nv_bfloat16* __restrict__ dst,
-    int32_t num_blocks) {
-  const int warp_id = static_cast<int>(threadIdx.x >> 5);
-  const int lane = static_cast<int>(threadIdx.x & 31u);
-  const int block_idx = static_cast<int>(blockIdx.x) * 4 + warp_id;
-  if (block_idx >= num_blocks) {
-    return;
-  }
-
-  const uint32_t* meta = reinterpret_cast<const uint32_t*>(packed_buf);
-  const uint32_t total_packed_bytes = meta[0];
-  const uint32_t data_base_offset = meta[3];
-  const uint32_t* block_offsets = meta + 4;
-  const uint32_t data_off = block_offsets[block_idx];
-  if (data_off < data_base_offset || data_off + 8u > total_packed_bytes) {
-    return;
-  }
-
-  const uint8_t* rec = packed_buf + data_off;
-  const uint32_t hdr_x = *reinterpret_cast<const uint32_t*>(rec);
-  const uint32_t min_e = hdr_x & 0xffu;
-  const uint32_t bw = (hdr_x >> 8) & 0xffu;
-
-  uint2* dst2 = reinterpret_cast<uint2*>(dst) + static_cast<int64_t>(block_idx) * 32;
-  if (bw >= 8u) {
-    dst2[lane] = reinterpret_cast<const uint2*>(rec + 8)[lane];
-    return;
-  }
-
-  const uint32_t sm_word = reinterpret_cast<const uint32_t*>(rec + 8)[lane];
-  uint32_t d0 = 0u;
-  uint32_t d1 = 0u;
-  uint32_t d2 = 0u;
-  uint32_t d3 = 0u;
-
-  const uint32_t* planes = reinterpret_cast<const uint32_t*>(rec + 136);
-  for (uint32_t b = 0u; b < bw; ++b) {
-    const uint32_t p0 = planes[b * 4u + 0u];
-    const uint32_t p1 = planes[b * 4u + 1u];
-    const uint32_t p2 = planes[b * 4u + 2u];
-    const uint32_t p3 = planes[b * 4u + 3u];
-    d0 |= ((p0 >> lane) & 1u) << b;
-    d1 |= ((p1 >> lane) & 1u) << b;
-    d2 |= ((p2 >> lane) & 1u) << b;
-    d3 |= ((p3 >> lane) & 1u) << b;
-  }
-
-  const uint32_t sm0 = sm_word & 0xffu;
-  const uint32_t sm1 = (sm_word >> 8) & 0xffu;
-  const uint32_t sm2 = (sm_word >> 16) & 0xffu;
-  const uint32_t sm3 = (sm_word >> 24) & 0xffu;
-
-  const uint32_t r0 = ((sm0 & 0x80u) << 8) | ((min_e + d0) << 7) | (sm0 & 0x7fu);
-  const uint32_t r1 = ((sm1 & 0x80u) << 8) | ((min_e + d1) << 7) | (sm1 & 0x7fu);
-  const uint32_t r2 = ((sm2 & 0x80u) << 8) | ((min_e + d2) << 7) | (sm2 & 0x7fu);
-  const uint32_t r3 = ((sm3 & 0x80u) << 8) | ((min_e + d3) << 7) | (sm3 & 0x7fu);
-
-  uint2 out_v;
-  out_v.x = r0 | (r1 << 16);
-  out_v.y = r2 | (r3 << 16);
-  dst2[lane] = out_v;
 }
 
 // Wave V5B (--qwen-router-align-v2-batch): Fused single-CTA no-512-exp/div top-10 router +
@@ -1777,6 +1470,10 @@ extern "C" __global__ __launch_bounds__(1024) void router_top10_align8_m64_v2_e5
     return;
   }
 
+  // Phase 2b: this expert's padded count, and the sum up to it within the warp.
+  // Declared this early because nvcc's register order depends on it.
+  int padded = 0;
+  int inclusive = 0;
   const int tid = static_cast<int>(threadIdx.x);
   if (tokens == 0) {
     if (tid == 0) {
@@ -1809,39 +1506,21 @@ extern "C" __global__ __launch_bounds__(1024) void router_top10_align8_m64_v2_e5
     if (aligned16) {
       const uint4* row4 = reinterpret_cast<const uint4*>(row);
       const uint4 v0 = row4[lane];
-      const uint16_t lo[8] = {
-          static_cast<uint16_t>(v0.x & 0xffffu), static_cast<uint16_t>(v0.x >> 16),
-          static_cast<uint16_t>(v0.y & 0xffffu), static_cast<uint16_t>(v0.y >> 16),
-          static_cast<uint16_t>(v0.z & 0xffffu), static_cast<uint16_t>(v0.z >> 16),
-          static_cast<uint16_t>(v0.w & 0xffffu), static_cast<uint16_t>(v0.w >> 16),
-      };
+      uint16_t lo[8];
+      unpack_halves(v0, lo);
       const uint32_t base0 = static_cast<uint32_t>(lane << 3);
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const uint16_t r0 = lo[i];
-        if ((r0 & 0x7fffu) >= 0x7f80u && r0 != 0xff80u) {
-          bad_flag = 1u;
-        }
-        keys[i] = (bf16_to_order_key(r0) << 16) |
-                  (static_cast<uint32_t>(experts - 1) - (base0 + static_cast<uint32_t>(i)));
+        keys[i] = pack_key(lo[i], base0 + static_cast<uint32_t>(i), bad_flag);
       }
       if constexpr (vals_per_lane == 16) {
         const uint4 v1 = row4[lane + 32];
-        const uint16_t hi[8] = {
-            static_cast<uint16_t>(v1.x & 0xffffu), static_cast<uint16_t>(v1.x >> 16),
-            static_cast<uint16_t>(v1.y & 0xffffu), static_cast<uint16_t>(v1.y >> 16),
-            static_cast<uint16_t>(v1.z & 0xffffu), static_cast<uint16_t>(v1.z >> 16),
-            static_cast<uint16_t>(v1.w & 0xffffu), static_cast<uint16_t>(v1.w >> 16),
-        };
+        uint16_t hi[8];
+        unpack_halves(v1, hi);
         const uint32_t base1 = static_cast<uint32_t>((lane + 32) << 3);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          const uint16_t r1 = hi[i];
-          if ((r1 & 0x7fffu) >= 0x7f80u && r1 != 0xff80u) {
-            bad_flag = 1u;
-          }
-          keys[i + 8] = (bf16_to_order_key(r1) << 16) |
-                        (static_cast<uint32_t>(experts - 1) - (base1 + static_cast<uint32_t>(i)));
+          keys[i + 8] = pack_key(hi[i], base1 + static_cast<uint32_t>(i), bad_flag);
         }
       }
     } else {
@@ -1849,23 +1528,15 @@ extern "C" __global__ __launch_bounds__(1024) void router_top10_align8_m64_v2_e5
       const uint32_t base0 = static_cast<uint32_t>(lane << 3);
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const uint16_t r0 = row_u16[base0 + static_cast<uint32_t>(i)];
-        if ((r0 & 0x7fffu) >= 0x7f80u && r0 != 0xff80u) {
-          bad_flag = 1u;
-        }
-        keys[i] = (bf16_to_order_key(r0) << 16) |
-                  (static_cast<uint32_t>(experts - 1) - (base0 + static_cast<uint32_t>(i)));
+        keys[i] = pack_key(row_u16[base0 + static_cast<uint32_t>(i)],
+                           base0 + static_cast<uint32_t>(i), bad_flag);
       }
       if constexpr (vals_per_lane == 16) {
         const uint32_t base1 = static_cast<uint32_t>((lane + 32) << 3);
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          const uint16_t r1 = row_u16[base1 + static_cast<uint32_t>(i)];
-          if ((r1 & 0x7fffu) >= 0x7f80u && r1 != 0xff80u) {
-            bad_flag = 1u;
-          }
-          keys[i + 8] = (bf16_to_order_key(r1) << 16) |
-                        (static_cast<uint32_t>(experts - 1) - (base1 + static_cast<uint32_t>(i)));
+          keys[i + 8] = pack_key(row_u16[base1 + static_cast<uint32_t>(i)],
+                                 base1 + static_cast<uint32_t>(i), bad_flag);
         }
       }
     }
@@ -1955,8 +1626,6 @@ extern "C" __global__ __launch_bounds__(1024) void router_top10_align8_m64_v2_e5
 
   // Phase 2b: Threads 0..511 (1 thread per expert) compute exclusive per-warp prefix sums
   // and padded block_size=8 offsets across all 512 experts.
-  int padded = 0;
-  int inclusive = 0;
   if (tid < experts) {
     uint32_t count = 0u;
 #pragma unroll 1
@@ -1967,14 +1636,7 @@ extern "C" __global__ __launch_bounds__(1024) void router_top10_align8_m64_v2_e5
     }
     padded = static_cast<int>(
         (count + moe_block_size - 1u) / moe_block_size * moe_block_size);
-    inclusive = padded;
-#pragma unroll
-    for (int delta = 1; delta < 32; delta <<= 1) {
-      const int previous = __shfl_up_sync(full_warp, inclusive, delta);
-      if (lane >= delta) {
-        inclusive += previous;
-      }
-    }
+    inclusive = warp_inclusive_sum(padded, lane);
     if (lane == 31) {
       warp_sums[warp_id] = inclusive;
     }
@@ -2006,27 +1668,8 @@ extern "C" __global__ __launch_bounds__(1024) void router_top10_align8_m64_v2_e5
     *total_tokens_post_pad = total;
   }
 
-  const int misalignment =
-      (reinterpret_cast<uintptr_t>(sorted_token_ids) / sizeof(int32_t)) & 3u;
-  const int to_alignment = (4 - misalignment) & 3;
-  const int head = total < to_alignment ? total : to_alignment;
-  const int vectors = (total - head) / 4;
-  if (tid < head) {
-    sorted_token_ids[tid] = pairs;
-  }
-  for (int i = tid; i < vectors; i += threads) {
-    reinterpret_cast<int4*>(sorted_token_ids + head)[i] =
-        make_int4(pairs, pairs, pairs, pairs);
-  }
-  const int tail = head + vectors * 4 + tid;
-  if (tail < total) {
-    sorted_token_ids[tail] = pairs;
-  }
-  if (tid < experts) {
-    for (int index = offsets[tid]; index < offsets[tid + 1]; index += moe_block_size) {
-      expert_ids[index / moe_block_size] = tid;
-    }
-  }
+  fill_expert_blocks<threads, moe_block_size>(
+      sorted_token_ids, expert_ids, offsets, total, pairs);
   __syncthreads();
 
   if (my_expert >= 0) {

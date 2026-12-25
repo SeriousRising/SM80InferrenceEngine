@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
 from pathlib import Path
-import shutil
-import subprocess
 from typing import Any
 
 if __package__:
-    from ._cuda_test_common import parse_ptxas_v, verify_ptxas
+    from . import _cuda_pack as pack
+    from ._cuda_test_common import parse_ptxas_v, verify_ptxas  # parse_ptxas_v: used by the tests
 else:
+    import _cuda_pack as pack
     from _cuda_test_common import parse_ptxas_v, verify_ptxas
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,14 +42,6 @@ HC_DOWN_SPLIT_COUNTERS_U32 = (HC_DOWN_MAX_N + HC_DOWN_N_TILE - 1) // HC_DOWN_N_T
 HC_V5_INJECTION_STAGE_OFFSET_F32 = HC_SPLIT_K * HC_V5_MAX_M * HC_DOWN_MAX_N
 MAX_STATIC_SMEM_BYTES = 48 * 1024
 
-ARCH_CHOICES = ("qwen38", "qwen4_35b")
-SM_CHOICES = (80, 86)
-
-
-def _validate_sm(sm: int) -> int:
-    if isinstance(sm, bool) or sm not in SM_CHOICES:
-        raise ValueError(f"unsupported sm {sm!r}; expected one of {SM_CHOICES}")
-    return sm
 ARCH_GEOMETRY: dict[str, dict[str, int]] = {
     "qwen38": {
         "HC_H": 2560,
@@ -71,22 +59,44 @@ ARCH_GEOMETRY: dict[str, dict[str, int]] = {
     },
 }
 
+COMBINE_NORM_ARGS = [
+    ("streams", "*bf16"),
+    ("block", "*bf16"),
+    ("injection", "*bf16"),
+    ("has_pending", "*i32"),
+    ("weight", "*bf16"),
+    ("combined_out", "*bf16"),
+    ("normed_out", "*bf16"),
+    ("combine", "i32"),
+    ("eps", "fp32"),
+    ("tokens", "i32"),
+]
+DOWN_REPACKED_ARGS = [
+    ("x", "*bf16"),
+    ("w_q_repacked", "*i8"),
+    ("w_scales", "*fp32"),
+    ("lowrank_out", "*bf16"),
+    ("injection_out", "*bf16"),
+    ("partials", "*fp32"),
+    ("split_counters", "*u32"),
+    ("m", "i32"),
+    ("n", "i32"),
+    ("k", "i32"),
+]
+UP_REPACKED_ARGS = [
+    ("lowrank", "*bf16"),
+    ("w_up_q_repacked", "*i8"),
+    ("w_up_scales", "*fp32"),
+    ("normed", "*bf16"),
+    ("out", "*bf16"),
+    ("m", "i32"),
+]
+
 # (name, arguments, warps, shared_bytes, grid, constexprs)
 KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]] = [
     (
         "hc_combine_norm_cuda",
-        [
-            ("streams", "*bf16"),
-            ("block", "*bf16"),
-            ("injection", "*bf16"),
-            ("has_pending", "*i32"),
-            ("weight", "*bf16"),
-            ("combined_out", "*bf16"),
-            ("normed_out", "*bf16"),
-            ("combine", "i32"),
-            ("eps", "fp32"),
-            ("tokens", "i32"),
-        ],
+        COMBINE_NORM_ARGS,
         8,
         0,
         "(M, 4, 1)",
@@ -207,14 +217,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "hc_up_gated_mix_w8a16_repacked_cuda",
-        [
-            ("lowrank", "*bf16"),
-            ("w_up_q_repacked", "*i8"),
-            ("w_up_scales", "*fp32"),
-            ("normed", "*bf16"),
-            ("out", "*bf16"),
-            ("m", "i32"),
-        ],
+        UP_REPACKED_ARGS,
         4,
         0,
         "(cdiv(2560, 8), 1, 1)",
@@ -279,18 +282,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "hc_down_w8a16_repacked_fused_cuda",
-        [
-            ("x", "*bf16"),
-            ("w_q_repacked", "*i8"),
-            ("w_scales", "*fp32"),
-            ("lowrank_out", "*bf16"),
-            ("injection_out", "*bf16"),
-            ("partials", "*fp32"),
-            ("split_counters", "*u32"),
-            ("m", "i32"),
-            ("n", "i32"),
-            ("k", "i32"),
-        ],
+        DOWN_REPACKED_ARGS,
         8,
         0,
         "(cdiv(N, 8), 4, 1)",
@@ -330,18 +322,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "hc_down_w8a16_repacked_fused_m64_cuda",
-        [
-            ("x", "*bf16"),
-            ("w_q_repacked", "*i8"),
-            ("w_scales", "*fp32"),
-            ("lowrank_out", "*bf16"),
-            ("injection_out", "*bf16"),
-            ("partials", "*fp32"),
-            ("split_counters", "*u32"),
-            ("m", "i32"),
-            ("n", "i32"),
-            ("k", "i32"),
-        ],
+        DOWN_REPACKED_ARGS,
         8,
         0,
         "(cdiv(N, 8), 4, 1)",
@@ -357,14 +338,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "hc_up_gated_mix_w8a16_repacked_m64_cuda",
-        [
-            ("lowrank", "*bf16"),
-            ("w_up_q_repacked", "*i8"),
-            ("w_up_scales", "*fp32"),
-            ("normed", "*bf16"),
-            ("out", "*bf16"),
-            ("m", "i32"),
-        ],
+        UP_REPACKED_ARGS,
         4,
         0,
         "(cdiv(2560, 8), 1, 1)",
@@ -397,18 +371,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "hc_down_w8a16_repacked_n24_sk5_cuda",
-        [
-            ("x", "*bf16"),
-            ("w_q_repacked", "*i8"),
-            ("w_scales", "*fp32"),
-            ("lowrank_out", "*bf16"),
-            ("injection_out", "*bf16"),
-            ("partials", "*fp32"),
-            ("split_counters", "*u32"),
-            ("m", "i32"),
-            ("n", "i32"),
-            ("k", "i32"),
-        ],
+        DOWN_REPACKED_ARGS,
         8,
         0,
         "(cdiv(N, 24), 5, 1)",
@@ -424,18 +387,7 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
     ),
     (
         "hc_combine_norm_160_cuda",
-        [
-            ("streams", "*bf16"),
-            ("block", "*bf16"),
-            ("injection", "*bf16"),
-            ("has_pending", "*i32"),
-            ("weight", "*bf16"),
-            ("combined_out", "*bf16"),
-            ("normed_out", "*bf16"),
-            ("combine", "i32"),
-            ("eps", "fp32"),
-            ("tokens", "i32"),
-        ],
+        COMBINE_NORM_ARGS,
         5,
         0,
         "(M, 4, 1)",
@@ -453,57 +405,13 @@ KERNEL_CONFIGS: list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, 
 ]
 
 
-def arguments(values: list[tuple[str, str]]) -> list[dict[str, str]]:
-    return [{"name": name, "type": kind} for name, kind in values]
-
-
-def verify_ptxas_stats(
-    ptxas_stats: dict[str, dict[str, int]],
-    *,
-    max_smem_bytes: int = MAX_STATIC_SMEM_BYTES,
-    require_all_kernels: bool = True,
-) -> None:
+def verify_ptxas_stats(ptxas_stats: dict[str, dict[str, int]], *, require_all_kernels: bool = True) -> None:
     expected = [entry[0] for entry in KERNEL_CONFIGS] if require_all_kernels else ()
-    verify_ptxas(ptxas_stats, expected_names=expected, max_smem_bytes=max_smem_bytes)
-
-
-def kernel_entry(
-    name: str,
-    cubin: str,
-    sha256_hex: str,
-    args: list[tuple[str, str]],
-    warps: int,
-    shared: int,
-    grid: str,
-    constexprs: dict[str, int],
-    ptxas: dict[str, int] | None = None,
-) -> dict[str, Any]:
-    entry: dict[str, Any] = {
-        "name": name,
-        "entry_symbol": name,
-        "arguments": arguments(args),
-        "hidden_arguments": [],
-        "constexprs": constexprs,
-        "num_warps": warps,
-        "num_stages": 1,
-        "shared_memory_bytes": shared,
-        "grid": grid,
-        "cubin": cubin,
-        "sha256": sha256_hex,
-    }
-    if ptxas is not None:
-        entry["ptxas"] = dict(ptxas)
-    return entry
-
-
-def _arch_geometry(arch: str) -> dict[str, int]:
-    if arch not in ARCH_GEOMETRY:
-        raise ValueError(f"unsupported arch {arch!r}; expected one of {ARCH_CHOICES}")
-    return ARCH_GEOMETRY[arch]
+    verify_ptxas(ptxas_stats, expected_names=expected, max_smem_bytes=MAX_STATIC_SMEM_BYTES)
 
 
 def arch_defines(arch: str = "qwen38") -> tuple[str, ...]:
-    geom = _arch_geometry(arch)
+    geom = pack.for_arch(ARCH_GEOMETRY, arch)
     if arch == "qwen38":
         return ()
     return (
@@ -520,7 +428,7 @@ def kernel_configs_for_arch(
 ) -> list[tuple[str, list[tuple[str, str]], int, int, str, dict[str, int]]]:
     if arch == "qwen38":
         return KERNEL_CONFIGS
-    geom = _arch_geometry(arch)
+    geom = pack.for_arch(ARCH_GEOMETRY, arch)
     hc_h = geom["HC_H"]
     hc_r = geom["HC_R"]
     hc_down_max_n = geom["HC_DOWN_MAX_N"]
@@ -574,35 +482,11 @@ def kernel_configs_for_arch(
 
 
 def compile_cubin(
-    nvcc: str,
-    source: Path,
-    output: Path,
-    *,
-    arch: str = "qwen38",
-    sm: int = 80,
-) -> tuple[str, dict[str, dict[str, int]]]:
-    _validate_sm(sm)
-    proc = subprocess.run(
-        [
-            nvcc,
-            "-std=c++17",
-            "-O3",
-            f"-arch=sm_{sm}",
-            "-cubin",
-            "-Xptxas=-v",
-            f"-I{SOURCE_DIR}",
-            *arch_defines(arch),
-            "-o",
-            str(output),
-            str(source),
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
-    return combined, parse_ptxas_v(combined)
+    nvcc: str, source: Path, output: Path, *, arch: str = "qwen38", sm: int = 80
+) -> dict[str, dict[str, int]]:
+    return pack.run_nvcc(pack.nvcc_command(
+        nvcc, source, output, "-cubin", "-Xptxas=-v", f"-I{SOURCE_DIR}", *arch_defines(arch), sm=sm
+    ))
 
 
 def manifest_for_digest(
@@ -612,83 +496,35 @@ def manifest_for_digest(
     arch: str = "qwen38",
     sm: int = 80,
 ) -> dict[str, Any]:
-    _validate_sm(sm)
+    pack.validate_sm(sm)
     kernels = [
-        kernel_entry(
-            name,
-            CUBIN_NAME,
-            sha256_hex,
-            args,
-            warps,
-            shared,
-            grid,
-            constexprs,
-            ptxas_stats.get(name) if ptxas_stats else None,
-        )
-        for name, args, warps, shared, grid, constexprs in kernel_configs_for_arch(arch)
+        pack.kernel_entry(*config, CUBIN_NAME, sha256_hex, ptxas_stats)
+        for config in kernel_configs_for_arch(arch)
     ]
-    manifest: dict[str, Any] = {
-        "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": sm, "warp_size": 32},
-        "kernels": kernels,
-    }
-    if ptxas_stats:
-        manifest["ptxas"] = {k: dict(v) for k, v in sorted(ptxas_stats.items())}
-    return manifest
+    return pack.cuda_manifest(kernels, sm, ptxas_stats)
 
 
 def build_hc_cuda(
     out: Path,
     nvcc: str | None = None,
     *,
-    check_spills: bool = True,
     arch: str = "qwen38",
     sm: int = 80,
 ) -> dict[str, Any]:
-    _arch_geometry(arch)
-    _validate_sm(sm)
-    nvcc = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
-    if nvcc is None:
-        raise RuntimeError(
-            "nvcc is required for --set hc_cuda (serving image: /usr/local/cuda/bin/nvcc)"
-        )
+    pack.for_arch(ARCH_GEOMETRY, arch)
+    pack.validate_sm(sm)
+    nvcc = pack.find_nvcc(nvcc, "hc_cuda")
     out.mkdir(parents=True, exist_ok=True)
     cubin = out / CUBIN_NAME
-    _, ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch, sm=sm)
-    if check_spills:
-        verify_ptxas_stats(ptxas_stats)
-    digest = hashlib.sha256(cubin.read_bytes()).hexdigest()
-    manifest = manifest_for_digest(digest, ptxas_stats or None, arch=arch, sm=sm)
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    ptxas_stats = compile_cubin(nvcc, SOURCE_FILE, cubin, arch=arch, sm=sm)
+    verify_ptxas_stats(ptxas_stats)
+    manifest = manifest_for_digest(pack.sha256_file(cubin), ptxas_stats, arch=arch, sm=sm)
+    pack.write_manifest(out, manifest)
     return manifest
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=ROOT / "build" / "kernels" / "hc_cuda")
-    parser.add_argument("--nvcc", type=str, default=None)
-    parser.add_argument("--arch", choices=ARCH_CHOICES, default="qwen38")
-    parser.add_argument("--sm", type=int, choices=SM_CHOICES, default=80)
-    parser.add_argument("--execute", action="store_true", help="compile cubin and write manifest (default: dry-run)")
-    args = parser.parse_args(argv)
-    if not args.execute:
-        manifest = manifest_for_digest("0" * 64, arch=args.arch, sm=args.sm)
-        print(json.dumps({
-            "dry_run": True,
-            "arch": args.arch,
-            "sm": args.sm,
-            "target": manifest["target"],
-            "defines": list(arch_defines(args.arch)),
-            "kernels": len(manifest["kernels"]),
-        }))
-        return 0
-    manifest = build_hc_cuda(args.out, nvcc=args.nvcc, arch=args.arch, sm=args.sm)
-    print(f"wrote {len(manifest['kernels'])} kernels to {args.out / 'manifest.json'}")
-    return 0
+    return pack.arch_main(argv, __doc__, "hc_cuda", build_hc_cuda, manifest_for_digest, arch_defines)
 
 
 if __name__ == "__main__":

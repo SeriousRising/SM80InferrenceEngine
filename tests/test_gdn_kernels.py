@@ -8,7 +8,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -16,6 +15,8 @@ import unittest
 from unittest import mock
 
 import numpy as np
+
+from _triton_fixtures import Buffer, copy_from_cuda, run_script, to_bf16 as bf16_bits
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TRITON = importlib.util.find_spec("triton") is not None
@@ -169,22 +170,11 @@ class GdnAotCompileTest(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TRITON, "Triton is not installed")
 class GdnKernelInterpreterTest(unittest.TestCase):
-    def run_interpreter(self, *arguments):
-        result = subprocess.run(
-            [sys.executable, __file__, *arguments],
-            env={**os.environ, "TRITON_INTERPRET": "1"},
-            capture_output=True,
-            text=True,
-            timeout=1800,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return result.stdout
-
     def test_fused_sequence_and_rollback_match_legacy(self):
-        self.run_interpreter()
+        run_script(__file__)
 
     def test_restore_conv_matches_the_strided_commit_copies(self):
-        output = self.run_interpreter("--restore")
+        output = run_script(__file__, "--restore")
         for requests in range(1, 17):
             self.assertIn(f"PASS gdn_restore_conv/b{requests} ", output)
 
@@ -193,7 +183,6 @@ def run_checks(gpu=False, batch_checks=False, aot=None, restore=False):
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tools"))
     from build_kernels import gdn_batch_variant, kernel_specs
-    from test_head_kernels import Buffer, bf16_bits
 
     def assert_bits(actual, expected, message=""):
         if actual.shape != expected.shape or actual.dtype != expected.dtype:
@@ -309,8 +298,46 @@ def run_checks(gpu=False, batch_checks=False, aot=None, restore=False):
         torch.cuda.synchronize()
         for key, array in arguments.items():
             if isinstance(array, np.ndarray):
-                result = tensors[key].cpu()
-                array[...] = result.view(torch.int16).numpy().view(np.uint16) if array.dtype == np.uint16 else result.numpy()
+                copy_from_cuda(tensors[key], array)
+
+    def run_sequential(weight, a_log, dt_bias, x, a_values, b_values, conv, recurrent, accepted,
+                       query_starts, token_request, conv_indices, recurrent_indices, capacity, prefill=False):
+        """The separate conv, unpack and recurrence kernels; a decode step also snapshots its conv history."""
+        steps = x.shape[0]
+        requests = query_starts.size - 1
+        snapshots = np.full((capacity * 5, dim, 3), 0, dtype=np.uint16)
+        conv_output = np.full((steps, dim), 0, dtype=np.uint16)
+        q = np.full((steps, key_dim), 0, dtype=np.uint16)
+        k_values = np.full((steps, key_dim), 0, dtype=np.uint16)
+        v_values = np.full((steps, value_dim), 0, dtype=np.uint16)
+        core = np.full((steps, hv, v), 0, dtype=np.uint16)
+        if not prefill:
+            launch(
+                "gdn_conv_history", (steps, chunks, 1), qkv_ptr=x, conv_state_ptr=conv,
+                state_indices_ptr=conv_indices[::5].copy(), token_request_ptr=token_request,
+                query_start_ptr=query_starts, snapshot_ptr=snapshots,
+            )
+        launch(
+            "causal_conv1d_update", (requests, chunks, 1), prefill=prefill, x_ptr=x, w_ptr=weight, bias_ptr=weight,
+            conv_state_ptr=conv, conv_state_indices_ptr=conv_indices,
+            num_accepted_tokens_ptr=np.ones(requests, dtype=np.int32),
+            query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
+            initial_state_idx=token_request, o_ptr=conv_output, batch=requests,
+            num_cache_lines=capacity + 1, stride_x_token=int(qkvz_stride),
+            stride_o_token=int(dim),
+        )
+        launch(
+            "gdn_unpack_qkv", (steps, chunks, 1), conv_ptr=conv_output,
+            q_ptr=q, k_ptr=k_values, v_ptr=v_values,
+        )
+        launch(
+            "fused_sigmoid_gating_delta_rule_update", (1, v // bv, requests * hv), prefill=prefill,
+            A_log=a_log, a=a_values, b=b_values, dt_bias=dt_bias, beta=1.0,
+            threshold=20.0, q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
+            cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
+            num_accepted_tokens=accepted, scale=scale, N=int(requests), T=int(steps),
+        )
+        return conv, recurrent, snapshots, conv_output, v_values, core
 
     def check_case(lengths, seed):
         batch = len(lengths)
@@ -339,40 +366,10 @@ def run_checks(gpu=False, batch_checks=False, aot=None, restore=False):
         initial_recurrent[0] = 0
 
         def run_legacy(x, a_values, b_values, conv, recurrent, accepted):
-            steps = x.shape[0]
-            requests = query_starts.size - 1
-            snapshots = np.full((capacity * 5, dim, 3), 0, dtype=np.uint16)
-            conv_output = np.full((steps, dim), 0, dtype=np.uint16)
-            q = np.full((steps, key_dim), 0, dtype=np.uint16)
-            k_values = np.full((steps, key_dim), 0, dtype=np.uint16)
-            v_values = np.full((steps, value_dim), 0, dtype=np.uint16)
-            core = np.full((steps, hv, v), 0, dtype=np.uint16)
-            launch(
-                "gdn_conv_history", (steps, chunks, 1), qkv_ptr=x, conv_state_ptr=conv,
-                state_indices_ptr=conv_indices[::5].copy(), token_request_ptr=token_request,
-                query_start_ptr=query_starts, snapshot_ptr=snapshots,
+            return run_sequential(
+                weight, a_log, dt_bias, x, a_values, b_values, conv, recurrent, accepted,
+                query_starts, token_request, conv_indices, recurrent_indices, capacity,
             )
-            launch(
-                "causal_conv1d_update", (requests, chunks, 1), x_ptr=x, w_ptr=weight, bias_ptr=weight,
-                conv_state_ptr=conv, conv_state_indices_ptr=conv_indices,
-                num_accepted_tokens_ptr=np.ones(requests, dtype=np.int32),
-                query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
-                initial_state_idx=token_request, o_ptr=conv_output, batch=requests,
-                num_cache_lines=capacity + 1, stride_x_token=int(qkvz_stride),
-                stride_o_token=int(dim),
-            )
-            launch(
-                "gdn_unpack_qkv", (steps, chunks, 1), conv_ptr=conv_output,
-                q_ptr=q, k_ptr=k_values, v_ptr=v_values,
-            )
-            launch(
-                "fused_sigmoid_gating_delta_rule_update", (1, v // bv, requests * hv),
-                A_log=a_log, a=a_values, b=b_values, dt_bias=dt_bias, beta=1.0,
-                threshold=20.0, q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
-                cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
-                num_accepted_tokens=accepted, scale=scale, N=int(requests), T=int(steps),
-            )
-            return conv, recurrent, snapshots, conv_output, v_values, core
 
         def run_fast(x, a_values, b_values, conv, recurrent, accepted, tiled=False):
             steps = x.shape[0]
@@ -540,37 +537,10 @@ def run_checks(gpu=False, batch_checks=False, aot=None, restore=False):
             token_request = np.zeros(steps, dtype=np.int32)
             conv_indices = np.array([1], dtype=np.int32)
             recurrent_indices = np.arange(1, 6, dtype=np.int32)
-            snapshots = np.full((5, dim, 3), 0, dtype=np.uint16)
-            conv_output = np.full((steps, dim), 0, dtype=np.uint16)
-            q = np.full((steps, key_dim), 0, dtype=np.uint16)
-            k_values = np.full((steps, key_dim), 0, dtype=np.uint16)
-            v_values = np.full((steps, value_dim), 0, dtype=np.uint16)
-            core = np.full((steps, hv, v), 0, dtype=np.uint16)
-            launch(
-                "gdn_conv_history", (steps, chunks, 1), qkv_ptr=qkvz[start:end],
-                conv_state_ptr=reference_conv, state_indices_ptr=conv_indices,
-                token_request_ptr=token_request, query_start_ptr=query_starts,
-                snapshot_ptr=snapshots,
-            )
-            launch(
-                "causal_conv1d_update", (1, chunks, 1), x_ptr=qkvz[start:end],
-                w_ptr=weight, bias_ptr=weight, conv_state_ptr=reference_conv,
-                conv_state_indices_ptr=conv_indices, num_accepted_tokens_ptr=np.ones(1, dtype=np.int32),
-                query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
-                initial_state_idx=token_request, o_ptr=conv_output, batch=1,
-                num_cache_lines=2, stride_x_token=int(qkvz_stride), stride_o_token=int(dim),
-            )
-            launch(
-                "gdn_unpack_qkv", (steps, chunks, 1), conv_ptr=conv_output,
-                q_ptr=q, k_ptr=k_values, v_ptr=v_values,
-            )
-            launch(
-                "fused_sigmoid_gating_delta_rule_update", (1, v // bv, hv),
-                A_log=a_log, a=a[start:end], b=b[start:end], dt_bias=dt_bias,
-                beta=1.0, threshold=20.0, q=q, k=k_values, v=v_values, o=core,
-                h0=reference_recurrent, ht=reference_recurrent, cu_seqlens=query_starts,
-                ssm_state_indices=recurrent_indices, num_accepted_tokens=np.ones(1, dtype=np.int32),
-                scale=scale, N=1, T=steps,
+            _, _, snapshots, conv_output, _, core = run_sequential(
+                weight, a_log, dt_bias, qkvz[start:end], a[start:end], b[start:end],
+                reference_conv, reference_recurrent, np.ones(1, dtype=np.int32),
+                query_starts, token_request, conv_indices, recurrent_indices, capacity=1,
             )
             reference_outputs.append(conv_output)
             reference_cores.append(core)
@@ -584,35 +554,13 @@ def run_checks(gpu=False, batch_checks=False, aot=None, restore=False):
             elif steps != 1:
                 reference_recurrent[1] = reference_recurrent[steps]
 
-        conv = initial_conv.copy()
-        recurrent = initial_recurrent.copy()
         query_starts = np.array([0, length], dtype=np.int32)
         token_request = np.zeros(length, dtype=np.int32)
         conv_indices = np.array([1], dtype=np.int32)
         recurrent_indices = np.arange(1, 6, dtype=np.int32)
-        conv_output = np.full((length, dim), 0, dtype=np.uint16)
-        q = np.full((length, key_dim), 0, dtype=np.uint16)
-        k_values = np.full((length, key_dim), 0, dtype=np.uint16)
-        v_values = np.full((length, value_dim), 0, dtype=np.uint16)
-        core = np.full((length, hv, v), 0, dtype=np.uint16)
-        launch(
-            "causal_conv1d_update", (1, chunks, 1), prefill=True, x_ptr=qkvz,
-            w_ptr=weight, bias_ptr=weight, conv_state_ptr=conv,
-            conv_state_indices_ptr=conv_indices, num_accepted_tokens_ptr=np.ones(1, dtype=np.int32),
-            query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
-            initial_state_idx=token_request, o_ptr=conv_output, batch=1,
-            num_cache_lines=2, stride_x_token=int(qkvz_stride), stride_o_token=int(dim),
-        )
-        launch(
-            "gdn_unpack_qkv", (length, chunks, 1), conv_ptr=conv_output,
-            q_ptr=q, k_ptr=k_values, v_ptr=v_values,
-        )
-        launch(
-            "fused_sigmoid_gating_delta_rule_update", (1, v // bv, hv), prefill=True,
-            A_log=a_log, a=a, b=b, dt_bias=dt_bias, beta=1.0, threshold=20.0,
-            q=q, k=k_values, v=v_values, o=core, h0=recurrent, ht=recurrent,
-            cu_seqlens=query_starts, ssm_state_indices=recurrent_indices,
-            num_accepted_tokens=np.ones(1, dtype=np.int32), scale=scale, N=1, T=length,
+        conv, recurrent, _, conv_output, _, core = run_sequential(
+            weight, a_log, dt_bias, qkvz, a, b, initial_conv.copy(), initial_recurrent.copy(), np.ones(1, dtype=np.int32),
+            query_starts, token_request, conv_indices, recurrent_indices, capacity=1, prefill=True,
         )
         assert_bits(conv_output, np.concatenate(reference_outputs))
         assert_bits(core, np.concatenate(reference_cores))
@@ -656,34 +604,9 @@ def run_checks(gpu=False, batch_checks=False, aot=None, restore=False):
         def run(qkvz, a_values, b_values, conv, recurrent, query_starts, conv_indices,
                 recurrent_indices, token_request):
             requests = query_starts.size - 1
-            steps = qkvz.shape[0]
-            conv_output = np.full((steps, dim), 0, dtype=np.uint16)
-            q = np.full((steps, key_dim), 0, dtype=np.uint16)
-            k_values = np.full((steps, key_dim), 0, dtype=np.uint16)
-            v_values = np.full((steps, value_dim), 0, dtype=np.uint16)
-            core = np.full((steps, hv, v), 0, dtype=np.uint16)
-            launch(
-                "causal_conv1d_update", (requests, chunks, 1), prefill=True,
-                x_ptr=qkvz, w_ptr=weight, bias_ptr=weight, conv_state_ptr=conv,
-                conv_state_indices_ptr=conv_indices,
-                num_accepted_tokens_ptr=np.ones(requests, dtype=np.int32),
-                query_start_loc_ptr=query_starts, block_idx_last_scheduled_token=token_request,
-                initial_state_idx=token_request, o_ptr=conv_output, batch=requests,
-                num_cache_lines=requests + 1, stride_x_token=int(qkvz_stride),
-                stride_o_token=int(dim),
-            )
-            launch(
-                "gdn_unpack_qkv", (steps, chunks, 1), conv_ptr=conv_output,
-                q_ptr=q, k_ptr=k_values, v_ptr=v_values,
-            )
-            launch(
-                "fused_sigmoid_gating_delta_rule_update", (1, v // bv, requests * hv), prefill=True,
-                A_log=a_log, a=a_values, b=b_values, dt_bias=dt_bias, beta=1.0,
-                threshold=20.0, q=q, k=k_values, v=v_values, o=core,
-                h0=recurrent, ht=recurrent, cu_seqlens=query_starts,
-                ssm_state_indices=recurrent_indices,
-                num_accepted_tokens=np.ones(requests, dtype=np.int32),
-                scale=scale, N=requests, T=steps,
+            _, _, _, conv_output, _, core = run_sequential(
+                weight, a_log, dt_bias, qkvz, a_values, b_values, conv, recurrent, np.ones(requests, dtype=np.int32),
+                query_starts, token_request, conv_indices, recurrent_indices, capacity=requests, prefill=True,
             )
             return conv_output, core, conv, recurrent
 

@@ -14,12 +14,8 @@ pub mod kernels;
 pub mod tekken;
 pub mod vision;
 
-pub use config::{
-    BlockSpec, FfnKind, MixerKind, NemoChonkConfig, NemoChonkFootprint, ShardedSafetensors,
-    parse_hybrid_pattern,
-};
 pub use engine::{
     DensePrecision, EmbeddingsPlacement, GenerateRequest, GenerateStats, ImageInput,
     NemoChonkEngine, NemoChonkEngineConfig,
 };
-pub use tekken::{ChatMessage, ReasoningEffort, TekkenTokenizer, ToolCallSpec};
+pub use tekken::{ChatMessage, ReasoningEffort, TekkenTokenizer};

@@ -17,24 +17,21 @@ use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
+use sm80_runtime::chat_server::{flag_value, or_exit, serve_connections, tool_calls_json, unsent};
 use sm80_runtime::cuda::Context;
-use sm80_runtime::muse_glimmer::tokenizer::{
-    build_openai_tool_calls_json_with_prefix, resolve_reasoning_effort,
-};
+use sm80_runtime::muse_glimmer::tokenizer::resolve_reasoning_effort;
 use sm80_runtime::muse_glimmer::{
     GenerateRequest, GenerateStats, MuseDFlash2Config, MuseEngine, MuseEngineConfig,
     MuseGlimmerConfig, MuseTokenizer, PreprocessedMuseImage, decode_image_bytes,
-    is_puli_ternary_dir, preprocess_muse_rgb_with_hash,
+    is_puli_ternary_dir, preprocess_muse_rgb,
 };
+use sm80_runtime::serve::openai::{sse_done, sse_event};
 
 type ResponseBody = BoxBody<Bytes, Infallible>;
 const WORKER_QUEUE_CAP: usize = 16;
@@ -177,33 +174,31 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--listen" => {
-                let v = it.next().ok_or("missing value for --listen")?;
+                let v = flag_value(&mut it, &flag)?;
                 args.listen = v.parse().map_err(|e| format!("invalid --listen `{v}`: {e}"))?;
             }
-            "--model" => args.model_name = it.next().ok_or("missing value for --model")?,
-            "--model-dir" => args.model_dir = PathBuf::from(it.next().ok_or("missing value for --model-dir")?),
-            "--vision-dir" => args.vision_dir = Some(PathBuf::from(it.next().ok_or("missing value for --vision-dir")?)),
-            "--dflash2-dir" => args.dflash2_dir = Some(PathBuf::from(it.next().ok_or("missing value for --dflash2-dir")?)),
-            "--kernels" => args.kernels_dir = PathBuf::from(it.next().ok_or("missing value for --kernels")?),
-            "--marlin-moe-dir" => args.marlin_moe_dir = PathBuf::from(it.next().ok_or("missing value for --marlin-moe-dir")?),
-            "--marlin-moe-fast-dir" => args.marlin_moe_fast_dir = PathBuf::from(it.next().ok_or("missing value for --marlin-moe-fast-dir")?),
-            "--cublaslt" => args.cublaslt = Some(PathBuf::from(it.next().ok_or("missing value for --cublaslt")?)),
-            "--cublaslt-tuning" => {
-                args.cublaslt_tuning = Some(PathBuf::from(it.next().ok_or("missing value for --cublaslt-tuning")?));
-            }
+            "--model" => args.model_name = flag_value(&mut it, &flag)?,
+            "--model-dir" => args.model_dir = PathBuf::from(flag_value(&mut it, &flag)?),
+            "--vision-dir" => args.vision_dir = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
+            "--dflash2-dir" => args.dflash2_dir = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
+            "--kernels" => args.kernels_dir = PathBuf::from(flag_value(&mut it, &flag)?),
+            "--marlin-moe-dir" => args.marlin_moe_dir = PathBuf::from(flag_value(&mut it, &flag)?),
+            "--marlin-moe-fast-dir" => args.marlin_moe_fast_dir = PathBuf::from(flag_value(&mut it, &flag)?),
+            "--cublaslt" => args.cublaslt = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
+            "--cublaslt-tuning" => args.cublaslt_tuning = Some(PathBuf::from(flag_value(&mut it, &flag)?)),
             "--save-cublaslt-tuning" => {
-                args.save_cublaslt_tuning = Some(PathBuf::from(it.next().ok_or("missing value for --save-cublaslt-tuning")?));
+                args.save_cublaslt_tuning = Some(PathBuf::from(flag_value(&mut it, &flag)?));
             }
             "--max-chunk" => {
-                let v = it.next().ok_or("missing value for --max-chunk")?;
+                let v = flag_value(&mut it, &flag)?;
                 args.max_prefill_chunk = Some(v.parse().map_err(|e| format!("invalid --max-chunk `{v}`: {e}"))?);
             }
             "--device" => {
-                let v = it.next().ok_or("missing value for --device")?;
+                let v = flag_value(&mut it, &flag)?;
                 args.device = v.parse().map_err(|e| format!("invalid --device `{v}`: {e}"))?;
             }
             "--max-context" => {
-                let v = it.next().ok_or("missing value for --max-context")?;
+                let v = flag_value(&mut it, &flag)?;
                 args.max_context = v.parse().map_err(|e| format!("invalid --max-context `{v}`: {e}"))?;
             }
             "--no-vision" => args.load_vision = false,
@@ -352,7 +347,7 @@ fn extract_images_from_messages(
                 hit
             } else {
                 let (rgb, h, w) = decode_image_bytes(&raw)?;
-                let built = preprocess_muse_rgb_with_hash(&rgb, h, w, vision_cfg, Some(raw_hash))?;
+                let built = preprocess_muse_rgb(&rgb, h, w, vision_cfg, raw_hash)?;
                 let mut guard = image_cache.lock().unwrap();
                 if guard.len() >= HOST_IMAGE_CACHE_MAX {
                     guard.remove(0);
@@ -366,11 +361,7 @@ fn extract_images_from_messages(
     Ok(images)
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response<ResponseBody> {
-    json_response_with_attr(status, body, None)
-}
-
-fn json_response_with_attr(
+fn json_response(
     status: StatusCode,
     body: Value,
     attribution: Option<&str>,
@@ -385,21 +376,45 @@ fn json_response_with_attr(
     b.body(Full::new(Bytes::from(bytes)).boxed()).unwrap()
 }
 
-fn format_sse_frame(payload: &Value) -> Bytes {
-    let mut s = String::from("data: ");
-    s.push_str(&serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned()));
-    s.push_str("\n\n");
-    Bytes::from(s)
+fn error_response(status: StatusCode, message: &str) -> Response<ResponseBody> {
+    json_response(status, json!({"error": {"message": message}}), None)
+}
+
+fn usage_of(stats: &GenerateStats, reasoning_tokens: usize) -> Value {
+    json!({
+        "prompt_tokens": stats.prompt_tokens,
+        "completion_tokens": stats.generated_tokens,
+        "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+        "completion_tokens_details": {
+            "reasoning_tokens": reasoning_tokens,
+        },
+        "timings": {
+            "vision_ms": stats.vision_ms,
+            "prefill_ms": stats.prefill_ms,
+            "decode_ms": stats.decode_ms,
+            "decode_tok_s": stats.decode_tok_s,
+            "prefix_cache_hit_tokens": stats.prefix_cache_hit_tokens,
+            "dflash2_rounds": stats.dflash2_rounds,
+            "dflash2_accepted": stats.dflash2_accepted,
+            "dflash2_proposed": stats.dflash2_proposed,
+        }
+    })
+}
+
+/// The reply for a request that the worker queue did not take.
+fn refused(e: mpsc::TrySendError<WorkerJob>) -> Response<ResponseBody> {
+    match e {
+        mpsc::TrySendError::Full(_) => {
+            error_response(StatusCode::TOO_MANY_REQUESTS, "server busy: request queue full")
+        }
+        mpsc::TrySendError::Disconnected(_) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "worker channel closed")
+        }
+    }
 }
 
 async fn send_sse_chunk(tx: &tokio::sync::mpsc::Sender<Bytes>, payload: &Value) -> bool {
-    tx.send(format_sse_frame(payload)).await.is_ok()
-}
-
-/// Returns the safe UTF-8 prefix length excluding any trailing incomplete `\u{FFFD}` sequences.
-fn safe_stream_prefix_len(s: &str) -> usize {
-    let trimmed = s.trim_end_matches('\u{FFFD}');
-    trimmed.len()
+    tx.send(Bytes::from(sse_event(payload))).await.is_ok()
 }
 
 async fn handle_request(
@@ -418,9 +433,10 @@ async fn handle_request(
                     "error": "gpu worker exited",
                     "model": state.model_name,
                 }),
+                None,
             ));
         }
-        return Ok(json_response_with_attr(
+        return Ok(json_response(
             StatusCode::OK,
             json!({
                 "status": "ok",
@@ -444,7 +460,7 @@ async fn handle_request(
         if let Some(ref attr) = state.model_attribution {
             entry.as_object_mut().unwrap().insert("model_attribution".to_owned(), json!(attr));
         }
-        return Ok(json_response_with_attr(
+        return Ok(json_response(
             StatusCode::OK,
             json!({
                 "object": "list",
@@ -458,28 +474,22 @@ async fn handle_request(
         let body_bytes = match req.into_body().collect().await {
             Ok(b) => b.to_bytes(),
             Err(e) => {
-                return Ok(json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": {"message": format!("failed reading body: {e}")}}),
-                ));
+                return Ok(error_response(StatusCode::BAD_REQUEST, &format!("failed reading body: {e}")));
             }
         };
         let chat: ChatRequest = match serde_json::from_slice(&body_bytes) {
             Ok(c) => c,
             Err(e) => {
-                return Ok(json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": {"message": format!("invalid JSON: {e}")}}),
-                ));
+                return Ok(error_response(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}")));
             }
         };
         if let Some(ref requested) = chat.model
             && !requested.is_empty()
             && requested != &state.model_name
         {
-            return Ok(json_response(
+            return Ok(error_response(
                 StatusCode::NOT_FOUND,
-                json!({"error": {"message": format!("unknown model `{requested}` (served: `{}`)", state.model_name)}}),
+                &format!("unknown model `{requested}` (served: `{}`)", state.model_name),
             ));
         }
 
@@ -490,10 +500,7 @@ async fn handle_request(
         ) {
             Ok(imgs) => imgs,
             Err(e) => {
-                return Ok(json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": {"message": e}}),
-                ));
+                return Ok(error_response(StatusCode::BAD_REQUEST, &e));
             }
         };
 
@@ -519,19 +526,13 @@ async fn handle_request(
         ) {
             Ok(r) => r,
             Err(e) => {
-                return Ok(json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": {"message": e}}),
-                ));
+                return Ok(error_response(StatusCode::BAD_REQUEST, &e));
             }
         };
         let base_ids = match state.tokenizer.encode(&rendered, true) {
             Ok(ids) => ids,
             Err(e) => {
-                return Ok(json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": {"message": e}}),
-                ));
+                return Ok(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e));
             }
         };
         let img_counts: Vec<usize> = images.iter().map(|im| im.num_tokens).collect();
@@ -539,24 +540,21 @@ async fn handle_request(
             match state.tokenizer.expand_image_patches(&base_ids, &img_counts) {
                 Ok(v) => v,
                 Err(e) => {
-                    return Ok(json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({"error": {"message": e}}),
-                    ));
+                    return Ok(error_response(StatusCode::BAD_REQUEST, &e));
                 }
             };
 
         if prompt_ids.len() >= state.max_context {
-            return Ok(json_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
-                json!({"error": {"message": format!("prompt length ({}) must be < max_context ({})", prompt_ids.len(), state.max_context)}}),
+                &format!("prompt length ({}) must be < max_context ({})", prompt_ids.len(), state.max_context),
             ));
         }
         let requested_max = chat.max_completion_tokens.or(chat.max_tokens).unwrap_or(4096);
         if requested_max == 0 {
-            return Ok(json_response(
+            return Ok(error_response(
                 StatusCode::BAD_REQUEST,
-                json!({"error": {"message": "max_tokens / max_completion_tokens must be >= 1"}}),
+                "max_tokens / max_completion_tokens must be >= 1",
             ));
         }
         let max_tokens = requested_max.min(state.max_context - prompt_ids.len());
@@ -591,20 +589,8 @@ async fn handle_request(
                 stream_tx: Some(ev_tx),
                 reply: None,
             };
-            match state.tx.try_send(job) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(_)) => {
-                    return Ok(json_response(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        json!({"error": {"message": "server busy: request queue full"}}),
-                    ));
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    return Ok(json_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": {"message": "worker channel closed"}}),
-                    ));
-                }
+            if let Err(e) = state.tx.try_send(job) {
+                return Ok(refused(e));
             }
 
             let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Bytes>(SSE_CHANNEL_CAP);
@@ -612,14 +598,15 @@ async fn handle_request(
             let id_stream = id.clone();
             let cancel_stream = Arc::clone(&cancel);
             tokio::spawn(async move {
-                if !send_sse_chunk(&sse_tx, &json!({
-                    "id": id_stream,
-                    "object": "chat.completion.chunk",
-                    "model": st_stream.model_name,
-                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
-                }))
-                .await
-                {
+                let chunk = |delta: Value, finish_reason: Option<&str>| {
+                    json!({
+                        "id": id_stream,
+                        "object": "chat.completion.chunk",
+                        "model": st_stream.model_name,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+                    })
+                };
+                if !send_sse_chunk(&sse_tx, &chunk(json!({"role": "assistant"}), None)).await {
                     cancel_stream.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -635,43 +622,17 @@ async fn handle_request(
                             if let Ok(parsed) =
                                 st_stream.tokenizer.parse_generated_tokens_streaming(&all_ids, false)
                             {
-                                let safe_r = safe_stream_prefix_len(&parsed.reasoning_content);
-                                if safe_r > sent_reasoning
-                                    && parsed.reasoning_content.is_char_boundary(sent_reasoning)
-                                    && parsed.reasoning_content.is_char_boundary(safe_r)
-                                {
-                                    let delta = &parsed.reasoning_content[sent_reasoning..safe_r];
-                                    if !send_sse_chunk(&sse_tx, &json!({
-                                        "id": id_stream,
-                                        "object": "chat.completion.chunk",
-                                        "model": st_stream.model_name,
-                                        "choices": [{"index": 0, "delta": {"reasoning_content": delta}, "finish_reason": null}]
-                                    }))
-                                    .await
+                                for (field, text, sent) in [
+                                    ("reasoning_content", &parsed.reasoning_content, &mut sent_reasoning),
+                                    ("content", &parsed.content, &mut sent_content),
+                                ] {
+                                    // A trailing U+FFFD is a character with bytes still to come.
+                                    if let Some(new) = unsent(text.trim_end_matches('\u{FFFD}'), sent)
+                                        && !send_sse_chunk(&sse_tx, &chunk(json!({field: new}), None)).await
                                     {
                                         cancel_stream.store(true, Ordering::Relaxed);
                                         return;
                                     }
-                                    sent_reasoning = safe_r;
-                                }
-                                let safe_c = safe_stream_prefix_len(&parsed.content);
-                                if safe_c > sent_content
-                                    && parsed.content.is_char_boundary(sent_content)
-                                    && parsed.content.is_char_boundary(safe_c)
-                                {
-                                    let delta = &parsed.content[sent_content..safe_c];
-                                    if !send_sse_chunk(&sse_tx, &json!({
-                                        "id": id_stream,
-                                        "object": "chat.completion.chunk",
-                                        "model": st_stream.model_name,
-                                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
-                                    }))
-                                    .await
-                                    {
-                                        cancel_stream.store(true, Ordering::Relaxed);
-                                        return;
-                                    }
-                                    sent_content = safe_c;
                                 }
                             }
                         }
@@ -679,88 +640,37 @@ async fn handle_request(
                             if let Ok(parsed) =
                                 st_stream.tokenizer.parse_generated_tokens_streaming(&tok_ids, true)
                             {
-                                if parsed.reasoning_content.len() > sent_reasoning
-                                    && parsed.reasoning_content.is_char_boundary(sent_reasoning)
-                                {
-                                    let delta = &parsed.reasoning_content[sent_reasoning..];
-                                    let _ = send_sse_chunk(&sse_tx, &json!({
-                                        "id": id_stream,
-                                        "object": "chat.completion.chunk",
-                                        "model": st_stream.model_name,
-                                        "choices": [{"index": 0, "delta": {"reasoning_content": delta}, "finish_reason": null}]
-                                    }))
-                                    .await;
-                                }
-                                if parsed.content.len() > sent_content
-                                    && parsed.content.is_char_boundary(sent_content)
-                                {
-                                    let delta = &parsed.content[sent_content..];
-                                    let _ = send_sse_chunk(&sse_tx, &json!({
-                                        "id": id_stream,
-                                        "object": "chat.completion.chunk",
-                                        "model": st_stream.model_name,
-                                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
-                                    }))
-                                    .await;
-                                }
-                                let tool_calls_json =
-                                    build_openai_tool_calls_json_with_prefix(&parsed.tool_calls, &id_stream);
-                                if !tool_calls_json.is_empty() {
-                                    let indexed: Vec<Value> = tool_calls_json
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, tc)| {
-                                            let mut m = tc.as_object().cloned().unwrap_or_default();
-                                            m.insert("index".to_owned(), json!(i));
-                                            Value::Object(m)
-                                        })
-                                        .collect();
-                                    let _ = send_sse_chunk(&sse_tx, &json!({
-                                        "id": id_stream,
-                                        "object": "chat.completion.chunk",
-                                        "model": st_stream.model_name,
-                                        "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": null}]
-                                    }))
-                                    .await;
-                                }
-                                let finish_reason = if !parsed.tool_calls.is_empty() {
-                                    "tool_calls".to_owned()
-                                } else {
-                                    stats.finish_reason.clone()
-                                };
-                                let usage = json!({
-                                    "prompt_tokens": stats.prompt_tokens,
-                                    "completion_tokens": stats.generated_tokens,
-                                    "total_tokens": stats.prompt_tokens + stats.generated_tokens,
-                                    "completion_tokens_details": {
-                                        "reasoning_tokens": parsed.reasoning_tokens,
-                                    },
-                                    "timings": {
-                                        "vision_ms": stats.vision_ms,
-                                        "prefill_ms": stats.prefill_ms,
-                                        "decode_ms": stats.decode_ms,
-                                        "decode_tok_s": stats.decode_tok_s,
-                                        "prefix_cache_hit_tokens": stats.prefix_cache_hit_tokens,
-                                        "dflash2_rounds": stats.dflash2_rounds,
-                                        "dflash2_accepted": stats.dflash2_accepted,
-                                        "dflash2_proposed": stats.dflash2_proposed,
+                                for (field, text, sent) in [
+                                    ("reasoning_content", &parsed.reasoning_content, &mut sent_reasoning),
+                                    ("content", &parsed.content, &mut sent_content),
+                                ] {
+                                    if let Some(new) = unsent(text, sent) {
+                                        let _ = send_sse_chunk(&sse_tx, &chunk(json!({field: new}), None)).await;
                                     }
-                                });
-                                let _ = send_sse_chunk(&sse_tx, &json!({
-                                    "id": id_stream,
-                                    "object": "chat.completion.chunk",
-                                    "model": st_stream.model_name,
-                                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                                    "usage": usage,
-                                }))
-                                .await;
+                                }
+                                if !parsed.tool_calls.is_empty() {
+                                    let mut calls =
+                                        tool_calls_json(&parsed.tool_calls, |n| format!("{id_stream}_{n}"));
+                                    for (i, call) in calls.iter_mut().enumerate() {
+                                        call["index"] = json!(i);
+                                    }
+                                    let _ = send_sse_chunk(&sse_tx, &chunk(json!({"tool_calls": calls}), None)).await;
+                                }
+                                let finish_reason = if parsed.tool_calls.is_empty() {
+                                    stats.finish_reason.as_str()
+                                } else {
+                                    "tool_calls"
+                                };
+                                let mut last = chunk(json!({}), Some(finish_reason));
+                                last["usage"] = usage_of(&stats, parsed.reasoning_tokens);
+                                let _ = send_sse_chunk(&sse_tx, &last).await;
                             }
-                            let _ = sse_tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+                            let _ = sse_tx.send(Bytes::from(sse_done())).await;
                             break;
                         }
                         StreamEvent::Done(Err(e)) => {
                             let _ = send_sse_chunk(&sse_tx, &json!({"error": {"message": e}})).await;
-                            let _ = sse_tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+                            let _ = sse_tx.send(Bytes::from(sse_done())).await;
                             break;
                         }
                     }
@@ -779,93 +689,42 @@ async fn handle_request(
         }
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel));
         let job = WorkerJob {
             req: gen_req,
             cancel: Arc::clone(&cancel),
             stream_tx: None,
             reply: Some(reply_tx),
         };
-        match state.tx.try_send(job) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => {
-                cancel_guard.disarm();
-                return Ok(json_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    json!({"error": {"message": "server busy: request queue full"}}),
-                ));
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                cancel_guard.disarm();
-                return Ok(json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": {"message": "worker channel closed"}}),
-                ));
-            }
+        if let Err(e) = state.tx.try_send(job) {
+            return Ok(refused(e));
         }
-
-        let (tok_ids, stats) = match reply_rx.await {
-            Ok(Ok(r)) => {
-                cancel_guard.disarm();
-                r
-            }
-            Ok(Err(e)) => {
-                cancel_guard.disarm();
-                return Ok(json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": {"message": e}}),
-                ));
-            }
-            Err(_) => {
-                cancel_guard.disarm();
-                return Ok(json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": {"message": "worker dropped reply"}}),
-                ));
-            }
+        let mut cancel_guard = CancelOnDrop::new(cancel);
+        let reply = reply_rx.await.unwrap_or_else(|_| Err("worker dropped reply".to_owned()));
+        cancel_guard.disarm();
+        let (tok_ids, stats) = match reply {
+            Ok(r) => r,
+            Err(e) => return Ok(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e)),
         };
 
         let parsed = match state.tokenizer.parse_generated_tokens(&tok_ids) {
             Ok(p) => p,
             Err(e) => {
-                return Ok(json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": {"message": e}}),
-                ));
+                return Ok(error_response(StatusCode::INTERNAL_SERVER_ERROR, &e));
             }
         };
 
-        let finish_reason = if !parsed.tool_calls.is_empty() {
-            "tool_calls".to_owned()
+        let finish_reason = if parsed.tool_calls.is_empty() {
+            stats.finish_reason.as_str()
         } else {
-            stats.finish_reason.clone()
+            "tool_calls"
         };
-        let tool_calls_json = build_openai_tool_calls_json_with_prefix(&parsed.tool_calls, &id);
-
-        let usage = json!({
-            "prompt_tokens": stats.prompt_tokens,
-            "completion_tokens": stats.generated_tokens,
-            "total_tokens": stats.prompt_tokens + stats.generated_tokens,
-            "completion_tokens_details": {
-                "reasoning_tokens": parsed.reasoning_tokens,
-            },
-            "timings": {
-                "vision_ms": stats.vision_ms,
-                "prefill_ms": stats.prefill_ms,
-                "decode_ms": stats.decode_ms,
-                "decode_tok_s": stats.decode_tok_s,
-                "prefix_cache_hit_tokens": stats.prefix_cache_hit_tokens,
-                "dflash2_rounds": stats.dflash2_rounds,
-                "dflash2_accepted": stats.dflash2_accepted,
-                "dflash2_proposed": stats.dflash2_proposed,
-            }
-        });
+        let tool_calls = tool_calls_json(&parsed.tool_calls, |n| format!("{id}_{n}"));
 
         let mut message = Map::new();
         message.insert("role".to_owned(), json!("assistant"));
         message.insert(
             "content".to_owned(),
-            if parsed.content.is_empty() && !tool_calls_json.is_empty() {
+            if parsed.content.is_empty() && !tool_calls.is_empty() {
                 Value::Null
             } else {
                 json!(parsed.content)
@@ -874,8 +733,8 @@ async fn handle_request(
         if !parsed.reasoning_content.is_empty() {
             message.insert("reasoning_content".to_owned(), json!(parsed.reasoning_content));
         }
-        if !tool_calls_json.is_empty() {
-            message.insert("tool_calls".to_owned(), Value::Array(tool_calls_json));
+        if !tool_calls.is_empty() {
+            message.insert("tool_calls".to_owned(), Value::Array(tool_calls));
         }
 
         let mut payload = json!({
@@ -887,22 +746,19 @@ async fn handle_request(
                 "message": Value::Object(message),
                 "finish_reason": finish_reason,
             }],
-            "usage": usage,
+            "usage": usage_of(&stats, parsed.reasoning_tokens),
         });
         if let Some(ref attr) = state.model_attribution {
             payload.as_object_mut().unwrap().insert("model_attribution".to_owned(), json!(attr));
         }
-        return Ok(json_response_with_attr(
+        return Ok(json_response(
             StatusCode::OK,
             payload,
             state.model_attribution.as_deref(),
         ));
     }
 
-    Ok(json_response(
-        StatusCode::NOT_FOUND,
-        json!({"error": {"message": format!("unsupported route {method} {path}")}}),
-    ))
+    Ok(error_response(StatusCode::NOT_FOUND, &format!("unsupported route {method} {path}")))
 }
 
 fn main() {
@@ -932,22 +788,12 @@ fn main() {
         None
     };
 
-    let cfg = match MuseGlimmerConfig::from_dir(&args.model_dir) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("config error: {e}");
-            std::process::exit(1);
-        }
-    };
+    let cfg = or_exit(MuseGlimmerConfig::from_dir(&args.model_dir).map_err(|e| format!("config error: {e}")));
     let dflash_cfg = if args.enable_dflash2 {
         match args.dflash2_dir.as_ref() {
-            Some(dir) => match MuseDFlash2Config::from_dir(dir) {
-                Ok(dc) => Some(dc),
-                Err(e) => {
-                    eprintln!("dflash2 config error: {e}");
-                    std::process::exit(1);
-                }
-            },
+            Some(dir) => Some(or_exit(
+                MuseDFlash2Config::from_dir(dir).map_err(|e| format!("dflash2 config error: {e}")),
+            )),
             None => None,
         }
     } else {
@@ -988,13 +834,10 @@ fn main() {
         eprintln!("[ATTRIBUTION] {attr}");
     }
 
-    let tokenizer = match MuseTokenizer::from_dir(&args.model_dir, &cfg.eos_token_ids) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("tokenizer error: {e}");
-            std::process::exit(1);
-        }
-    };
+    let tokenizer = or_exit(
+        MuseTokenizer::from_dir(&args.model_dir, &cfg.eos_token_ids)
+            .map_err(|e| format!("tokenizer error: {e}")),
+    );
 
     let (tx, rx) = mpsc::sync_channel::<WorkerJob>(WORKER_QUEUE_CAP);
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(f64, f64, bool, bool), String>>();
@@ -1066,17 +909,10 @@ fn main() {
         }
     });
 
-    let (load_s, vram_gib, has_dflash2, has_vision) = match ready_rx.recv() {
-        Ok(Ok(info)) => info,
-        Ok(Err(e)) => {
-            eprintln!("startup failed: {e}");
-            std::process::exit(1);
-        }
-        Err(_) => {
-            eprintln!("worker thread exited during startup");
-            std::process::exit(1);
-        }
-    };
+    let (load_s, vram_gib, has_dflash2, has_vision) = or_exit(match ready_rx.recv() {
+        Ok(ready) => ready.map_err(|e| format!("startup failed: {e}")),
+        Err(_) => Err("worker thread exited during startup".to_owned()),
+    });
 
     let state = Arc::new(AppState {
         model_name: args.model_name.clone(),
@@ -1104,17 +940,6 @@ fn main() {
             fp.total_bytes as f64 / 1073741824.0,
             args.listen
         );
-        loop {
-            let Ok((stream, _peer)) = listener.accept().await else {
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let io = TokioIo::new(stream);
-            let st = Arc::clone(&state);
-            tokio::spawn(async move {
-                let svc = service_fn(move |req| handle_request(req, Arc::clone(&st)));
-                let _ = http1::Builder::new().serve_connection(io, svc).await;
-            });
-        }
+        serve_connections(listener, move |req| handle_request(req, Arc::clone(&state))).await;
     });
 }

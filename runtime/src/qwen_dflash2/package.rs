@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::cuda::{Context, DeviceBuffer, Stream};
 use crate::execution_package::sha256;
-use crate::executor::ExecutorError;
+use crate::executor::{ExecutorError, parse_sha256};
 use crate::host_tensors::{HostTensors, MappedFile};
 
 pub const DFLASH2_PACKAGE_FORMAT: &str = "sm80-dflash2/v1";
@@ -64,7 +64,8 @@ pub struct DFlash2Config {
 
 impl DFlash2Config {
     /// Canonical `Qwen4-35B-A3B-Dflash2` drafter configuration.
-    pub fn qwen4_35b_a3b() -> Self {
+    #[cfg(test)]
+    pub(crate) fn qwen4_35b_a3b() -> Self {
         Self {
             layers: DFLASH2_NUM_LAYERS,
             hidden_size: DFLASH2_HIDDEN_SIZE,
@@ -345,22 +346,11 @@ pub fn expected_tensor_shapes() -> BTreeMap<String, Vec<usize>> {
 }
 
 fn validate_sha256_hex(label: &str, value: &str) -> Result<[u8; 32], ExecutorError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(ExecutorError::InvalidPackage(format!(
+    parse_sha256(value).ok_or_else(|| {
+        ExecutorError::InvalidPackage(format!(
             "dflash2 {label} must be 64 lowercase hexadecimal digits"
-        )));
-    }
-    let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&value[idx * 2..idx * 2 + 2], 16).map_err(|_| {
-            ExecutorError::InvalidPackage(format!("invalid hex in dflash2 {label}"))
-        })?;
-    }
-    Ok(out)
+        ))
+    })
 }
 
 fn validate_relative_weights_path(path: &str) -> Result<PathBuf, ExecutorError> {
@@ -527,11 +517,9 @@ pub struct DFlash2LayerWeights<'ctx> {
     pub input_layernorm: DeviceBuffer<'ctx, u16>,
     pub post_attention_layernorm: DeviceBuffer<'ctx, u16>,
     pub attn_conv_proj: DeviceBuffer<'ctx, u16>,
-    pub attn_conv_base: DeviceBuffer<'ctx, u16>,
     pub attn_conv_base_side0: DeviceBuffer<'ctx, u16>,
     pub attn_conv_base_side1: DeviceBuffer<'ctx, u16>,
     pub mlp_conv_proj: DeviceBuffer<'ctx, u16>,
-    pub mlp_conv_base: DeviceBuffer<'ctx, u16>,
     pub mlp_conv_base_side0: DeviceBuffer<'ctx, u16>,
     pub mlp_conv_base_side1: DeviceBuffer<'ctx, u16>,
     pub q_norm: DeviceBuffer<'ctx, u16>,
@@ -622,22 +610,6 @@ fn upload_bf16_bytes_with_staging<'ctx>(
     Ok(())
 }
 
-fn alloc_and_upload_bf16<'ctx>(
-    ctx: &'ctx Context,
-    stream: &Stream<'ctx>,
-    staging: &mut crate::cuda::PinnedBuffer<'ctx, u16>,
-    raw: &[u8],
-) -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
-    if !raw.len().is_multiple_of(2) || raw.is_empty() {
-        return Err(ExecutorError::InvalidPackage(
-            "BF16 tensor must be non-empty and even-sized".to_owned(),
-        ));
-    }
-    let buf = ctx.allocate::<u16>(raw.len() / 2)?;
-    upload_bf16_bytes_with_staging(stream, staging, raw, &buf, 0)?;
-    Ok(buf)
-}
-
 impl<'ctx> DFlash2Weights<'ctx> {
     /// Opens and SHA-256 verifies the DFlash2 weights file on CPU so callers can
     /// overlap verification with target model loading on a background thread.
@@ -704,46 +676,7 @@ impl<'ctx> DFlash2Weights<'ctx> {
         Self::load_from_slices_opt(ctx, stream, manifest, mapped.bytes(), embed_bytes)
     }
 
-    /// Uploads a previously verified [`MappedFile`] (from [`Self::verify_file`]) and
-    /// target `embed_tokens` to GPU 0.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn load_verified(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
-        manifest: &DFlash2Manifest,
-        mapped: &MappedFile,
-        host_tensors: &HostTensors,
-    ) -> Result<Self, ExecutorError> {
-        Self::load_verified_opts(ctx, stream, manifest, mapped, host_tensors, true)
-    }
-
-    /// Verifies `weights_sha256` (full file SHA-256) and per-tensor bounds, uploads
-    /// all 81 BF16 weights to GPU 0 with on-device QKV and Gate+Up fusion, and
-    /// uploads `embed_tokens [248320, 2048]` BF16 from `host_tensors`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn load(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
-        manifest: &DFlash2Manifest,
-        checkpoint_dir: &Path,
-        host_tensors: &HostTensors,
-    ) -> Result<Self, ExecutorError> {
-        let mapped = Self::verify_file(manifest, checkpoint_dir)?;
-        Self::load_verified(ctx, stream, manifest, &mapped, host_tensors)
-    }
-
-    /// Uploads verified raw weight bytes and target `embed_tokens` bytes to GPU 0.
-    /// Useful for both production `load()` and mock-driver unit tests.
-    pub fn load_from_slices(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
-        manifest: &DFlash2Manifest,
-        weights_bytes: &[u8],
-        embed_bytes: &[u8],
-    ) -> Result<Self, ExecutorError> {
-        Self::load_from_slices_opt(ctx, stream, manifest, weights_bytes, Some(embed_bytes))
-    }
-
+    /// Uploads verified raw weight bytes and, when given, target `embed_tokens` bytes to GPU 0.
     pub fn load_from_slices_opt(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
@@ -776,162 +709,79 @@ impl<'ctx> DFlash2Weights<'ctx> {
             .clamp(1, UPLOAD_CHUNK_BF16);
         let mut staging = ctx.allocate_pinned::<u16>(max_elems)?;
         let mut total_bytes = 0usize;
-        let load_one = |name: &str,
-                        staging: &mut crate::cuda::PinnedBuffer<'ctx, u16>,
-                        total: &mut usize|
-         -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
-            let buf = alloc_and_upload_bf16(ctx, stream, staging, slice_of(name)?)?;
-            *total += buf.byte_len();
-            Ok(buf)
-        };
-
-        let fc = load_one("fc.weight", &mut staging, &mut total_bytes)?;
-        let hidden_norm = load_one("hidden_norm.weight", &mut staging, &mut total_bytes)?;
-        let norm = load_one("norm.weight", &mut staging, &mut total_bytes)?;
-        let sel_proj = load_one(
-            "candidate_selector.hidden_projection.weight",
-            &mut staging,
-            &mut total_bytes,
-        )?;
-        let pred_cb = load_one(
-            "candidate_selector.predecessor_codebook",
-            &mut staging,
-            &mut total_bytes,
-        )?;
-        let succ_cb = load_one(
-            "candidate_selector.successor_codebook",
-            &mut staging,
-            &mut total_bytes,
-        )?;
-        let embed_tokens = match embed_bytes {
-            Some(bytes) => {
-                let buf = alloc_and_upload_bf16(ctx, stream, &mut staging, bytes)?;
-                total_bytes += buf.byte_len();
-                Some(buf)
+        // Uploads `parts` one after the other into one new buffer.
+        let mut upload = |parts: &[&[u8]]| -> Result<DeviceBuffer<'ctx, u16>, ExecutorError> {
+            let bytes: usize = parts.iter().map(|part| part.len()).sum();
+            if !bytes.is_multiple_of(2) || bytes == 0 {
+                return Err(ExecutorError::InvalidPackage(
+                    "BF16 tensor must be non-empty and even-sized".to_owned(),
+                ));
             }
-            None => None,
+            let buffer = ctx.allocate::<u16>(bytes / 2)?;
+            let mut first = 0;
+            for part in parts {
+                upload_bf16_bytes_with_staging(stream, &mut staging, part, &buffer, first)?;
+                first += part.len() / 2;
+            }
+            total_bytes += buffer.byte_len();
+            Ok(buffer)
         };
 
-        let h = DFLASH2_HIDDEN_SIZE;
-        let q_dim = DFLASH2_NUM_Q_HEADS * DFLASH2_HEAD_DIM;
-        let kv_dim = DFLASH2_NUM_KV_HEADS * DFLASH2_HEAD_DIM;
-        let inter = DFLASH2_INTERMEDIATE_SIZE;
-        let side_elems = DFLASH2_CONV_KERNEL_SIZE * h;
+        let fc = upload(&[slice_of("fc.weight")?])?;
+        let hidden_norm = upload(&[slice_of("hidden_norm.weight")?])?;
+        let norm = upload(&[slice_of("norm.weight")?])?;
+        let sel_proj = upload(&[slice_of("candidate_selector.hidden_projection.weight")?])?;
+        let pred_cb = upload(&[slice_of("candidate_selector.predecessor_codebook")?])?;
+        let succ_cb = upload(&[slice_of("candidate_selector.successor_codebook")?])?;
+        let embed_tokens = embed_bytes.map(|bytes| upload(&[bytes])).transpose()?;
+
+        let q_elems = DFLASH2_NUM_Q_HEADS * DFLASH2_HEAD_DIM * DFLASH2_HIDDEN_SIZE;
+        let kv_elems = 2 * DFLASH2_NUM_KV_HEADS * DFLASH2_HEAD_DIM * DFLASH2_HIDDEN_SIZE;
+        let side_elems = DFLASH2_CONV_KERNEL_SIZE * DFLASH2_HIDDEN_SIZE;
 
         let mut layers = Vec::with_capacity(DFLASH2_NUM_LAYERS);
         for l in 0..DFLASH2_NUM_LAYERS {
-            let input_layernorm = load_one(
-                &format!("layers.{l}.input_layernorm.weight"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
-            let post_attention_layernorm = load_one(
-                &format!("layers.{l}.post_attention_layernorm.weight"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
-            let attn_conv_proj = load_one(
-                &format!("layers.{l}.attention_conv.kernel_projection.weight"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
-            let attn_conv_base = load_one(
-                &format!("layers.{l}.attention_conv.base_kernel"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
+            let tensor = |name: &str| slice_of(&format!("layers.{l}.{name}"));
+            let input_layernorm = upload(&[tensor("input_layernorm.weight")?])?;
+            let post_attention_layernorm = upload(&[tensor("post_attention_layernorm.weight")?])?;
+            let attn_conv_proj = upload(&[tensor("attention_conv.kernel_projection.weight")?])?;
+            let attn_conv_base = upload(&[tensor("attention_conv.base_kernel")?])?;
             let attn_conv_base_side0 = attn_conv_base.view(0, side_elems)?;
             let attn_conv_base_side1 = attn_conv_base.view(side_elems, side_elems)?;
 
-            let mlp_conv_proj = load_one(
-                &format!("layers.{l}.mlp_conv.kernel_projection.weight"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
-            let mlp_conv_base = load_one(
-                &format!("layers.{l}.mlp_conv.base_kernel"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
+            let mlp_conv_proj = upload(&[tensor("mlp_conv.kernel_projection.weight")?])?;
+            let mlp_conv_base = upload(&[tensor("mlp_conv.base_kernel")?])?;
             let mlp_conv_base_side0 = mlp_conv_base.view(0, side_elems)?;
             let mlp_conv_base_side1 = mlp_conv_base.view(side_elems, side_elems)?;
 
-            let q_norm = load_one(
-                &format!("layers.{l}.self_attn.q_norm.weight"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
-            let k_norm = load_one(
-                &format!("layers.{l}.self_attn.k_norm.weight"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
+            let q_norm = upload(&[tensor("self_attn.q_norm.weight")?])?;
+            let k_norm = upload(&[tensor("self_attn.k_norm.weight")?])?;
 
             // Fuse q_proj [2048, 2048] + k_proj [256, 2048] + v_proj [256, 2048] -> qkv_proj [2560, 2048].
-            let qkv_proj = ctx.allocate::<u16>((q_dim + 2 * kv_dim) * h)?;
-            upload_bf16_bytes_with_staging(
-                stream,
-                &mut staging,
-                slice_of(&format!("layers.{l}.self_attn.q_proj.weight"))?,
-                &qkv_proj,
-                0,
-            )?;
-            upload_bf16_bytes_with_staging(
-                stream,
-                &mut staging,
-                slice_of(&format!("layers.{l}.self_attn.k_proj.weight"))?,
-                &qkv_proj,
-                q_dim * h,
-            )?;
-            upload_bf16_bytes_with_staging(
-                stream,
-                &mut staging,
-                slice_of(&format!("layers.{l}.self_attn.v_proj.weight"))?,
-                &qkv_proj,
-                (q_dim + kv_dim) * h,
-            )?;
-            let kv_proj = qkv_proj.view(q_dim * h, 2 * kv_dim * h)?;
-            total_bytes += qkv_proj.byte_len();
+            let qkv_proj = upload(&[
+                tensor("self_attn.q_proj.weight")?,
+                tensor("self_attn.k_proj.weight")?,
+                tensor("self_attn.v_proj.weight")?,
+            ])?;
+            let kv_proj = qkv_proj.view(q_elems, kv_elems)?;
 
-            let o_proj = load_one(
-                &format!("layers.{l}.self_attn.o_proj.weight"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
+            let o_proj = upload(&[tensor("self_attn.o_proj.weight")?])?;
 
             // Fuse gate_proj [6144, 2048] + up_proj [6144, 2048] -> gate_up_proj [12288, 2048].
-            let gate_up_proj = ctx.allocate::<u16>((2 * inter) * h)?;
-            upload_bf16_bytes_with_staging(
-                stream,
-                &mut staging,
-                slice_of(&format!("layers.{l}.mlp.gate_proj.weight"))?,
-                &gate_up_proj,
-                0,
-            )?;
-            upload_bf16_bytes_with_staging(
-                stream,
-                &mut staging,
-                slice_of(&format!("layers.{l}.mlp.up_proj.weight"))?,
-                &gate_up_proj,
-                inter * h,
-            )?;
-            total_bytes += gate_up_proj.byte_len();
+            let gate_up_proj = upload(&[
+                tensor("mlp.gate_proj.weight")?,
+                tensor("mlp.up_proj.weight")?,
+            ])?;
 
-            let down_proj = load_one(
-                &format!("layers.{l}.mlp.down_proj.weight"),
-                &mut staging,
-                &mut total_bytes,
-            )?;
+            let down_proj = upload(&[tensor("mlp.down_proj.weight")?])?;
 
             layers.push(DFlash2LayerWeights {
                 input_layernorm,
                 post_attention_layernorm,
                 attn_conv_proj,
-                attn_conv_base,
                 attn_conv_base_side0,
                 attn_conv_base_side1,
                 mlp_conv_proj,
-                mlp_conv_base,
                 mlp_conv_base_side0,
                 mlp_conv_base_side1,
                 q_norm,
@@ -945,42 +795,22 @@ impl<'ctx> DFlash2Weights<'ctx> {
         }
 
         let qsa_sidecar = if manifest.has_qsa_sidecar {
-            let mtp_enorm = load_one("mtp_fusion.enorm.weight", &mut staging, &mut total_bytes)?;
-            let mtp_hnorm = load_one("mtp_fusion.hnorm.weight", &mut staging, &mut total_bytes)?;
-            let mtp_eh_proj =
-                load_one("mtp_fusion.eh_proj.weight", &mut staging, &mut total_bytes)?;
-            let mtp_gate = load_one("mtp_fusion.gate", &mut staging, &mut total_bytes)?;
-            let mut sidecar_layers = Vec::with_capacity(DFLASH2_NUM_LAYERS);
-            for l in 0..DFLASH2_NUM_LAYERS {
-                sidecar_layers.push(DFlash2QsaSidecarLayerWeights {
-                    input_layernorm: load_one(
-                        &format!("qsa_sidecars.{l}.input_layernorm.weight"),
-                        &mut staging,
-                        &mut total_bytes,
-                    )?,
-                    q_proj: load_one(
-                        &format!("qsa_sidecars.{l}.q_proj.weight"),
-                        &mut staging,
-                        &mut total_bytes,
-                    )?,
-                    q_norm: load_one(
-                        &format!("qsa_sidecars.{l}.q_norm.weight"),
-                        &mut staging,
-                        &mut total_bytes,
-                    )?,
-                    o_proj: load_one(
-                        &format!("qsa_sidecars.{l}.o_proj.weight"),
-                        &mut staging,
-                        &mut total_bytes,
-                    )?,
-                });
-            }
             Some(DFlash2QsaSidecarWeights {
-                mtp_enorm,
-                mtp_hnorm,
-                mtp_eh_proj,
-                mtp_gate,
-                layers: sidecar_layers,
+                mtp_enorm: upload(&[slice_of("mtp_fusion.enorm.weight")?])?,
+                mtp_hnorm: upload(&[slice_of("mtp_fusion.hnorm.weight")?])?,
+                mtp_eh_proj: upload(&[slice_of("mtp_fusion.eh_proj.weight")?])?,
+                mtp_gate: upload(&[slice_of("mtp_fusion.gate")?])?,
+                layers: (0..DFLASH2_NUM_LAYERS)
+                    .map(|l| {
+                        let tensor = |name: &str| slice_of(&format!("qsa_sidecars.{l}.{name}"));
+                        Ok(DFlash2QsaSidecarLayerWeights {
+                            input_layernorm: upload(&[tensor("input_layernorm.weight")?])?,
+                            q_proj: upload(&[tensor("q_proj.weight")?])?,
+                            q_norm: upload(&[tensor("q_norm.weight")?])?,
+                            o_proj: upload(&[tensor("o_proj.weight")?])?,
+                        })
+                    })
+                    .collect::<Result<_, ExecutorError>>()?,
             })
         } else {
             None
@@ -1070,41 +900,25 @@ impl<'ctx> DFlash2Weights<'ctx> {
         let embed_tokens = alloc(DFLASH2_VOCAB_SIZE * h)?;
         let mut layers = Vec::with_capacity(DFLASH2_NUM_LAYERS);
         for _ in 0..DFLASH2_NUM_LAYERS {
-            let input_layernorm = alloc(h)?;
-            let post_attention_layernorm = alloc(h)?;
-            let attn_conv_proj = alloc(conv_proj_out * h)?;
             let attn_conv_base = alloc(2 * side_elems)?;
-            let attn_conv_base_side0 = attn_conv_base.view(0, side_elems)?;
-            let attn_conv_base_side1 = attn_conv_base.view(side_elems, side_elems)?;
-            let mlp_conv_proj = alloc(conv_proj_out * h)?;
             let mlp_conv_base = alloc(2 * side_elems)?;
-            let mlp_conv_base_side0 = mlp_conv_base.view(0, side_elems)?;
-            let mlp_conv_base_side1 = mlp_conv_base.view(side_elems, side_elems)?;
-            let q_norm = alloc(hd)?;
-            let k_norm = alloc(hd)?;
             let qkv_proj = alloc((q_dim + 2 * kv_dim) * h)?;
-            let kv_proj = qkv_proj.view(q_dim * h, 2 * kv_dim * h)?;
-            let o_proj = alloc(h * q_dim)?;
-            let gate_up_proj = alloc(2 * inter * h)?;
-            let down_proj = alloc(h * inter)?;
             layers.push(DFlash2LayerWeights {
-                input_layernorm,
-                post_attention_layernorm,
-                attn_conv_proj,
-                attn_conv_base,
-                attn_conv_base_side0,
-                attn_conv_base_side1,
-                mlp_conv_proj,
-                mlp_conv_base,
-                mlp_conv_base_side0,
-                mlp_conv_base_side1,
-                q_norm,
-                k_norm,
+                input_layernorm: alloc(h)?,
+                post_attention_layernorm: alloc(h)?,
+                attn_conv_proj: alloc(conv_proj_out * h)?,
+                attn_conv_base_side0: attn_conv_base.view(0, side_elems)?,
+                attn_conv_base_side1: attn_conv_base.view(side_elems, side_elems)?,
+                mlp_conv_proj: alloc(conv_proj_out * h)?,
+                mlp_conv_base_side0: mlp_conv_base.view(0, side_elems)?,
+                mlp_conv_base_side1: mlp_conv_base.view(side_elems, side_elems)?,
+                q_norm: alloc(hd)?,
+                k_norm: alloc(hd)?,
+                kv_proj: qkv_proj.view(q_dim * h, 2 * kv_dim * h)?,
                 qkv_proj,
-                kv_proj,
-                o_proj,
-                gate_up_proj,
-                down_proj,
+                o_proj: alloc(h * q_dim)?,
+                gate_up_proj: alloc(2 * inter * h)?,
+                down_proj: alloc(h * inter)?,
             });
         }
         Ok(Self {
@@ -1134,25 +948,21 @@ impl<'ctx> DFlash2Weights<'ctx> {
             extra += buf.byte_len();
             Ok(buf)
         };
-        let mtp_enorm = alloc(h)?;
-        let mtp_hnorm = alloc(h)?;
-        let mtp_eh_proj = alloc(h * 2 * h)?;
-        let mtp_gate = alloc(h)?;
-        let mut layers = Vec::with_capacity(DFLASH2_NUM_LAYERS);
-        for _ in 0..DFLASH2_NUM_LAYERS {
-            layers.push(DFlash2QsaSidecarLayerWeights {
-                input_layernorm: alloc(h)?,
-                q_proj: alloc(2 * q_dim * h)?,
-                q_norm: alloc(hd)?,
-                o_proj: alloc(h * q_dim)?,
-            });
-        }
         base.qsa_sidecar = Some(DFlash2QsaSidecarWeights {
-            mtp_enorm,
-            mtp_hnorm,
-            mtp_eh_proj,
-            mtp_gate,
-            layers,
+            mtp_enorm: alloc(h)?,
+            mtp_hnorm: alloc(h)?,
+            mtp_eh_proj: alloc(h * 2 * h)?,
+            mtp_gate: alloc(h)?,
+            layers: (0..DFLASH2_NUM_LAYERS)
+                .map(|_| {
+                    Ok(DFlash2QsaSidecarLayerWeights {
+                        input_layernorm: alloc(h)?,
+                        q_proj: alloc(2 * q_dim * h)?,
+                        q_norm: alloc(hd)?,
+                        o_proj: alloc(h * q_dim)?,
+                    })
+                })
+                .collect::<Result<_, ExecutorError>>()?,
         });
         base.device_bytes += extra;
         Ok(base)

@@ -27,11 +27,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use crate::cuda::{Context, Function, KernelArg, LaunchConfig, Stream};
+use crate::cuda::{Context, Function, KernelArg, Stream};
 
 use super::ExecutorError;
-use super::grid::{Grid, GridVariables};
-use super::manifest::{KernelManifest, KernelSpec};
+use super::cuda_pack::{
+    check_abi, check_constexprs, check_entry_symbol, constexpr_map, launch_config, load_functions,
+    read_native_manifest, require_kernels,
+};
+use super::grid::GridVariables;
+use super::manifest::{KernelSpec, verify_cubins};
 use super::qsa;
 
 pub(crate) const SCORES_M1_KERNEL: &str = "qsa_index_scores_m1_cuda";
@@ -119,40 +123,20 @@ pub(crate) struct QsaScoresCudaBackend<'ctx> {
 }
 
 impl<'ctx> QsaScoresCudaBackend<'ctx> {
-    #[cfg(test)]
-    pub fn load(ctx: &'ctx Context, directory: &Path) -> Result<Self, ExecutorError> {
-        Self::load_for(ctx, directory, false, false)
-    }
-
     pub fn load_for(
         ctx: &'ctx Context,
         directory: &Path,
         persistent: bool,
         hist: bool,
     ) -> Result<Self, ExecutorError> {
-        let path = directory.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let manifest = KernelManifest::parse_any(&text)?;
-        manifest.validate_device(&ctx.device_info())?;
-        if !manifest.is_native_cuda() {
-            return Err(ExecutorError::Manifest(
-                "qsa_scores_cuda kernel set must use format sm80-cuda-kernels/v1".to_owned(),
-            ));
-        }
+        let manifest = read_native_manifest(ctx, directory, "qsa_scores_cuda")?;
 
         let mut specs = HashMap::new();
         for spec in manifest.kernels {
             validate_abi(&spec)?;
             specs.insert(spec.name.clone(), spec);
         }
-        if !specs.contains_key(SCORES_M16_KERNEL) {
-            return Err(ExecutorError::Manifest(format!(
-                "qsa_scores_cuda kernel set is missing {SCORES_M16_KERNEL}"
-            )));
-        }
+        require_kernels(&specs, "qsa_scores_cuda", &[SCORES_M16_KERNEL])?;
 
         for tile in DECODE_TILES {
             for kernel in [
@@ -177,16 +161,8 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
                         && (!hist || spec.name.contains("_persist") != persistent))
             })
             .collect();
-        let images = super::manifest::verify_cubins(directory, active_specs.iter().copied())?;
-        let mut modules = HashMap::new();
-        let mut functions = HashMap::new();
-        for spec in active_specs {
-            if !modules.contains_key(&spec.cubin) {
-                modules.insert(spec.cubin.clone(), ctx.load_module(&images[&spec.cubin].0)?);
-            }
-            let function = modules[&spec.cubin].get_function(&spec.entry_symbol)?;
-            functions.insert(spec.name.clone(), function);
-        }
+        let images = verify_cubins(directory, active_specs.iter().copied())?;
+        let functions = load_functions(ctx, &images, active_specs)?;
 
         let wave_ctas = if persistent {
             let sms = ctx.sm_count();
@@ -217,58 +193,12 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         }
     }
 
-    pub fn launch_scores_prefill(
-        &self,
-        stream: &Stream<'ctx>,
-        tokens: u32,
-        max_visible: u32,
-        prefer_m32: bool,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        if tokens == 0 || max_visible == 0 {
-            return Ok(());
-        }
-        let name = self.prefill_kernel_name(tokens, prefer_m32);
-        self.launch(stream, name, tokens, max_visible, arguments)
-    }
-
-    #[cfg(test)]
-    pub fn launch_scores(
-        &self,
-        stream: &Stream<'ctx>,
-        tokens: u32,
-        max_visible: u32,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        self.launch_scores_prefill(stream, tokens, max_visible, false, arguments)
-    }
-
-    #[cfg(test)]
-    pub fn decode_kernel_name(&self, tokens: u32) -> &'static str {
-        self.decode_name(tokens, false)
-    }
-
     pub fn decode_name(&self, tokens: u32, hist: bool) -> &'static str {
         let tile = DECODE_TILES
             .iter()
             .find(|tile| tokens <= tile.rows && self.functions.contains_key(tile.plain))
             .unwrap_or(&DECODE_TILES[2]);
         tile.name(self.persistent, hist)
-    }
-
-    #[cfg(test)]
-    pub fn launch_scores_decode(
-        &self,
-        stream: &Stream<'ctx>,
-        tokens: u32,
-        grid_visible: u32,
-        arguments: &[KernelArg<'ctx, '_>],
-    ) -> Result<(), ExecutorError> {
-        if tokens == 0 || grid_visible == 0 {
-            return Ok(());
-        }
-        let name = self.decode_kernel_name(tokens);
-        self.launch(stream, name, tokens, grid_visible, arguments)
     }
 
     pub fn launch(
@@ -299,17 +229,13 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
             b: tokens,
             n,
         })?;
-        stream.launch(
-            &self.functions[name],
-            LaunchConfig::new(grid, [spec.num_warps * 32, 1, 1], spec.shared_memory_bytes),
-            arguments,
-        )?;
+        stream.launch(&self.functions[name], launch_config(spec, grid), arguments)?;
         Ok(())
     }
 }
 
 fn expected_constexprs(block_m: u32) -> BTreeMap<String, u32> {
-    [
+    constexpr_map(&[
         ("INDEX_HEADS", qsa::INDEX_HEADS as u32),
         ("D", qsa::INDEX_DIM as u32),
         ("RATIO", qsa::COMPRESS_RATIO as u32),
@@ -318,10 +244,7 @@ fn expected_constexprs(block_m: u32) -> BTreeMap<String, u32> {
         ("BLOCK_M", block_m),
         ("BLOCK_N", BLOCK_N),
         ("BK", BK),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name.to_owned(), value))
-    .collect()
+    ])
 }
 
 fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
@@ -346,45 +269,19 @@ fn validate_abi(spec: &KernelSpec) -> Result<(), ExecutorError> {
             },
         )
     };
-    if spec.entry_symbol != spec.name {
-        return Err(ExecutorError::Manifest(format!(
-            "{}: entry_symbol must match kernel name",
-            spec.name
-        )));
+    check_entry_symbol(spec)?;
+    let mut expected_args = SCORES_ARGS.to_vec();
+    if hist {
+        expected_args.push(("global_hist_ptr", "*u32"));
     }
-    let actual: Vec<_> = spec
-        .arguments
-        .iter()
-        .map(|arg| (arg.name.as_str(), arg.argument_type.as_str()))
-        .collect();
-    let expected = SCORES_ARGS
-        .iter()
-        .copied()
-        .chain(hist.then_some(("global_hist_ptr", "*u32")));
-    if !actual.into_iter().eq(expected) {
-        return Err(ExecutorError::KernelArgumentMismatch(spec.name.clone()));
-    }
-    if spec.num_warps != 4 || spec.shared_memory_bytes != 0 {
-        return Err(ExecutorError::Manifest(format!(
-            "invalid qsa_scores_cuda launch config for {} (warps={}, shared={})",
-            spec.name, spec.num_warps, spec.shared_memory_bytes
-        )));
-    }
-    let expected_grid = Grid::parse(expected_grid_str)?;
-    if spec.grid != expected_grid {
-        return Err(ExecutorError::Manifest(format!(
-            "invalid qsa_scores_cuda grid for {}: expected {expected_grid_str}",
-            spec.name
-        )));
-    }
-    let expected_consts = expected_constexprs(block_m);
-    if spec.constexprs != expected_consts {
-        return Err(ExecutorError::Manifest(format!(
-            "invalid qsa_scores_cuda constexprs for {}: expected {expected_consts:?}, got {:?}",
-            spec.name, spec.constexprs
-        )));
-    }
-    Ok(())
+    check_abi(
+        spec,
+        "qsa_scores_cuda",
+        &expected_args,
+        4,
+        expected_grid_str,
+    )?;
+    check_constexprs(spec, "qsa_scores_cuda", &expected_constexprs(block_m))
 }
 
 #[cfg(test)]
@@ -474,13 +371,15 @@ mod tests {
 
         // Missing directory/manifest fails with Io error.
         let missing = TempDir::new("missing");
-        let err = QsaScoresCudaBackend::load(&ctx, &missing.0).err().unwrap();
+        let err = QsaScoresCudaBackend::load_for(&ctx, &missing.0, false, false)
+            .err()
+            .unwrap();
         assert!(matches!(err, ExecutorError::Io { .. }), "{err}");
 
         // Valid 2-kernel pack (including ptxas metadata) loads and dispatches cleanly.
         let valid = TempDir::new("valid");
         write_mock_pack(&valid.0);
-        let backend = QsaScoresCudaBackend::load(&ctx, &valid.0).unwrap();
+        let backend = QsaScoresCudaBackend::load_for(&ctx, &valid.0, false, false).unwrap();
         let stream = ctx.stream().unwrap();
         let index_q = ctx
             .allocate::<u16>(256 * qsa::INDEX_HEADS * qsa::INDEX_DIM)
@@ -505,14 +404,13 @@ mod tests {
             80i32.into(),
             1i32.into(),
         ];
-        backend
-            .launch_scores(&stream, 80, 0, &args_m80_dp1)
-            .unwrap();
+        let name = backend.prefill_kernel_name(80, false);
+        backend.launch(&stream, name, 80, 0, &args_m80_dp1).unwrap();
         assert!(mock::launches().is_empty());
 
         // M=80, max_visible=1044 -> grid=(5, 17, 1), block=(128, 1, 1), direct_pages=1.
         backend
-            .launch_scores(&stream, 80, 1044, &args_m80_dp1)
+            .launch(&stream, name, 80, 1044, &args_m80_dp1)
             .unwrap();
         // M=256, max_visible=46250 -> grid=(16, 723, 1), block=(128, 1, 1), direct_pages=0.
         let args_m256_dp0 = [
@@ -527,8 +425,9 @@ mod tests {
             256i32.into(),
             0i32.into(),
         ];
+        let name = backend.prefill_kernel_name(256, false);
         backend
-            .launch_scores(&stream, 256, 46_250, &args_m256_dp0)
+            .launch(&stream, name, 256, 46_250, &args_m256_dp0)
             .unwrap();
 
         let launches = mock::launches();
@@ -553,18 +452,12 @@ mod tests {
 
         // Decode dispatch: M == 1 uses m1, 2 <= M <= 8 uses m8, M > 8 uses m16.
         mock::clear_launches();
-        backend
-            .launch_scores_decode(&stream, 1, 4096, &args_m80_dp1)
-            .unwrap();
-        backend
-            .launch_scores_decode(&stream, 7, 4096, &args_m80_dp1)
-            .unwrap();
-        backend
-            .launch_scores_decode(&stream, 8, 8192, &args_m80_dp1)
-            .unwrap();
-        backend
-            .launch_scores_decode(&stream, 9, 8192, &args_m80_dp1)
-            .unwrap();
+        for (tokens, visible) in [(1, 4096), (7, 4096), (8, 8192), (9, 8192)] {
+            let name = backend.decode_name(tokens, false);
+            backend
+                .launch(&stream, name, tokens, visible, &args_m80_dp1)
+                .unwrap();
+        }
         let decode_launches = mock::launches();
         assert_eq!(decode_launches.len(), 4);
         assert_eq!(decode_launches[0].name, SCORES_M1_KERNEL);
@@ -579,10 +472,11 @@ mod tests {
         // Legacy v2 3-kernel pack (m8 + m16 + m32, without optional m1) loads cleanly and falls back to m8 for M=1.
         let legacy_v2 = TempDir::new("legacyv2");
         write_mock_pack_legacy_no_m1(&legacy_v2.0);
-        let backend_v2 = QsaScoresCudaBackend::load(&ctx, &legacy_v2.0).unwrap();
+        let backend_v2 = QsaScoresCudaBackend::load_for(&ctx, &legacy_v2.0, false, false).unwrap();
         mock::clear_launches();
+        let name = backend_v2.decode_name(1, false);
         backend_v2
-            .launch_scores_decode(&stream, 1, 4096, &args_m80_dp1)
+            .launch(&stream, name, 1, 4096, &args_m80_dp1)
             .unwrap();
         assert_eq!(mock::launches()[0].name, SCORES_M8_KERNEL);
         assert_eq!(mock::launches()[0].grid, [1, 64, 1]);
@@ -590,10 +484,12 @@ mod tests {
         // Legacy 2-kernel pack (m16 + m32, without optional m1 or m8) loads cleanly and falls back to m16.
         let legacy_2 = TempDir::new("legacy2");
         write_mock_pack_legacy_no_m8(&legacy_2.0);
-        let backend_legacy = QsaScoresCudaBackend::load(&ctx, &legacy_2.0).unwrap();
+        let backend_legacy =
+            QsaScoresCudaBackend::load_for(&ctx, &legacy_2.0, false, false).unwrap();
         mock::clear_launches();
+        let name = backend_legacy.decode_name(7, false);
         backend_legacy
-            .launch_scores_decode(&stream, 7, 4096, &args_m80_dp1)
+            .launch(&stream, name, 7, 4096, &args_m80_dp1)
             .unwrap();
         assert_eq!(mock::launches()[0].name, SCORES_M16_KERNEL);
         assert_eq!(mock::launches()[0].grid, [1, 64, 1]);
@@ -601,10 +497,11 @@ mod tests {
         // m16-only pack (without optional m1, m8, or m32) also loads cleanly.
         let m16_only = TempDir::new("m16only");
         write_mock_pack_entries(&m16_only.0, false, false, false);
-        let backend_m16 = QsaScoresCudaBackend::load(&ctx, &m16_only.0).unwrap();
+        let backend_m16 = QsaScoresCudaBackend::load_for(&ctx, &m16_only.0, false, false).unwrap();
         mock::clear_launches();
+        let name = backend_m16.prefill_kernel_name(17, false);
         backend_m16
-            .launch_scores(&stream, 17, 65, &args_m80_dp1)
+            .launch(&stream, name, 17, 65, &args_m80_dp1)
             .unwrap();
         assert_eq!(mock::launches()[0].grid, [2, 2, 1]);
 
@@ -612,7 +509,9 @@ mod tests {
         let corrupt = TempDir::new("corrupt");
         write_mock_pack(&corrupt.0);
         std::fs::write(corrupt.0.join("qsa_index_scores_cuda.cubin"), b"corrupted").unwrap();
-        let err = QsaScoresCudaBackend::load(&ctx, &corrupt.0).err().unwrap();
+        let err = QsaScoresCudaBackend::load_for(&ctx, &corrupt.0, false, false)
+            .err()
+            .unwrap();
         assert!(matches!(err, ExecutorError::KernelHashMismatch(_)), "{err}");
 
         // Tampered SHA-256 on ONLY the optional m32 entry sharing the same cubin fails.
@@ -623,7 +522,7 @@ mod tests {
         let mut tampered = manifest.clone();
         tampered.replace_range(last_sha + 11..last_sha + 11 + 64, &"0".repeat(64));
         std::fs::write(bad_m32_sha.0.join("manifest.json"), tampered).unwrap();
-        let err = QsaScoresCudaBackend::load(&ctx, &bad_m32_sha.0)
+        let err = QsaScoresCudaBackend::load_for(&ctx, &bad_m32_sha.0, false, false)
             .err()
             .unwrap();
         assert!(
@@ -635,7 +534,9 @@ mod tests {
         let no_cubin = TempDir::new("nocubin");
         write_mock_pack(&no_cubin.0);
         std::fs::remove_file(no_cubin.0.join("qsa_index_scores_cuda.cubin")).unwrap();
-        let err = QsaScoresCudaBackend::load(&ctx, &no_cubin.0).err().unwrap();
+        let err = QsaScoresCudaBackend::load_for(&ctx, &no_cubin.0, false, false)
+            .err()
+            .unwrap();
         assert!(matches!(err, ExecutorError::Io { .. }), "{err}");
 
         let invalid: [(fn(&mut serde_json::Value), &str); 4] = [
@@ -668,7 +569,9 @@ mod tests {
             let pack = TempDir::new("invalid");
             write_mock_pack(&pack.0);
             edit_manifest(&pack.0, mutate);
-            let error = QsaScoresCudaBackend::load(&ctx, &pack.0).err().unwrap();
+            let error = QsaScoresCudaBackend::load_for(&ctx, &pack.0, false, false)
+                .err()
+                .unwrap();
             match failure {
                 "ABI" => assert!(
                     matches!(&error, ExecutorError::KernelArgumentMismatch(_)),
@@ -691,7 +594,7 @@ mod tests {
         // 4-kernel pack (m1 + m8 + m16 + m32): m32 activates ONLY when prefer_m32 && tokens >= 32.
         let full = TempDir::new("prefill-m32-full");
         write_mock_pack(&full.0);
-        let backend = QsaScoresCudaBackend::load(&ctx, &full.0).unwrap();
+        let backend = QsaScoresCudaBackend::load_for(&ctx, &full.0, false, false).unwrap();
         assert!(backend.has_m32());
         assert_eq!(backend.prefill_kernel_name(80, false), SCORES_M16_KERNEL);
         assert_eq!(backend.prefill_kernel_name(16, true), SCORES_M16_KERNEL);
@@ -718,12 +621,12 @@ mod tests {
             ]
         };
         mock::clear_launches();
-        backend
-            .launch_scores_prefill(&stream, 37, 200, true, &make_args(37))
-            .unwrap();
-        backend
-            .launch_scores_prefill(&stream, 80, 200, false, &make_args(80))
-            .unwrap();
+        for (tokens, prefer_m32) in [(37, true), (80, false)] {
+            let name = backend.prefill_kernel_name(tokens, prefer_m32);
+            backend
+                .launch(&stream, name, tokens, 200, &make_args(tokens))
+                .unwrap();
+        }
         let launches = mock::launches();
         assert_eq!(launches.len(), 2);
         assert_eq!(launches[0].name, SCORES_M32_KERNEL);
@@ -740,7 +643,7 @@ mod tests {
         // Legacy pack without m32 gracefully falls back to m16 even when prefer_m32 is true.
         let legacy = TempDir::new("prefill-m32-legacy");
         write_mock_pack_entries(&legacy.0, false, false, false);
-        let legacy_backend = QsaScoresCudaBackend::load(&ctx, &legacy.0).unwrap();
+        let legacy_backend = QsaScoresCudaBackend::load_for(&ctx, &legacy.0, false, false).unwrap();
         assert!(!legacy_backend.has_m32());
         assert_eq!(
             legacy_backend.prefill_kernel_name(80, true),

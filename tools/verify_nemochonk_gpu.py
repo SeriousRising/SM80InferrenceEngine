@@ -19,88 +19,33 @@ import numpy as np
 
 if __package__:
     from . import reference_nemochonk as ref
-    from ._cuda_test_common import Driver as CudaDriver, bf16_bits_to_f32_np, f32_to_bf16_bits_np
+    from ._cuda_test_common import (
+        Driver as CudaDriver,
+        GpuBuf,
+        bf16_bits_to_f32_np,
+        f32_to_bf16_bits_np,
+        launch,
+    )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import reference_nemochonk as ref
-    from _cuda_test_common import Driver as CudaDriver, bf16_bits_to_f32_np, f32_to_bf16_bits_np
-
-
-class GpuBuf:
-    def __init__(self, drv: CudaDriver, nbytes: int) -> None:
-        self.drv = drv
-        self.nbytes = max(nbytes, 16)
-        self.ptr = ctypes.c_uint64(0)
-        self.drv.check(self.drv.lib.cuMemAlloc_v2(ctypes.byref(self.ptr), ctypes.c_size_t(self.nbytes)))
-
-    def upload(self, arr: np.ndarray) -> None:
-        c = np.ascontiguousarray(arr)
-        self.drv.check(
-            self.drv.lib.cuMemcpyHtoD_v2(self.ptr, c.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(c.nbytes))
-        )
-
-    def download(self, shape: tuple[int, ...], dtype: Any) -> np.ndarray:
-        out = np.empty(shape, dtype=dtype)
-        self.drv.check(
-            self.drv.lib.cuMemcpyDtoH_v2(out.ctypes.data_as(ctypes.c_void_p), self.ptr, ctypes.c_size_t(out.nbytes))
-        )
-        return out
-
-    def free(self) -> None:
-        if self.ptr.value:
-            self.drv.lib.cuMemFree_v2(self.ptr)
-            self.ptr.value = 0
-
-
-def launch(
-    drv: CudaDriver,
-    fn: ctypes.c_void_p,
-    grid: tuple[int, int, int],
-    block: tuple[int, int, int],
-    args: list[Any],
-    smem: int = 0,
-) -> None:
-    c_vals = []
-    for a in args:
-        if isinstance(a, GpuBuf):
-            c_vals.append(ctypes.c_uint64(a.ptr.value))
-        elif isinstance(a, ctypes._SimpleCData):
-            c_vals.append(a)
-        elif isinstance(a, int):
-            c_vals.append(ctypes.c_int32(a))
-        elif isinstance(a, float):
-            c_vals.append(ctypes.c_float(a))
-        else:
-            raise TypeError(f"unsupported kernel arg type {type(a)}")
-    ptrs = (ctypes.c_void_p * len(c_vals))(*[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in c_vals])
-    drv.check(
-        drv.lib.cuLaunchKernel(
-            fn,
-            grid[0],
-            grid[1],
-            grid[2],
-            block[0],
-            block[1],
-            block[2],
-            smem,
-            ctypes.c_void_p(0),
-            ptrs,
-            ctypes.c_void_p(0),
-        )
+    from _cuda_test_common import (
+        Driver as CudaDriver,
+        GpuBuf,
+        bf16_bits_to_f32_np,
+        f32_to_bf16_bits_np,
+        launch,
     )
-    drv.check(drv.lib.cuCtxSynchronize())
+
+
+def bf16_diff(a: GpuBuf, b: GpuBuf, shape: tuple[int, ...]) -> float:
+    """Largest absolute difference between two BF16 buffers."""
+    a_np, b_np = (bf16_bits_to_f32_np(buf.download(shape, np.uint16)) for buf in (a, b))
+    return float(np.max(np.abs(a_np - b_np)))
 
 
 def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
     drv = CudaDriver()
-    drv.lib.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-    drv.lib.cuCtxCreate_v2.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint, ctypes.c_int]
-    drv.lib.cuCtxDestroy_v2.argtypes = [ctypes.c_void_p]
-    drv.lib.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
-    drv.lib.cuMemFree_v2.argtypes = [ctypes.c_uint64]
-    drv.lib.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
-    drv.lib.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
-    drv.lib.cuFuncSetAttribute.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     dev = ctypes.c_int()
     drv.check(drv.lib.cuDeviceGet(ctypes.byref(dev), device))
     sm_count = max(1, int(drv.device_attribute(dev.value, 16)))
@@ -116,8 +61,8 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         mods = [ops_mod, mx_mod, vis_mod]
         W1_SMEM = 75_776
         W2_SMEM = 76_048
-        drv.check(drv.lib.cuFuncSetAttribute(drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w1_relu2"), 8, W1_SMEM))
-        drv.check(drv.lib.cuFuncSetAttribute(drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w2_exp"), 8, W2_SMEM))
+        drv.set_max_dynamic_shared(drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w1_relu2"), W1_SMEM)
+        drv.set_max_dynamic_shared(drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w2_exp"), W2_SMEM)
 
         results: dict[str, Any] = {}
         rng = np.random.default_rng(20261217)
@@ -222,7 +167,6 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         b_eid, b_ew = GpuBuf(drv, eids.nbytes), GpuBuf(drv, ewts.nbytes)
         b_act = GpuBuf(drv, 2 * topk * inter * 2)
         b_nz = GpuBuf(drv, 2 * topk * 4 * 4)
-        b_yout = GpuBuf(drv, 2 * lat * 2)
         b_z.upload(f32_to_bf16_bits_np(z))
         b_w1.upload(w1_u8)
         b_s1.upload(s1_u8)
@@ -238,16 +182,6 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
             (256, 1, 1),
             [b_z, b_w1, b_s1, b_eid, b_act, b_nz, 2, topk, inter, lat, 16.0],
         )
-        launch(
-            drv,
-            drv.get_function(mx_mod, "nemochonk_mxfp4_w2_reduce_gemv"),
-            (lat // 4, 2, 1),
-            (128, 1, 1),
-            [b_act, b_nz, b_w2, b_s2, b_eid, b_ew, b_yout, 2, topk, lat, inter],
-        )
-        got_y = bf16_bits_to_f32_np(b_yout.download((2, lat), np.uint16))
-        mx_err = float(np.max(np.abs(got_y - ref_y)))
-        results["mxfp4_w1_relu2_w2_reduce"] = {"max_abs": mx_err, "pass": mx_err <= 0.05}
 
         # 3b. Parallel w2_exp_gemv + fused moe_reduce_rmsnorm_bf16 vs reference RMSNorm(ref_y)
         lnw = ref.bf16_round(np.ones(lat, dtype=np.float32) + 0.1 * rng.standard_normal(lat).astype(np.float32))
@@ -326,7 +260,7 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         results["mxfp4_grouped_prefill_pipeline"] = {"max_abs": yng_err, "pass": yng_err <= 0.05}
         for b in (b_sp, b_te, b_ts, b_tl, b_nt, b_act_g, b_nz_g, b_yexp_g, b_yn_g):
             b.free()
-        for b in (b_z, b_w1, b_s1, b_w2, b_s2, b_eid, b_ew, b_act, b_nz, b_yout, b_yexp, b_lnw, b_yn):
+        for b in (b_z, b_w1, b_s1, b_w2, b_s2, b_eid, b_ew, b_act, b_nz, b_yexp, b_lnw, b_yn):
             b.free()
 
         # 4. GDP conv1d + rank-3 Householder recurrence + Mamba2 o_norm_gate (full 24 heads, dk=128, dv=64)
@@ -909,50 +843,48 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
             b.free()
 
         # 14. TILE_M=32 Grouped MXFP4 (T=28 tokens on 1 expert -> exercises all 4 N=8 groups!)
-        t32_m, t32_inter, t32_lat = 28, 4096, 768
-        t32_z = ref.bf16_round(rng.standard_normal((t32_m, t32_lat)).astype(np.float32) * 0.25)
-        t32_w1 = rng.integers(0, 256, size=(1, t32_inter, t32_lat // 2), dtype=np.uint8)
-        t32_s1 = rng.integers(116, 121, size=(1, t32_inter, t32_lat // 32), dtype=np.uint8)
-        t32_w2 = rng.integers(0, 256, size=(1, t32_lat, t32_inter // 2), dtype=np.uint8)
-        t32_s2 = rng.integers(116, 121, size=(1, t32_lat, t32_inter // 32), dtype=np.uint8)
-        t32_ids = np.zeros((t32_m, 1), dtype=np.int32)
-        bt_z = GpuBuf(drv, t32_z.size * 2)
-        bt_w1, bt_s1 = GpuBuf(drv, t32_w1.nbytes), GpuBuf(drv, t32_s1.nbytes)
-        bt_w2, bt_s2 = GpuBuf(drv, t32_w2.nbytes), GpuBuf(drv, t32_s2.nbytes)
-        bt_ids = GpuBuf(drv, t32_ids.nbytes)
-        bt_act_ref, bt_nz_ref = GpuBuf(drv, t32_m * t32_inter * 2), GpuBuf(drv, t32_m * 4 * 4)
-        bt_y_ref = GpuBuf(drv, t32_m * t32_lat * 2)
-        bt_act_g, bt_nz_g = GpuBuf(drv, t32_m * t32_inter * 2), GpuBuf(drv, t32_m * 4 * 4)
-        bt_y_g = GpuBuf(drv, t32_m * t32_lat * 2)
-        bt_sp, bt_te, bt_ts, bt_tl, bt_nt = (
-            GpuBuf(drv, t32_m * 4), GpuBuf(drv, 16), GpuBuf(drv, 16), GpuBuf(drv, 16), GpuBuf(drv, 4)
-        )
-        bt_z.upload(f32_to_bf16_bits_np(t32_z))
-        bt_w1.upload(t32_w1); bt_s1.upload(t32_s1); bt_w2.upload(t32_w2); bt_s2.upload(t32_s2); bt_ids.upload(t32_ids)
-        launch(drv, drv.get_function(mx_mod, "nemochonk_zero_u32"), (1, 1, 1), (128, 1, 1), [bt_nz_ref, t32_m * 4])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_w1_relu2_gemv"), (t32_inter // 32, t32_m, 1), (256, 1, 1),
-               [bt_z, bt_w1, bt_s1, bt_ids, bt_act_ref, bt_nz_ref, t32_m, 1, t32_inter, t32_lat, 16.0])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_w2_exp_gemv"), (t32_lat // 8, t32_m, 1), (256, 1, 1),
-               [bt_act_ref, bt_nz_ref, bt_w2, bt_s2, bt_ids, bt_y_ref, t32_m, 1, t32_lat, t32_inter])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_moe_group_tokens"), (1, 1, 1), (512, 1, 1),
-               [bt_ids, bt_sp, bt_te, bt_ts, bt_tl, bt_nt, t32_m, 1])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_moe_gather_z_fp16"), (t32_m, 1, 1), (96, 1, 1),
-               [bt_z, bt_sp, bt_y_g, bt_nz_g, t32_m, 2, 1, t32_lat])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w1_relu2"), (t32_inter // 256, 2, 1), (256, 1, 1),
-               [bt_y_g, bt_w1, bt_s1, bt_te, bt_ts, bt_tl, bt_nt, bt_act_g, bt_nz_g, t32_inter, t32_lat, 16.0], smem=W1_SMEM)
-        launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w2_exp"), (t32_lat // 256, 2, 1), (256, 1, 1),
-               [bt_act_g, bt_nz_g, bt_w2, bt_s2, bt_sp, bt_te, bt_ts, bt_tl, bt_nt, bt_y_g, t32_lat, t32_inter], smem=W2_SMEM)
-        got_t32_ref = bf16_bits_to_f32_np(bt_y_ref.download((t32_m, t32_lat), np.uint16))
-        got_t32_g = bf16_bits_to_f32_np(bt_y_g.download((t32_m, t32_lat), np.uint16))
-        t32_err = float(np.max(np.abs(got_t32_g - got_t32_ref)))
-        t32_nt = int(bt_nt.download((1,), np.int32)[0])
-        results["mxfp4_grouped_tile32_28tok"] = {
-            "num_tiles": t32_nt,
-            "max_abs": t32_err,
-            "pass": t32_nt == 1 and t32_err <= 0.05,
-        }
-        for b in (bt_z, bt_w1, bt_s1, bt_w2, bt_s2, bt_ids, bt_act_ref, bt_nz_ref, bt_y_ref, bt_act_g, bt_nz_g, bt_y_g, bt_sp, bt_te, bt_ts, bt_tl, bt_nt):
-            b.free()
+        def check_grouped_mxfp4(m: int, name: str) -> None:
+            """Compare the grouped MXFP4 kernels with the one-token GEMVs on m tokens of one expert."""
+            inter, lat = 4096, 768
+            z = ref.bf16_round(rng.standard_normal((m, lat)).astype(np.float32) * 0.25)
+            w1 = rng.integers(0, 256, size=(1, inter, lat // 2), dtype=np.uint8)
+            s1 = rng.integers(116, 121, size=(1, inter, lat // 32), dtype=np.uint8)
+            w2 = rng.integers(0, 256, size=(1, lat, inter // 2), dtype=np.uint8)
+            s2 = rng.integers(116, 121, size=(1, lat, inter // 32), dtype=np.uint8)
+            ids = np.zeros((m, 1), dtype=np.int32)
+            b_z = GpuBuf(drv, z.size * 2)
+            b_w1, b_s1 = GpuBuf(drv, w1.nbytes), GpuBuf(drv, s1.nbytes)
+            b_w2, b_s2 = GpuBuf(drv, w2.nbytes), GpuBuf(drv, s2.nbytes)
+            b_ids = GpuBuf(drv, ids.nbytes)
+            b_act_r, b_nz_r, b_y_r = GpuBuf(drv, m * inter * 2), GpuBuf(drv, m * 16), GpuBuf(drv, m * lat * 2)
+            b_act_g, b_nz_g, b_y_g = GpuBuf(drv, m * inter * 2), GpuBuf(drv, m * 16), GpuBuf(drv, m * lat * 2)
+            b_sp, b_te, b_ts, b_tl, b_nt = (GpuBuf(drv, m * 4), GpuBuf(drv, 16), GpuBuf(drv, 16), GpuBuf(drv, 16), GpuBuf(drv, 4))
+            b_z.upload(f32_to_bf16_bits_np(z))
+            b_w1.upload(w1); b_s1.upload(s1); b_w2.upload(w2); b_s2.upload(s2); b_ids.upload(ids)
+            launch(drv, drv.get_function(mx_mod, "nemochonk_zero_u32"), ((m * 4 + 127) // 128, 1, 1), (128, 1, 1), [b_nz_r, m * 4])
+            launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_w1_relu2_gemv"), (inter // 32, m, 1), (256, 1, 1),
+                   [b_z, b_w1, b_s1, b_ids, b_act_r, b_nz_r, m, 1, inter, lat, 16.0])
+            launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_w2_exp_gemv"), (lat // 8, m, 1), (256, 1, 1),
+                   [b_act_r, b_nz_r, b_w2, b_s2, b_ids, b_y_r, m, 1, lat, inter])
+            launch(drv, drv.get_function(mx_mod, "nemochonk_moe_group_tokens"), (1, 1, 1), (512, 1, 1),
+                   [b_ids, b_sp, b_te, b_ts, b_tl, b_nt, m, 1])
+            launch(drv, drv.get_function(mx_mod, "nemochonk_moe_gather_z_fp16"), (m, 1, 1), (96, 1, 1),
+                   [b_z, b_sp, b_y_g, b_nz_g, m, 2, 1, lat])
+            launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w1_relu2"), (inter // 256, 2, 1), (256, 1, 1),
+                   [b_y_g, b_w1, b_s1, b_te, b_ts, b_tl, b_nt, b_act_g, b_nz_g, inter, lat, 16.0], smem=W1_SMEM)
+            launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w2_exp"), (lat // 256, 2, 1), (256, 1, 1),
+                   [b_act_g, b_nz_g, b_w2, b_s2, b_sp, b_te, b_ts, b_tl, b_nt, b_y_g, lat, inter], smem=W2_SMEM)
+            err = bf16_diff(b_y_g, b_y_r, (m, lat))
+            nt = int(b_nt.download((1,), np.int32)[0])
+            results[name] = {
+                "num_tiles": nt,
+                "max_abs": err,
+                "pass": nt == 1 and err <= 0.05,
+            }
+            for b in (b_z, b_w1, b_s1, b_w2, b_s2, b_ids, b_act_r, b_nz_r, b_y_r, b_act_g, b_nz_g, b_y_g, b_sp, b_te, b_ts, b_tl, b_nt):
+                b.free()
+
+        check_grouped_mxfp4(28, "mxfp4_grouped_tile32_28tok")
 
         # 15. Wave 8: Tensor-Core DSA Indexer Score Prefill vs scalar dsa_indexer_score
         tc_m, tc_start, tc_topk = 35, 1100, 1024
@@ -1073,7 +1005,7 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
                [bg_y1, ctypes.c_uint64(bg_qkvg.ptr.value + (gf_q + gf_k + gf_v) * 2), bg_on, bg_o1, 1, gf_nh, 1e-5, gf_str])
         launch(drv, drv.get_function(ops_mod, "nemochonk_gdp_step_fused_m1"), (gf_nh, 1, 1), (512, 1, 1),
                [bg_qkvg, bg_db, bg_wq, bg_wk, bg_wv, bg_sq2, bg_sk2, bg_sv2, bg_al, bg_dt, bg_on, bg_s2, bg_o2, gf_nh, 1e-5, 0])
-        gf_o_err = float(np.max(np.abs(bf16_bits_to_f32_np(bg_o2.download((gf_o,), np.uint16)) - bf16_bits_to_f32_np(bg_o1.download((gf_o,), np.uint16)))))
+        gf_o_err = bf16_diff(bg_o2, bg_o1, (gf_o,))
         gf_s_err = float(np.max(np.abs(bg_s2.download((gf_nh, 64, 128), np.float32) - bg_s1.download((gf_nh, 64, 128), np.float32))))
         results["gdp_step_fused_m1_vs_3kern"] = {
             "o_max_abs": gf_o_err,
@@ -1083,18 +1015,17 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         for b in (bg_qkvg, bg_db, bg_wq, bg_wk, bg_wv, bg_sq1, bg_sk1, bg_sv1, bg_sq2, bg_sk2, bg_sv2, bg_qc, bg_kc, bg_vc, bg_al, bg_dt, bg_on, bg_s1, bg_s2, bg_y1, bg_o1, bg_o2):
             b.free()
 
-        # 18. Wave 8: Pre-scaled half2 W8A16 GEMV (4-row, 2-row, fused qkvg+db) vs BF16 reference
+        # 18. Wave 8: Pre-scaled half2 W8A16 GEMV (fused qkvg+db) vs BF16 reference
         h2_d, h2_nq, h2_ndb = 3072, 18432, 96
         h2_x = ref.bf16_round(rng.standard_normal((1, h2_d)).astype(np.float32) * 0.5)
-        h2_x_fp16 = (h2_x * 0.0625).astype(np.float16).view(np.uint16)
         h2_wq_bf = ref.bf16_round(rng.standard_normal((h2_nq, h2_d)).astype(np.float32) * 0.05)
         h2_wdb_bf = ref.bf16_round(rng.standard_normal((h2_ndb, h2_d)).astype(np.float32) * 0.05)
-        b_h2x, b_h2bf = GpuBuf(drv, h2_x_fp16.nbytes), GpuBuf(drv, h2_x.size * 2)
+        b_h2bf = GpuBuf(drv, h2_x.size * 2)
         b_h2wq_bf, b_h2wq_i8, b_h2wq_sc = GpuBuf(drv, h2_wq_bf.size * 2), GpuBuf(drv, h2_nq * h2_d), GpuBuf(drv, h2_nq * 4)
         b_h2wdb = GpuBuf(drv, h2_wdb_bf.size * 2)
-        b_h2yq_ref, b_h2yq_f, b_h2yq_2r = GpuBuf(drv, h2_nq * 2), GpuBuf(drv, h2_nq * 2), GpuBuf(drv, h2_nq * 2)
+        b_h2yq_ref, b_h2yq_f = GpuBuf(drv, h2_nq * 2), GpuBuf(drv, h2_nq * 2)
         b_h2ydb_ref, b_h2ydb_f = GpuBuf(drv, h2_ndb * 2), GpuBuf(drv, h2_ndb * 2)
-        b_h2x.upload(h2_x_fp16); b_h2bf.upload(f32_to_bf16_bits_np(h2_x))
+        b_h2bf.upload(f32_to_bf16_bits_np(h2_x))
         b_h2wq_bf.upload(f32_to_bf16_bits_np(h2_wq_bf)); b_h2wdb.upload(f32_to_bf16_bits_np(h2_wdb_bf))
         launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (h2_nq, 1, 1), (256, 1, 1),
                [b_h2wq_bf, b_h2wq_i8, b_h2wq_sc, h2_nq, h2_d])
@@ -1104,104 +1035,70 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
                [b_h2bf, b_h2wdb, b_h2ydb_ref, 1, h2_ndb, h2_d])
         launch(drv, drv.get_function(ops_mod, "nemochonk_w8a16_qkvg_bf16_db_h2_m1"), ((h2_nq + 15) // 16 + (h2_ndb + 3) // 4, 1, 1), (128, 1, 1),
                [b_h2bf, b_h2wq_i8, b_h2wq_sc, b_h2wdb, b_h2yq_f, b_h2ydb_f, h2_nq, h2_ndb, h2_d])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_w8a16_gemv_h2_m1_2row"), ((h2_nq + 7) // 8, 1, 1), (128, 1, 1),
-               [b_h2x, b_h2wq_i8, b_h2wq_sc, b_h2yq_2r, h2_nq, h2_d, 0.0, 0])
-        err_q = float(np.max(np.abs(bf16_bits_to_f32_np(b_h2yq_f.download((h2_nq,), np.uint16)) - bf16_bits_to_f32_np(b_h2yq_ref.download((h2_nq,), np.uint16)))))
-        err_2r = float(np.max(np.abs(bf16_bits_to_f32_np(b_h2yq_2r.download((h2_nq,), np.uint16)) - bf16_bits_to_f32_np(b_h2yq_ref.download((h2_nq,), np.uint16)))))
-        err_db = float(np.max(np.abs(bf16_bits_to_f32_np(b_h2ydb_f.download((h2_ndb,), np.uint16)) - bf16_bits_to_f32_np(b_h2ydb_ref.download((h2_ndb,), np.uint16)))))
+        err_q = bf16_diff(b_h2yq_f, b_h2yq_ref, (h2_nq,))
+        err_db = bf16_diff(b_h2ydb_f, b_h2ydb_ref, (h2_ndb,))
         results["w8a16_h2_and_fused_qkvg_db_m1"] = {
             "qkvg_max_abs": err_q,
-            "two_row_max_abs": err_2r,
             "db_max_abs": err_db,
-            "pass": err_q <= 0.035 and err_2r <= 0.035 and err_db <= 0.035,
+            "pass": err_q <= 0.035 and err_db <= 0.035,
         }
-        for b in (b_h2x, b_h2bf, b_h2wq_bf, b_h2wq_i8, b_h2wq_sc, b_h2wdb, b_h2yq_ref, b_h2yq_f, b_h2yq_2r, b_h2ydb_ref, b_h2ydb_f):
+        for b in (b_h2bf, b_h2wq_bf, b_h2wq_i8, b_h2wq_sc, b_h2wdb, b_h2yq_ref, b_h2yq_f, b_h2ydb_ref, b_h2ydb_f):
             b.free()
 
         # 19. Wave 8: TILE_M=64 Grouped MXFP4 (T=60 tokens on 1 expert -> exercises all 8 N=8 groups!)
-        t64_m, t64_inter, t64_lat = 60, 4096, 768
-        t64_z = ref.bf16_round(rng.standard_normal((t64_m, t64_lat)).astype(np.float32) * 0.25)
-        t64_w1 = rng.integers(0, 256, size=(1, t64_inter, t64_lat // 2), dtype=np.uint8)
-        t64_s1 = rng.integers(116, 121, size=(1, t64_inter, t64_lat // 32), dtype=np.uint8)
-        t64_w2 = rng.integers(0, 256, size=(1, t64_lat, t64_inter // 2), dtype=np.uint8)
-        t64_s2 = rng.integers(116, 121, size=(1, t64_lat, t64_inter // 32), dtype=np.uint8)
-        t64_ids = np.zeros((t64_m, 1), dtype=np.int32)
-        b64_z = GpuBuf(drv, t64_z.size * 2)
-        b64_w1, b64_s1 = GpuBuf(drv, t64_w1.nbytes), GpuBuf(drv, t64_s1.nbytes)
-        b64_w2, b64_s2 = GpuBuf(drv, t64_w2.nbytes), GpuBuf(drv, t64_s2.nbytes)
-        b64_ids = GpuBuf(drv, t64_ids.nbytes)
-        b64_act_r, b64_nz_r, b64_y_r = GpuBuf(drv, t64_m * t64_inter * 2), GpuBuf(drv, t64_m * 16), GpuBuf(drv, t64_m * t64_lat * 2)
-        b64_act_g, b64_nz_g, b64_y_g = GpuBuf(drv, t64_m * t64_inter * 2), GpuBuf(drv, t64_m * 16), GpuBuf(drv, t64_m * t64_lat * 2)
-        b64_sp, b64_te, b64_ts, b64_tl, b64_nt = (GpuBuf(drv, t64_m * 4), GpuBuf(drv, 16), GpuBuf(drv, 16), GpuBuf(drv, 16), GpuBuf(drv, 4))
-        b64_z.upload(f32_to_bf16_bits_np(t64_z))
-        b64_w1.upload(t64_w1); b64_s1.upload(t64_s1); b64_w2.upload(t64_w2); b64_s2.upload(t64_s2); b64_ids.upload(t64_ids)
-        launch(drv, drv.get_function(mx_mod, "nemochonk_zero_u32"), (2, 1, 1), (128, 1, 1), [b64_nz_r, t64_m * 4])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_w1_relu2_gemv"), (t64_inter // 32, t64_m, 1), (256, 1, 1),
-               [b64_z, b64_w1, b64_s1, b64_ids, b64_act_r, b64_nz_r, t64_m, 1, t64_inter, t64_lat, 16.0])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_w2_exp_gemv"), (t64_lat // 8, t64_m, 1), (256, 1, 1),
-               [b64_act_r, b64_nz_r, b64_w2, b64_s2, b64_ids, b64_y_r, t64_m, 1, t64_lat, t64_inter])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_moe_group_tokens"), (1, 1, 1), (512, 1, 1),
-               [b64_ids, b64_sp, b64_te, b64_ts, b64_tl, b64_nt, t64_m, 1])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_moe_gather_z_fp16"), (t64_m, 1, 1), (96, 1, 1),
-               [b64_z, b64_sp, b64_y_g, b64_nz_g, t64_m, 2, 1, t64_lat])
-        launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w1_relu2"), (t64_inter // 256, 2, 1), (256, 1, 1),
-               [b64_y_g, b64_w1, b64_s1, b64_te, b64_ts, b64_tl, b64_nt, b64_act_g, b64_nz_g, t64_inter, t64_lat, 16.0], smem=W1_SMEM)
-        launch(drv, drv.get_function(mx_mod, "nemochonk_mxfp4_grouped_w2_exp"), (t64_lat // 256, 2, 1), (256, 1, 1),
-               [b64_act_g, b64_nz_g, b64_w2, b64_s2, b64_sp, b64_te, b64_ts, b64_tl, b64_nt, b64_y_g, t64_lat, t64_inter], smem=W2_SMEM)
-        t64_err = float(np.max(np.abs(bf16_bits_to_f32_np(b64_y_g.download((t64_m, t64_lat), np.uint16)) - bf16_bits_to_f32_np(b64_y_r.download((t64_m, t64_lat), np.uint16)))))
-        t64_nt = int(b64_nt.download((1,), np.int32)[0])
-        results["mxfp4_grouped_tile64_60tok"] = {
-            "num_tiles": t64_nt,
-            "max_abs": t64_err,
-            "pass": t64_nt == 1 and t64_err <= 0.05,
-        }
-        for b in (b64_z, b64_w1, b64_s1, b64_w2, b64_s2, b64_ids, b64_act_r, b64_nz_r, b64_y_r, b64_act_g, b64_nz_g, b64_y_g, b64_sp, b64_te, b64_ts, b64_tl, b64_nt):
-            b.free()
+        check_grouped_mxfp4(60, "mxfp4_grouped_tile64_60tok")
 
         # 20. Wave 9: 3-Way Fused DSA Projections (w_qkv + w_idx_kw + LN+idx_wq_b) M=1 vs separate
-        f_k, f_qkv_n, f_ikw_n, f_iq_n = 3072, 4608, 160, 512
-        f_x = ref.bf16_round(rng.standard_normal((1, f_k)).astype(np.float32) * 0.5)
-        f_wqkv_bf = ref.bf16_round(rng.standard_normal((f_qkv_n, f_k)).astype(np.float32) * 0.04)
-        f_wikw_bf = ref.bf16_round(rng.standard_normal((f_ikw_n, f_k)).astype(np.float32) * 0.05)
-        f_ln_w = ref.bf16_round(np.ones((f_k,), np.float32) + 0.1 * rng.standard_normal((f_k,)).astype(np.float32))
-        f_ln_b = ref.bf16_round(rng.standard_normal((f_k,)).astype(np.float32) * 0.1)
-        f_wiq_bf = ref.bf16_round(rng.standard_normal((f_iq_n, f_k)).astype(np.float32) * 0.05)
-        bf_x = GpuBuf(drv, f_k * 2)
-        bf_qkv_bf, bf_qkv_i8, bf_qkv_sc = GpuBuf(drv, f_qkv_n * f_k * 2), GpuBuf(drv, f_qkv_n * f_k), GpuBuf(drv, f_qkv_n * 4)
-        bf_ikw_w = GpuBuf(drv, f_ikw_n * f_k * 2)
-        bf_lnw, bf_lnb, bf_xn = GpuBuf(drv, f_k * 2), GpuBuf(drv, f_k * 2), GpuBuf(drv, f_k * 2)
-        bf_iq_bf, bf_iq_i8, bf_iq_sc = GpuBuf(drv, f_iq_n * f_k * 2), GpuBuf(drv, f_iq_n * f_k), GpuBuf(drv, f_iq_n * 4)
-        bf_yq_r, bf_yikw_r, bf_yiq_r = GpuBuf(drv, f_qkv_n * 2), GpuBuf(drv, f_ikw_n * 2), GpuBuf(drv, f_iq_n * 2)
-        bf_yq_f, bf_yikw_f, bf_yiq_f = GpuBuf(drv, f_qkv_n * 2), GpuBuf(drv, f_ikw_n * 2), GpuBuf(drv, f_iq_n * 2)
-        bf_x.upload(f32_to_bf16_bits_np(f_x)); bf_qkv_bf.upload(f32_to_bf16_bits_np(f_wqkv_bf))
-        bf_ikw_w.upload(f32_to_bf16_bits_np(f_wikw_bf)); bf_lnw.upload(f32_to_bf16_bits_np(f_ln_w))
-        bf_lnb.upload(f32_to_bf16_bits_np(f_ln_b)); bf_iq_bf.upload(f32_to_bf16_bits_np(f_wiq_bf))
-        launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (f_qkv_n, 1, 1), (256, 1, 1),
-               [bf_qkv_bf, bf_qkv_i8, bf_qkv_sc, f_qkv_n, f_k])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (f_iq_n, 1, 1), (256, 1, 1),
-               [bf_iq_bf, bf_iq_i8, bf_iq_sc, f_iq_n, f_k])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_w8a16_gemv_bf16_m1"), (f_qkv_n // 16, 1, 1), (128, 1, 1),
-               [bf_x, bf_qkv_i8, bf_qkv_sc, bf_yq_r, f_qkv_n, f_k, 0.0])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_bf16_gemv_bf16"), (f_ikw_n // 4, 1, 1), (128, 1, 1),
-               [bf_x, bf_ikw_w, bf_yikw_r, 1, f_ikw_n, f_k])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_layernorm_bf16"), (1, 1, 1), (256, 1, 1),
-               [bf_x, bf_lnw, bf_lnb, bf_xn, 1, f_k, 1e-6, f_k])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_w8a16_gemv_bf16_m1"), (f_iq_n // 16, 1, 1), (128, 1, 1),
-               [bf_xn, bf_iq_i8, bf_iq_sc, bf_yiq_r, f_iq_n, f_k, 0.0])
-        grid_f = f_qkv_n // 16 + f_ikw_n // 4 + f_iq_n // 16
-        launch(drv, drv.get_function(ops_mod, "nemochonk_dsa_qkv_idx_fused_m1"), (grid_f, 1, 1), (128, 1, 1),
-               [bf_x, bf_qkv_i8, bf_qkv_sc, bf_ikw_w, bf_lnw, bf_lnb, bf_iq_i8, bf_iq_sc, bf_yq_f, bf_yikw_f, bf_yiq_f, f_qkv_n, f_ikw_n, f_iq_n, f_k, 1e-6])
-        err_qkv = float(np.max(np.abs(bf16_bits_to_f32_np(bf_yq_f.download((f_qkv_n,), np.uint16)) - bf16_bits_to_f32_np(bf_yq_r.download((f_qkv_n,), np.uint16)))))
-        err_ikw = float(np.max(np.abs(bf16_bits_to_f32_np(bf_yikw_f.download((f_ikw_n,), np.uint16)) - bf16_bits_to_f32_np(bf_yikw_r.download((f_ikw_n,), np.uint16)))))
-        err_iq = float(np.max(np.abs(bf16_bits_to_f32_np(bf_yiq_f.download((f_iq_n,), np.uint16)) - bf16_bits_to_f32_np(bf_yiq_r.download((f_iq_n,), np.uint16)))))
-        results["dsa_qkv_idx_fused_m1"] = {
-            "qkv_max_abs": err_qkv,
-            "ikw_max_abs": err_ikw,
-            "iq_max_abs": err_iq,
-            "pass": err_qkv == 0.0 and err_ikw == 0.0 and err_iq <= 0.015,
-        }
-        for b in (bf_x, bf_qkv_bf, bf_qkv_i8, bf_qkv_sc, bf_ikw_w, bf_lnw, bf_lnb, bf_xn, bf_iq_bf, bf_iq_i8, bf_iq_sc, bf_yq_r, bf_yikw_r, bf_yiq_r, bf_yq_f, bf_yikw_f, bf_yiq_f):
-            b.free()
+        def check_fused_projections(m: int, qkv_n: int, ikw_n: int, rows: int, qkv_scale: float) -> None:
+            """Compare the fused w_qkv, w_idx_kw and idx_q projections with the separate kernels.
+
+            A thread block of the W8A16 kernels computes `rows` rows.
+            """
+            f_iq_n, f_k = 512, 3072
+            fx = ref.bf16_round(rng.standard_normal((m, f_k)).astype(np.float32) * 0.5)
+            fwqkv = ref.bf16_round(rng.standard_normal((qkv_n, f_k)).astype(np.float32) * qkv_scale)
+            fwikw = ref.bf16_round(rng.standard_normal((ikw_n, f_k)).astype(np.float32) * 0.05)
+            flnw = ref.bf16_round(np.ones((f_k,), np.float32) + 0.1 * rng.standard_normal((f_k,)).astype(np.float32))
+            flnb = ref.bf16_round(rng.standard_normal((f_k,)).astype(np.float32) * 0.1)
+            fwiq = ref.bf16_round(rng.standard_normal((f_iq_n, f_k)).astype(np.float32) * 0.05)
+            bf_x = GpuBuf(drv, m * f_k * 2)
+            bf_qkv_bf, bf_qkv_i8, bf_qkv_sc = GpuBuf(drv, qkv_n * f_k * 2), GpuBuf(drv, qkv_n * f_k), GpuBuf(drv, qkv_n * 4)
+            bf_ikw_w = GpuBuf(drv, ikw_n * f_k * 2)
+            bf_lnw, bf_lnb, bf_xn = GpuBuf(drv, f_k * 2), GpuBuf(drv, f_k * 2), GpuBuf(drv, m * f_k * 2)
+            bf_iq_bf, bf_iq_i8, bf_iq_sc = GpuBuf(drv, f_iq_n * f_k * 2), GpuBuf(drv, f_iq_n * f_k), GpuBuf(drv, f_iq_n * 4)
+            bf_yq_r, bf_yikw_r, bf_yiq_r = GpuBuf(drv, m * qkv_n * 2), GpuBuf(drv, m * ikw_n * 2), GpuBuf(drv, m * f_iq_n * 2)
+            bf_yq_f, bf_yikw_f, bf_yiq_f = GpuBuf(drv, m * qkv_n * 2), GpuBuf(drv, m * ikw_n * 2), GpuBuf(drv, m * f_iq_n * 2)
+            bf_x.upload(f32_to_bf16_bits_np(fx)); bf_qkv_bf.upload(f32_to_bf16_bits_np(fwqkv))
+            bf_ikw_w.upload(f32_to_bf16_bits_np(fwikw)); bf_lnw.upload(f32_to_bf16_bits_np(flnw))
+            bf_lnb.upload(f32_to_bf16_bits_np(flnb)); bf_iq_bf.upload(f32_to_bf16_bits_np(fwiq))
+            launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (qkv_n, 1, 1), (256, 1, 1),
+                   [bf_qkv_bf, bf_qkv_i8, bf_qkv_sc, qkv_n, f_k])
+            launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (f_iq_n, 1, 1), (256, 1, 1),
+                   [bf_iq_bf, bf_iq_i8, bf_iq_sc, f_iq_n, f_k])
+            launch(drv, drv.get_function(ops_mod, f"nemochonk_w8a16_gemv_bf16_m{m}"), (qkv_n // rows, 1, 1), (128, 1, 1),
+                   [bf_x, bf_qkv_i8, bf_qkv_sc, bf_yq_r, qkv_n, f_k, 0.0])
+            launch(drv, drv.get_function(ops_mod, "nemochonk_bf16_gemv_bf16"), (ikw_n // 4, 1, 1), (128, 1, 1),
+                   [bf_x, bf_ikw_w, bf_yikw_r, m, ikw_n, f_k])
+            launch(drv, drv.get_function(ops_mod, "nemochonk_layernorm_bf16"), (m, 1, 1), (256, 1, 1),
+                   [bf_x, bf_lnw, bf_lnb, bf_xn, m, f_k, 1e-6, f_k])
+            launch(drv, drv.get_function(ops_mod, f"nemochonk_w8a16_gemv_bf16_m{m}"), (f_iq_n // rows, 1, 1), (128, 1, 1),
+                   [bf_xn, bf_iq_i8, bf_iq_sc, bf_yiq_r, f_iq_n, f_k, 0.0])
+            grid_f = qkv_n // rows + ikw_n // 4 + f_iq_n // rows
+            launch(drv, drv.get_function(ops_mod, f"nemochonk_dsa_qkv_idx_fused_m{m}"), (grid_f, 1, 1), (128, 1, 1),
+                   [bf_x, bf_qkv_i8, bf_qkv_sc, bf_ikw_w, bf_lnw, bf_lnb, bf_iq_i8, bf_iq_sc, bf_yq_f, bf_yikw_f, bf_yiq_f, qkv_n, ikw_n, f_iq_n, f_k, 1e-6])
+            eq = bf16_diff(bf_yq_f, bf_yq_r, (m, qkv_n))
+            eikw = bf16_diff(bf_yikw_f, bf_yikw_r, (m, ikw_n))
+            eiq = bf16_diff(bf_yiq_f, bf_yiq_r, (m, f_iq_n))
+            results[f"dsa_qkv_idx_fused_m{m}"] = {
+                "qkv_max_abs": eq,
+                "ikw_max_abs": eikw,
+                "iq_max_abs": eiq,
+                "pass": eq == 0.0 and eikw == 0.0 and eiq <= 0.015,
+            }
+            for b in (bf_x, bf_qkv_bf, bf_qkv_i8, bf_qkv_sc, bf_ikw_w, bf_lnw, bf_lnb, bf_xn, bf_iq_bf, bf_iq_i8, bf_iq_sc, bf_yq_r, bf_yikw_r, bf_yiq_r, bf_yq_f, bf_yikw_f, bf_yiq_f):
+                b.free()
+
+        check_fused_projections(1, 4608, 160, 16, 0.04)
 
         # 22. Wave 9: Fused idx_k LN + DSA FP8 KV write vs separate
         dk_k = ref.bf16_round(rng.standard_normal((1, 256)).astype(np.float32))
@@ -1239,34 +1136,40 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
             b.free()
 
         # 23. Wave 9: Fused lm_head_w8a16_argmax_m1 vs gemv + argmax_split + argmax_merge
-        lm_v, lm_k = 16384, 3072
-        lm_x = ref.bf16_round(rng.standard_normal((1, lm_k)).astype(np.float32) * 0.5)
-        lm_wbf = ref.bf16_round(rng.standard_normal((lm_v, lm_k)).astype(np.float32) * 0.05)
-        blm_x, blm_wbf, blm_wi8, blm_wsc = GpuBuf(drv, lm_k * 2), GpuBuf(drv, lm_v * lm_k * 2), GpuBuf(drv, lm_v * lm_k), GpuBuf(drv, lm_v * 4)
-        blm_log, blm_pv, blm_pi = GpuBuf(drv, lm_v * 2), GpuBuf(drv, lm_grid * 4), GpuBuf(drv, lm_grid * 4)
-        blm_o1, blm_o2, blm_bc = GpuBuf(drv, 4), GpuBuf(drv, 4), GpuBuf(drv, 4)
-        blm_x.upload(f32_to_bf16_bits_np(lm_x)); blm_wbf.upload(f32_to_bf16_bits_np(lm_wbf)); blm_bc.upload(np.zeros((1,), dtype=np.int32))
-        launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (lm_v, 1, 1), (256, 1, 1),
-               [blm_wbf, blm_wi8, blm_wsc, lm_v, lm_k])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_w8a16_gemv_bf16_m1"), (lm_v // 16, 1, 1), (128, 1, 1),
-               [blm_x, blm_wi8, blm_wsc, blm_log, lm_v, lm_k, 0.0])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_argmax_split_bf16"), (256, 1, 1), (256, 1, 1),
-               [blm_log, blm_pv, blm_pi, lm_v, 256])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_argmax_merge_f32"), (1, 1, 1), (256, 1, 1),
-               [blm_pv, blm_pi, blm_o1, 256])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_lm_head_w8a16_argmax_m1"), (lm_grid, 1, 1), (128, 1, 1),
-               [blm_x, blm_wi8, blm_wsc, blm_pv, blm_pi, blm_o2, blm_bc, lm_v, lm_k])
-        lm_id1 = int(blm_o1.download((1,), np.int32)[0])
-        lm_id2 = int(blm_o2.download((1,), np.int32)[0])
-        lm_bc_after = int(blm_bc.download((1,), np.int32)[0])
+        def lm_head_ids(m: int, rows: int) -> tuple[list[int], list[int], bool]:
+            """Greedy ids of the separate kernels and of the fused one, and whether that one reset its barrier counter."""
+            lm_v, lm_k = 16384, 3072
+            lm_x = ref.bf16_round(rng.standard_normal((m, lm_k)).astype(np.float32) * 0.5)
+            lm_wbf = ref.bf16_round(rng.standard_normal((lm_v, lm_k)).astype(np.float32) * 0.05)
+            blm_x, blm_wbf, blm_wi8, blm_wsc = GpuBuf(drv, m * lm_k * 2), GpuBuf(drv, lm_v * lm_k * 2), GpuBuf(drv, lm_v * lm_k), GpuBuf(drv, lm_v * 4)
+            blm_log = GpuBuf(drv, m * lm_v * 2)
+            blm_pv, blm_pi = GpuBuf(drv, m * lm_grid * 4), GpuBuf(drv, m * lm_grid * 4)
+            blm_o1, blm_o2, blm_bc = GpuBuf(drv, m * 4), GpuBuf(drv, m * 4), GpuBuf(drv, 4)
+            blm_x.upload(f32_to_bf16_bits_np(lm_x)); blm_wbf.upload(f32_to_bf16_bits_np(lm_wbf)); blm_bc.upload(np.zeros((1,), dtype=np.int32))
+            launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (lm_v, 1, 1), (256, 1, 1),
+                   [blm_wbf, blm_wi8, blm_wsc, lm_v, lm_k])
+            launch(drv, drv.get_function(ops_mod, f"nemochonk_w8a16_gemv_bf16_m{m}"), (lm_v // rows, 1, 1), (128, 1, 1),
+                   [blm_x, blm_wi8, blm_wsc, blm_log, lm_v, lm_k, 0.0])
+            launch(drv, drv.get_function(ops_mod, "nemochonk_argmax_split_bf16"), (256, m, 1), (256, 1, 1),
+                   [blm_log, blm_pv, blm_pi, lm_v, 256])
+            launch(drv, drv.get_function(ops_mod, "nemochonk_argmax_merge_f32"), (m, 1, 1), (256, 1, 1),
+                   [blm_pv, blm_pi, blm_o1, 256])
+            launch(drv, drv.get_function(ops_mod, f"nemochonk_lm_head_w8a16_argmax_m{m}"), (lm_grid, 1, 1), (128, 1, 1),
+                   [blm_x, blm_wi8, blm_wsc, blm_pv, blm_pi, blm_o2, blm_bc, lm_v, lm_k])
+            ids1 = blm_o1.download((m,), np.int32).tolist()
+            ids2 = blm_o2.download((m,), np.int32).tolist()
+            bc_after = int(blm_bc.download((1,), np.int32)[0])
+            for b in (blm_x, blm_wbf, blm_wi8, blm_wsc, blm_log, blm_pv, blm_pi, blm_o1, blm_o2, blm_bc):
+                b.free()
+            return ids1, ids2, bc_after == 0
+
+        (lm_id1,), (lm_id2,), lm_reset = lm_head_ids(1, 16)
         results["lm_head_w8a16_argmax_m1"] = {
             "ref_id": lm_id1,
             "fused_id": lm_id2,
-            "barrier_reset": lm_bc_after == 0,
-            "pass": lm_id1 == lm_id2 and lm_bc_after == 0,
+            "barrier_reset": lm_reset,
+            "pass": lm_id1 == lm_id2 and lm_reset,
         }
-        for b in (blm_x, blm_wbf, blm_wi8, blm_wsc, blm_log, blm_pv, blm_pi, blm_o1, blm_o2, blm_bc):
-            b.free()
 
         # 24. Wave 11: Fused w8a16_qkvg_bf16_db_m2 & _m3 vs separate GEMVs
         for m_val in (2, 3):
@@ -1288,8 +1191,8 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
                    [bx, bdbw, byd_r, m_val, dbn_t, k_t])
             launch(drv, drv.get_function(ops_mod, f"nemochonk_w8a16_qkvg_bf16_db_m{m_val}"), (qn_t // 8 + dbn_t // 4, 1, 1), (128, 1, 1),
                    [bx, bqw_i8, bqw_sc, bdbw, byq_f, byd_f, qn_t, dbn_t, k_t])
-            eq = float(np.max(np.abs(bf16_bits_to_f32_np(byq_f.download((m_val, qn_t), np.uint16)) - bf16_bits_to_f32_np(byq_r.download((m_val, qn_t), np.uint16)))))
-            ed = float(np.max(np.abs(bf16_bits_to_f32_np(byd_f.download((m_val, dbn_t), np.uint16)) - bf16_bits_to_f32_np(byd_r.download((m_val, dbn_t), np.uint16)))))
+            eq = bf16_diff(byq_f, byq_r, (m_val, qn_t))
+            ed = bf16_diff(byd_f, byd_r, (m_val, dbn_t))
             results[f"w8a16_qkvg_bf16_db_m{m_val}"] = {
                 "qkvg_max_abs": eq,
                 "db_max_abs": ed,
@@ -1342,7 +1245,7 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
         launch(drv, drv.get_function(ops_mod, "nemochonk_gdp_step_fused_multi"), (gm_h, 1, 1), (512, 1, 1),
                [bgm_qkvg, bgm_db, bgm_wq, bgm_wk, bgm_wv, bgm_sq2, bgm_sk2, bgm_sv2, bgm_alog, bgm_dt, bgm_on,
                 bgm_ssm2, bgm_o2, bgm_snq2, bgm_snk2, bgm_snv2, bgm_sns2, gm_t, gm_h, gm_qkvg_n, gm_db_n, 1e-6])
-        gm_o_err = float(np.max(np.abs(bf16_bits_to_f32_np(bgm_o2.download((gm_t, gm_o), np.uint16)) - bf16_bits_to_f32_np(bgm_o1.download((gm_t, gm_o), np.uint16)))))
+        gm_o_err = bf16_diff(bgm_o2, bgm_o1, (gm_t, gm_o))
         gm_ssm_err = float(np.max(np.abs(bgm_ssm2.download((gm_h, 64, 128), np.float32) - bgm_ssm1.download((gm_h, 64, 128), np.float32))))
         gm_sn_ssm_err = float(np.max(np.abs(bgm_sns2.download((gm_t - 1, gm_h, 64, 128), np.float32) - bgm_sns1.download((gm_t - 1, gm_h, 64, 128), np.float32))))
         gm_conv_eq = (
@@ -1368,81 +1271,17 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
 
         # 26. Wave 11: 3-way fused DSA projections M=2 & M=3 vs separate kernels
         for m_val in (2, 3):
-            f_qkv_n, f_ikw_n, f_iq_n, f_k = 1024, 132, 512, 3072
-            fx = ref.bf16_round(rng.standard_normal((m_val, f_k)).astype(np.float32) * 0.5)
-            fwqkv = ref.bf16_round(rng.standard_normal((f_qkv_n, f_k)).astype(np.float32) * 0.05)
-            fwikw = ref.bf16_round(rng.standard_normal((f_ikw_n, f_k)).astype(np.float32) * 0.05)
-            flnw = ref.bf16_round(np.ones((f_k,), np.float32) + 0.1 * rng.standard_normal((f_k,)).astype(np.float32))
-            flnb = ref.bf16_round(rng.standard_normal((f_k,)).astype(np.float32) * 0.1)
-            fwiq = ref.bf16_round(rng.standard_normal((f_iq_n, f_k)).astype(np.float32) * 0.05)
-            bf_x = GpuBuf(drv, m_val * f_k * 2)
-            bf_qkv_bf, bf_qkv_i8, bf_qkv_sc = GpuBuf(drv, f_qkv_n * f_k * 2), GpuBuf(drv, f_qkv_n * f_k), GpuBuf(drv, f_qkv_n * 4)
-            bf_ikw_w = GpuBuf(drv, f_ikw_n * f_k * 2)
-            bf_lnw, bf_lnb, bf_xn = GpuBuf(drv, f_k * 2), GpuBuf(drv, f_k * 2), GpuBuf(drv, m_val * f_k * 2)
-            bf_iq_bf, bf_iq_i8, bf_iq_sc = GpuBuf(drv, f_iq_n * f_k * 2), GpuBuf(drv, f_iq_n * f_k), GpuBuf(drv, f_iq_n * 4)
-            bf_yq_r, bf_yikw_r, bf_yiq_r = GpuBuf(drv, m_val * f_qkv_n * 2), GpuBuf(drv, m_val * f_ikw_n * 2), GpuBuf(drv, m_val * f_iq_n * 2)
-            bf_yq_f, bf_yikw_f, bf_yiq_f = GpuBuf(drv, m_val * f_qkv_n * 2), GpuBuf(drv, m_val * f_ikw_n * 2), GpuBuf(drv, m_val * f_iq_n * 2)
-            bf_x.upload(f32_to_bf16_bits_np(fx)); bf_qkv_bf.upload(f32_to_bf16_bits_np(fwqkv))
-            bf_ikw_w.upload(f32_to_bf16_bits_np(fwikw)); bf_lnw.upload(f32_to_bf16_bits_np(flnw))
-            bf_lnb.upload(f32_to_bf16_bits_np(flnb)); bf_iq_bf.upload(f32_to_bf16_bits_np(fwiq))
-            launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (f_qkv_n, 1, 1), (256, 1, 1),
-                   [bf_qkv_bf, bf_qkv_i8, bf_qkv_sc, f_qkv_n, f_k])
-            launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (f_iq_n, 1, 1), (256, 1, 1),
-                   [bf_iq_bf, bf_iq_i8, bf_iq_sc, f_iq_n, f_k])
-            launch(drv, drv.get_function(ops_mod, f"nemochonk_w8a16_gemv_bf16_m{m_val}"), (f_qkv_n // 8, 1, 1), (128, 1, 1),
-                   [bf_x, bf_qkv_i8, bf_qkv_sc, bf_yq_r, f_qkv_n, f_k, 0.0])
-            launch(drv, drv.get_function(ops_mod, "nemochonk_bf16_gemv_bf16"), (f_ikw_n // 4, 1, 1), (128, 1, 1),
-                   [bf_x, bf_ikw_w, bf_yikw_r, m_val, f_ikw_n, f_k])
-            launch(drv, drv.get_function(ops_mod, "nemochonk_layernorm_bf16"), (m_val, 1, 1), (256, 1, 1),
-                   [bf_x, bf_lnw, bf_lnb, bf_xn, m_val, f_k, 1e-6, f_k])
-            launch(drv, drv.get_function(ops_mod, f"nemochonk_w8a16_gemv_bf16_m{m_val}"), (f_iq_n // 8, 1, 1), (128, 1, 1),
-                   [bf_xn, bf_iq_i8, bf_iq_sc, bf_yiq_r, f_iq_n, f_k, 0.0])
-            grid_f = f_qkv_n // 8 + f_ikw_n // 4 + f_iq_n // 8
-            launch(drv, drv.get_function(ops_mod, f"nemochonk_dsa_qkv_idx_fused_m{m_val}"), (grid_f, 1, 1), (128, 1, 1),
-                   [bf_x, bf_qkv_i8, bf_qkv_sc, bf_ikw_w, bf_lnw, bf_lnb, bf_iq_i8, bf_iq_sc, bf_yq_f, bf_yikw_f, bf_yiq_f, f_qkv_n, f_ikw_n, f_iq_n, f_k, 1e-6])
-            eq = float(np.max(np.abs(bf16_bits_to_f32_np(bf_yq_f.download((m_val, f_qkv_n), np.uint16)) - bf16_bits_to_f32_np(bf_yq_r.download((m_val, f_qkv_n), np.uint16)))))
-            eikw = float(np.max(np.abs(bf16_bits_to_f32_np(bf_yikw_f.download((m_val, f_ikw_n), np.uint16)) - bf16_bits_to_f32_np(bf_yikw_r.download((m_val, f_ikw_n), np.uint16)))))
-            eiq = float(np.max(np.abs(bf16_bits_to_f32_np(bf_yiq_f.download((m_val, f_iq_n), np.uint16)) - bf16_bits_to_f32_np(bf_yiq_r.download((m_val, f_iq_n), np.uint16)))))
-            results[f"dsa_qkv_idx_fused_m{m_val}"] = {
-                "qkv_max_abs": eq,
-                "ikw_max_abs": eikw,
-                "iq_max_abs": eiq,
-                "pass": eq == 0.0 and eikw == 0.0 and eiq <= 0.015,
-            }
-            for b in (bf_x, bf_qkv_bf, bf_qkv_i8, bf_qkv_sc, bf_ikw_w, bf_lnw, bf_lnb, bf_xn, bf_iq_bf, bf_iq_i8, bf_iq_sc, bf_yq_r, bf_yikw_r, bf_yiq_r, bf_yq_f, bf_yikw_f, bf_yiq_f):
-                b.free()
+            check_fused_projections(m_val, 1024, 132, 8, 0.05)
 
         # 27. Wave 11: Fused lm_head_w8a16_argmax_m2 & _m3 vs gemv + argmax_split + argmax_merge
         for m_val in (2, 3):
-            lm_v, lm_k = 16384, 3072
-            lm_x = ref.bf16_round(rng.standard_normal((m_val, lm_k)).astype(np.float32) * 0.5)
-            lm_wbf = ref.bf16_round(rng.standard_normal((lm_v, lm_k)).astype(np.float32) * 0.05)
-            blm_x, blm_wbf, blm_wi8, blm_wsc = GpuBuf(drv, m_val * lm_k * 2), GpuBuf(drv, lm_v * lm_k * 2), GpuBuf(drv, lm_v * lm_k), GpuBuf(drv, lm_v * 4)
-            blm_log = GpuBuf(drv, m_val * lm_v * 2)
-            blm_pv, blm_pi = GpuBuf(drv, m_val * lm_grid * 4), GpuBuf(drv, m_val * lm_grid * 4)
-            blm_o1, blm_o2, blm_bc = GpuBuf(drv, m_val * 4), GpuBuf(drv, m_val * 4), GpuBuf(drv, 4)
-            blm_x.upload(f32_to_bf16_bits_np(lm_x)); blm_wbf.upload(f32_to_bf16_bits_np(lm_wbf)); blm_bc.upload(np.zeros((1,), dtype=np.int32))
-            launch(drv, drv.get_function(ops_mod, "nemochonk_quantize_bf16_to_w8_rowmajor"), (lm_v, 1, 1), (256, 1, 1),
-                   [blm_wbf, blm_wi8, blm_wsc, lm_v, lm_k])
-            launch(drv, drv.get_function(ops_mod, f"nemochonk_w8a16_gemv_bf16_m{m_val}"), (lm_v // 8, 1, 1), (128, 1, 1),
-                   [blm_x, blm_wi8, blm_wsc, blm_log, lm_v, lm_k, 0.0])
-            launch(drv, drv.get_function(ops_mod, "nemochonk_argmax_split_bf16"), (256, m_val, 1), (256, 1, 1),
-                   [blm_log, blm_pv, blm_pi, lm_v, 256])
-            launch(drv, drv.get_function(ops_mod, "nemochonk_argmax_merge_f32"), (m_val, 1, 1), (256, 1, 1),
-                   [blm_pv, blm_pi, blm_o1, 256])
-            launch(drv, drv.get_function(ops_mod, f"nemochonk_lm_head_w8a16_argmax_m{m_val}"), (lm_grid, 1, 1), (128, 1, 1),
-                   [blm_x, blm_wi8, blm_wsc, blm_pv, blm_pi, blm_o2, blm_bc, lm_v, lm_k])
-            ids1 = blm_o1.download((m_val,), np.int32).tolist()
-            ids2 = blm_o2.download((m_val,), np.int32).tolist()
-            bc_after = int(blm_bc.download((1,), np.int32)[0])
+            ids1, ids2, lm_reset = lm_head_ids(m_val, 8)
             results[f"lm_head_w8a16_argmax_m{m_val}"] = {
                 "ref_ids": ids1,
                 "fused_ids": ids2,
-                "barrier_reset": bc_after == 0,
-                "pass": ids1 == ids2 and bc_after == 0,
+                "barrier_reset": lm_reset,
+                "pass": ids1 == ids2 and lm_reset,
             }
-            for b in (blm_x, blm_wbf, blm_wi8, blm_wsc, blm_log, blm_pv, blm_pi, blm_o1, blm_o2, blm_bc):
-                b.free()
 
         # 28. Wave 11: Single-launch batched GDP snapshot restore across 4 layers x 3 slots
         rl_layers, rl_slots, rl_slot = 4, 3, 1
@@ -1553,49 +1392,9 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
                [bg2_x, bg2_w, bg2_s, bg2_y1, g2_n, g2_k, ctypes.c_float(0.0)])
         launch(drv, drv.get_function(ops_mod, "nemochonk_w8a16_gemv_bf16_m1_2row"), ((g2_n + 7) // 8, 1, 1), (128, 1, 1),
                [bg2_x, bg2_w, bg2_s, bg2_y2, g2_n, g2_k, ctypes.c_float(0.0)])
-        y1 = bf16_bits_to_f32_np(bg2_y1.download((g2_n,), np.uint16))
-        y2 = bf16_bits_to_f32_np(bg2_y2.download((g2_n,), np.uint16))
-        g2_diff = float(np.max(np.abs(y1 - y2)))
+        g2_diff = bf16_diff(bg2_y1, bg2_y2, (g2_n,))
         results["w8a16_gemv_bf16_m1_2row"] = {"max_abs_vs_m1": g2_diff, "pass": g2_diff == 0.0}
         for b in (bg2_x, bg2_w, bg2_s, bg2_y1, bg2_y2):
-            b.free()
-
-        # 32. Phase 2: 96-CTA 1-wave nemochonk_gdp_wy_scan_96 bit-exact parity vs 48-CTA gdp_wy_scan
-        wy_t, wy_nh = 48, 24
-        wy_nc = (wy_t + 15) // 16
-        wy_w_h = (rng.standard_normal((wy_nc, wy_nh, 48, 128)) * 0.1).astype(np.float16)
-        wy_u_h = (rng.standard_normal((wy_nc, wy_nh, 48, 64)) * 0.1).astype(np.float16)
-        wy_kt_h = (rng.standard_normal((wy_nc, wy_nh, 128, 48)) * 0.1).astype(np.float16)
-        wy_qd_h = (rng.standard_normal((wy_nc, wy_nh, 16, 128)) * 0.1).astype(np.float16)
-        wy_mq_h = (rng.standard_normal((wy_nc, wy_nh, 16, 48)) * 0.1).astype(np.float16)
-        wy_dec_h = rng.uniform(0.8, 0.99, size=(wy_nc, wy_nh)).astype(np.float32)
-        wy_st0 = (rng.standard_normal((wy_nh, 64, 128)) * 0.05).astype(np.float32)
-        bwy_w = GpuBuf(drv, wy_w_h.nbytes); bwy_w.upload(wy_w_h)
-        bwy_u = GpuBuf(drv, wy_u_h.nbytes); bwy_u.upload(wy_u_h)
-        bwy_kt = GpuBuf(drv, wy_kt_h.nbytes); bwy_kt.upload(wy_kt_h)
-        bwy_qd = GpuBuf(drv, wy_qd_h.nbytes); bwy_qd.upload(wy_qd_h)
-        bwy_mq = GpuBuf(drv, wy_mq_h.nbytes); bwy_mq.upload(wy_mq_h)
-        bwy_dec = GpuBuf(drv, wy_dec_h.nbytes); bwy_dec.upload(wy_dec_h)
-        bwy_s48 = GpuBuf(drv, wy_st0.nbytes); bwy_s48.upload(wy_st0)
-        bwy_s96 = GpuBuf(drv, wy_st0.nbytes); bwy_s96.upload(wy_st0)
-        bwy_y48 = GpuBuf(drv, wy_t * wy_nh * 64 * 2)
-        bwy_y96 = GpuBuf(drv, wy_t * wy_nh * 64 * 2)
-        launch(drv, drv.get_function(ops_mod, "nemochonk_gdp_wy_scan"), (wy_nh, 2, 1), (256, 1, 1),
-               [bwy_w, bwy_u, bwy_kt, bwy_qd, bwy_mq, bwy_dec, bwy_s48, bwy_y48, wy_t, wy_nh])
-        launch(drv, drv.get_function(ops_mod, "nemochonk_gdp_wy_scan_96"), (wy_nh, 4, 1), (128, 1, 1),
-               [bwy_w, bwy_u, bwy_kt, bwy_qd, bwy_mq, bwy_dec, bwy_s96, bwy_y96, wy_t, wy_nh])
-        y48_bits = bwy_y48.download((wy_t, wy_nh, 64), np.uint16)
-        y96_bits = bwy_y96.download((wy_t, wy_nh, 64), np.uint16)
-        s48_out = bwy_s48.download((wy_nh, 64, 128), np.float32)
-        s96_out = bwy_s96.download((wy_nh, 64, 128), np.float32)
-        wy96_y_exact = bool(np.array_equal(y48_bits, y96_bits))
-        wy96_s_diff = float(np.max(np.abs(s48_out - s96_out)))
-        results["gdp_wy_scan_96_vs_48"] = {
-            "y_bit_exact": wy96_y_exact,
-            "state_max_abs": wy96_s_diff,
-            "pass": wy96_y_exact and wy96_s_diff == 0.0,
-        }
-        for b in (bwy_w, bwy_u, bwy_kt, bwy_qd, bwy_mq, bwy_dec, bwy_s48, bwy_s96, bwy_y48, bwy_y96):
             b.free()
 
         # 33. Phase 4: Fused GDP conv1d+SiLU + Tensor-Core WY prep parity vs unfused conv1d_prefill + wy_prep
@@ -1693,8 +1492,7 @@ def run_gpu_parity(kernels_dir: Path, device: int = 0) -> dict[str, Any]:
             raise RuntimeError(f"cuFuncSetAttribute(wy_scan_cpasync_96) failed: {rc_attr}")
         launch(drv, fn_cp96, (sc_nh, 4, 1), (128, 1, 1),
                [bsc_w, bsc_u, bsc_kt, bsc_qd, bsc_mq, bsc_dc, bsc_s2, bsc_y2, sc_t, sc_nh], smem=63488)
-        sc_y_diff = float(np.max(np.abs(bf16_bits_to_f32_np(bsc_y1.download((sc_t, sc_nh, 64), np.uint16)) -
-                                        bf16_bits_to_f32_np(bsc_y2.download((sc_t, sc_nh, 64), np.uint16)))))
+        sc_y_diff = bf16_diff(bsc_y1, bsc_y2, (sc_t, sc_nh, 64))
         sc_s_diff = float(np.max(np.abs(bsc_s1.download((sc_nh, 64, 128), np.float32) -
                                         bsc_s2.download((sc_nh, 64, 128), np.float32))))
         results["gdp_wy_scan_cpasync_96"] = {

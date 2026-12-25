@@ -5,7 +5,7 @@
 //! - Target 27B hybrid dense backbone (`64L = 48 GDN + 16 Gated GQA`, `H=5120`, `I=17408`)
 //! - FP8 (`F8_E4M3` + per-row BF16 scale) attention/GDN projections & `lm_head`
 //! - NVFP4 (`U8` packed + `F8_E4M3` block-16 scale + pre-inverted `dequant_global_scale = 1/weight_global_scale`) dense MLP
-//! - Prefill via `q38_nvfp4_direct_hmma_prefill` + `q38_fp8_dequant_bf16_2d` + `cuBLASLt` `Blas` + GDN/GQA prefill
+//! - Prefill via `q38_nvfp4_dequant_bf16_2d` + `q38_fp8_dequant_bf16_2d` + `cuBLASLt` `Blas` + GDN/GQA prefill
 //! - Decode `M=1` (`k=0`) and `M=8` DFlash2 verify + zero-replay GDN snapshot rollback with static CUDA Graph capture using device `d_pos`
 //! - Optional `z-lab/Qwen3.8-27B-DFlash2` drafter quantized to W4G32 on load (`q38_quantize_bf16_to_w4g32`)
 
@@ -17,8 +17,11 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, DeviceBuffer, GraphExec, KernelArg, LaunchConfig, PinnedBuffer,
-    Stream,
+    Blas, Context, DeviceBuffer, Element, GraphExec, KernelArg, LaunchConfig,
+    PinnedBuffer, Stream,
+};
+use crate::engine_util::{
+    Completion, argmax_splits, decode_tok_s, persistent_grid_8, persistent_grid_16, ptr_or_null,
 };
 use crate::executor::marlin::MarlinNvfp4Repacker;
 use crate::executor::marlin_dense::{
@@ -26,7 +29,7 @@ use crate::executor::marlin_dense::{
 };
 use crate::executor::marlin_fast::MarlinFastBackend;
 use crate::executor::{DenseFormat, TensorBuffer};
-pub use crate::nemochonk::engine::{resolve_thinking_budget, sample_logits_f32};
+use crate::nemochonk::engine::{resolve_thinking_budget, sample_logits_f32};
 
 use super::config::{
     DFLASH2_NUM_TAPS, DFlash2Config, LayerKind, Qwen38Config, Qwen38Footprint, ShardedSafetensors,
@@ -36,25 +39,6 @@ use super::kernels::Qwen38Kernels;
 const MAX_PREFILL_CHUNK: usize = 2048;
 const BLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 const BLAS_WORKSPACE_BYTES_80G: usize = 64 * 1024 * 1024;
-
-/// Persistent 128-thread argmax/GEMV grid (`8` CTAs/SM): `592` on 74 SMs, `976` on 122 SMs, `1008` on 126 SMs.
-pub(crate) fn q38_argmax_splits(sm_count: u32) -> u32 {
-    sm_count.max(1).saturating_mul(8)
-}
-
-/// Persistent 128-thread GEMV grid cap (`8` CTAs/SM).
-pub(crate) fn q38_persistent_grid_8(blocks: usize, sm_count: u32) -> u32 {
-    (blocks as u32)
-        .min(sm_count.max(1).saturating_mul(8))
-        .max(1)
-}
-
-/// Persistent 256-thread dequant grid cap (`16` CTAs/SM = 2 full SM80 waves): `1184` on 74 SMs, `1952` on 122 SMs, `2016` on 126 SMs.
-pub(crate) fn q38_persistent_grid_16(blocks: usize, sm_count: u32) -> u32 {
-    (blocks as u32)
-        .min(sm_count.max(1).saturating_mul(16))
-        .max(1)
-}
 
 /// Dynamic Split-KV count for `q38_gqa_gated_decode` (`grid = [splits, hkv=4, 1]`, `47,872 B` SMEM).
 /// Preserves `32` (`128` CTAs) on `<= 80`-SM GPUs and selects exact `2.0` CTAs/SM on
@@ -467,7 +451,6 @@ struct Scratch<'ctx> {
 
 pub struct Qwen38Engine<'ctx> {
     pub cfg: Qwen38Config,
-    pub dflash2_cfg: Option<DFlash2Config>,
     pub footprint: Qwen38Footprint,
     pub max_context: usize,
     pub default_cuda_graphs: bool,
@@ -493,86 +476,27 @@ pub struct Qwen38Engine<'ctx> {
     dflash2: Option<DFlash2State<'ctx>>,
     scratch: Scratch<'ctx>,
     // Lazily captured static CUDA Graphs using device `d_pos` / `d_ctx_len`
-    graph_decode_m1_greedy: Option<GraphExec<'ctx>>,
-    graph_decode_m1_logits: Option<GraphExec<'ctx>>,
+    graph_decode_m1: [Option<GraphExec<'ctx>>; 2], // greedy argmax, full logits
     graph_verify_m8_greedy: Option<GraphExec<'ctx>>,
     graph_dflash2_draft_m8: Option<GraphExec<'ctx>>,
     seq_len: usize,
 }
 
 impl<'ctx> Qwen38Engine<'ctx> {
-    fn upload_u8(
+    /// Allocates a device buffer for `data` and enqueues the copy; `ty` and `tag` name it in errors.
+    fn upload<T: Element>(
         ctx: &'ctx Context,
         stream: &Stream<'ctx>,
-        data: &[u8],
+        ty: &str,
+        data: &[T],
         tag: &str,
-    ) -> Result<DeviceBuffer<'ctx, u8>, String> {
+    ) -> Result<DeviceBuffer<'ctx, T>, String> {
         let buf = ctx
-            .allocate::<u8>(data.len())
-            .map_err(|e| format!("alloc u8 {tag}: {e}"))?;
+            .allocate::<T>(data.len())
+            .map_err(|e| format!("alloc {ty} {tag}: {e}"))?;
         stream
             .copy_from_host_slice_at_async(data, &buf, 0)
-            .map_err(|e| format!("htod u8 {tag}: {e}"))?;
-        Ok(buf)
-    }
-
-    fn upload_u16(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
-        data: &[u16],
-        tag: &str,
-    ) -> Result<DeviceBuffer<'ctx, u16>, String> {
-        let buf = ctx
-            .allocate::<u16>(data.len())
-            .map_err(|e| format!("alloc bf16 {tag}: {e}"))?;
-        stream
-            .copy_from_host_slice_at_async(data, &buf, 0)
-            .map_err(|e| format!("htod bf16 {tag}: {e}"))?;
-        Ok(buf)
-    }
-
-    fn upload_u64(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
-        data: &[u64],
-        tag: &str,
-    ) -> Result<DeviceBuffer<'ctx, u64>, String> {
-        let buf = ctx
-            .allocate::<u64>(data.len())
-            .map_err(|e| format!("alloc u64 {tag}: {e}"))?;
-        stream
-            .copy_from_host_slice_at_async(data, &buf, 0)
-            .map_err(|e| format!("htod u64 {tag}: {e}"))?;
-        Ok(buf)
-    }
-
-    fn upload_i32(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
-        data: &[i32],
-        tag: &str,
-    ) -> Result<DeviceBuffer<'ctx, i32>, String> {
-        let buf = ctx
-            .allocate::<i32>(data.len())
-            .map_err(|e| format!("alloc i32 {tag}: {e}"))?;
-        stream
-            .copy_from_host_slice_at_async(data, &buf, 0)
-            .map_err(|e| format!("htod i32 {tag}: {e}"))?;
-        Ok(buf)
-    }
-
-    fn upload_f32(
-        ctx: &'ctx Context,
-        stream: &Stream<'ctx>,
-        data: &[f32],
-        tag: &str,
-    ) -> Result<DeviceBuffer<'ctx, f32>, String> {
-        let buf = ctx
-            .allocate::<f32>(data.len())
-            .map_err(|e| format!("alloc f32 {tag}: {e}"))?;
-        stream
-            .copy_from_host_slice_at_async(data, &buf, 0)
-            .map_err(|e| format!("htod f32 {tag}: {e}"))?;
+            .map_err(|e| format!("htod {ty} {tag}: {e}"))?;
         Ok(buf)
     }
 
@@ -586,29 +510,21 @@ impl<'ctx> Qwen38Engine<'ctx> {
             for (i, slot) in ids.iter_mut().take(m).enumerate() {
                 *slot = i as i32;
             }
-            sorted_vec.push(Self::upload_i32(
-                ctx,
-                stream,
-                &ids,
-                &format!("marlin_sorted_ids_m{m}"),
-            )?);
+            sorted_vec.push(Self::upload(ctx, stream, "i32", &ids, &format!("marlin_sorted_ids_m{m}"))?);
         }
         let sorted_token_ids: [DeviceBuffer<'ctx, i32>; DFLASH2_BLOCK_M] = sorted_vec
             .try_into()
             .map_err(|_| "failed to build Marlin sorted_token_ids array".to_owned())?;
-        let expert_ids = Self::upload_i32(ctx, stream, &[0, 0, 0, 0], "marlin_expert_ids")?;
-        let num_tokens_past_padded = Self::upload_i32(
+        let expert_ids = Self::upload(ctx, stream, "i32", &[0i32, 0, 0, 0], "marlin_expert_ids")?;
+        let num_tokens_past_padded = Self::upload(
             ctx,
             stream,
+            "i32",
             &[DFLASH2_BLOCK_M as i32],
             "marlin_num_tokens_past_padded",
         )?;
-        let topk_weights = Self::upload_f32(
-            ctx,
-            stream,
-            &[1.0f32; DFLASH2_BLOCK_M],
-            "marlin_topk_weights",
-        )?;
+        let topk_weights =
+            Self::upload(ctx, stream, "f32", &[1.0f32; DFLASH2_BLOCK_M], "marlin_topk_weights")?;
         Ok(MarlinDenseRouting {
             sorted_token_ids,
             expert_ids,
@@ -617,37 +533,44 @@ impl<'ctx> Qwen38Engine<'ctx> {
         })
     }
 
+    /// Enqueues the FP8 -> BF16 dequant of the whole matrix (1D persistent, 8 weights/thread).
+    fn launch_fp8_dequant(
+        kernels: &Qwen38Kernels<'ctx>,
+        stream: &Stream<'ctx>,
+        sm_count: u32,
+        lin: &Fp8Linear<'ctx>,
+        dst: &DeviceBuffer<'ctx, u16>,
+    ) -> crate::cuda::Result<()> {
+        let ctas = persistent_grid_16((lin.n * (lin.k / 8)).div_ceil(256), sm_count);
+        stream.launch(
+            &kernels.fp8_dequant_bf16_2d,
+            LaunchConfig::new([ctas, 1, 1], [256, 1, 1], 0),
+            &[
+                lin.weight.as_arg(),
+                lin.scale.as_arg(),
+                dst.as_arg(),
+                KernelArg::from(lin.n as i32),
+                KernelArg::from(lin.k as i32),
+            ],
+        )
+    }
+
     fn repack_fp8_to_marlin_u8(
         ctx: &'ctx Context,
         kernels: &Qwen38Kernels<'ctx>,
         stream: &Stream<'ctx>,
         dense: &MarlinDenseBackend<'ctx>,
-        weight: &DeviceBuffer<'ctx, u8>,
-        scale: &DeviceBuffer<'ctx, u16>,
-        n: usize,
-        k: usize,
+        lin: &Fp8Linear<'ctx>,
         tag: &str,
     ) -> Result<MarlinU8Linear<'ctx>, String> {
         let tmp_bf16 = ctx
-            .allocate::<u16>(n * k)
+            .allocate::<u16>(lin.n * lin.k)
             .map_err(|e| format!("alloc marlin_u8 dequant tmp {tag}: {e}"))?;
-        let deq_ctas = q38_persistent_grid_16((n * (k / 8)).div_ceil(256), ctx.sm_count());
-        stream
-            .launch(
-                &kernels.fp8_dequant_bf16_2d,
-                LaunchConfig::new([deq_ctas, 1, 1], [256, 1, 1], 0),
-                &[
-                    weight.as_arg(),
-                    scale.as_arg(),
-                    tmp_bf16.as_arg(),
-                    KernelArg::from(n as i32),
-                    KernelArg::from(k as i32),
-                ],
-            )
+        Self::launch_fp8_dequant(kernels, stream, ctx.sm_count(), lin, &tmp_bf16)
             .map_err(|e| format!("q38_fp8_dequant_bf16_2d for marlin_u8 {tag}: {e}"))?;
         let mut staging: HashMap<String, TensorBuffer<'ctx>> = HashMap::new();
         dense
-            .quantize_and_repack_bf16_tensor(stream, &mut staging, &tmp_bf16, "w", "s", n, k)
+            .quantize_and_repack_bf16_tensor(stream, &mut staging, &tmp_bf16, "w", "s", lin.n, lin.k)
             .map_err(|e| format!("marlin_dense repack {tag}: {e}"))?;
         let m_weight = match staging.remove(&format!("w{REPACKED_SUFFIX}")) {
             Some(TensorBuffer::U8(buf)) => buf,
@@ -694,31 +617,21 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 s_bf16.len()
             ));
         }
-        let weight = Self::upload_u8(ctx, stream, &w_bytes, &w_name)?;
-        let scale = Self::upload_u16(ctx, stream, &s_bf16, &s_name)?;
-        let marlin_u8 = match marlin_dense {
-            Some(dense) if expected_n.is_multiple_of(128) && expected_k.is_multiple_of(128) => {
-                Some(Self::repack_fp8_to_marlin_u8(
-                    ctx,
-                    kernels,
-                    stream,
-                    dense,
-                    &weight,
-                    &scale,
-                    expected_n,
-                    expected_k,
-                    base,
-                )?)
-            }
-            _ => None,
-        };
-        Ok(Fp8Linear {
-            weight,
-            scale,
-            marlin_u8,
+        let mut lin = Fp8Linear {
+            weight: Self::upload(ctx, stream, "u8", &w_bytes, &w_name)?,
+            scale: Self::upload(ctx, stream, "bf16", &s_bf16, &s_name)?,
+            marlin_u8: None,
             n: expected_n,
             k: expected_k,
-        })
+        };
+        if let Some(dense) = marlin_dense
+            && expected_n.is_multiple_of(128)
+            && expected_k.is_multiple_of(128)
+        {
+            lin.marlin_u8 =
+                Some(Self::repack_fp8_to_marlin_u8(ctx, kernels, stream, dense, &lin, base)?);
+        }
+        Ok(lin)
     }
 
     fn load_nvfp4_linear(
@@ -749,8 +662,8 @@ impl<'ctx> Qwen38Engine<'ctx> {
         }
         let raw_gs = reader.read_f32_scalar(&gs_name)?;
         let dequant_global_scale = nvfp4_dequant_global_scale(is_global_scale, raw_gs)?;
-        let weight_packed = Self::upload_u8(ctx, stream, &w_bytes, &w_name)?;
-        let weight_scale = Self::upload_u8(ctx, stream, &s_bytes, &s_name)?;
+        let weight_packed = Self::upload(ctx, stream, "u8", &w_bytes, &w_name)?;
+        let weight_scale = Self::upload(ctx, stream, "u8", &s_bytes, &s_name)?;
         Ok(Nvfp4Linear {
             weight_packed,
             weight_scale,
@@ -798,6 +711,24 @@ impl<'ctx> Qwen38Engine<'ctx> {
         })
     }
 
+    fn upload_bf16_matrix(
+        ctx: &'ctx Context,
+        stream: &Stream<'ctx>,
+        reader: &ShardedSafetensors,
+        name: &str,
+        expected_n: usize,
+        expected_k: usize,
+    ) -> Result<DeviceBuffer<'ctx, u16>, String> {
+        let (_, bf16) = reader.read_bf16_flex(name)?;
+        if bf16.len() != expected_n * expected_k {
+            return Err(format!(
+                "DFlash2 BF16 tensor {name} elems {} != {expected_n}*{expected_k}",
+                bf16.len()
+            ));
+        }
+        Self::upload(ctx, stream, "bf16", &bf16, name)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load_bf16_as_dflash2_linear(
         ctx: &'ctx Context,
@@ -809,20 +740,13 @@ impl<'ctx> Qwen38Engine<'ctx> {
         expected_n: usize,
         expected_k: usize,
     ) -> Result<DFlash2Linear<'ctx>, String> {
-        let (_, bf16) = reader.read_bf16_flex(name)?;
-        if bf16.len() != expected_n * expected_k {
-            return Err(format!(
-                "DFlash2 BF16 tensor {name} elems {} != {expected_n}*{expected_k}",
-                bf16.len()
-            ));
-        }
-        let tmp = Self::upload_u16(ctx, stream, &bf16, name)?;
+        let tmp = Self::upload_bf16_matrix(ctx, stream, reader, name, expected_n, expected_k)?;
         if let Some(dense) = marlin_u4
             && expected_n.is_multiple_of(128)
             && expected_k.is_multiple_of(128)
         {
             let (weight, scales) = dense
-                .quantize_u4(stream, &tmp, None, expected_n, expected_k)
+                .quantize_u4(stream, &tmp, expected_n, expected_k)
                 .map_err(|e| format!("marlin_dense quantize_u4 {name}: {e}"))?;
             return Ok(DFlash2Linear::MarlinU4(MarlinU4Linear {
                 weight,
@@ -840,26 +764,6 @@ impl<'ctx> Qwen38Engine<'ctx> {
             expected_k,
             name,
         )?))
-    }
-
-    fn load_bf16_as_w4g32(
-        ctx: &'ctx Context,
-        kernels: &Qwen38Kernels<'ctx>,
-        stream: &Stream<'ctx>,
-        reader: &ShardedSafetensors,
-        name: &str,
-        expected_n: usize,
-        expected_k: usize,
-    ) -> Result<W4g32Linear<'ctx>, String> {
-        let (_, bf16) = reader.read_bf16_flex(name)?;
-        if bf16.len() != expected_n * expected_k {
-            return Err(format!(
-                "DFlash2 BF16 tensor {name} elems {} != {expected_n}*{expected_k}",
-                bf16.len()
-            ));
-        }
-        let tmp = Self::upload_u16(ctx, stream, &bf16, name)?;
-        Self::quantize_bf16_buf_to_w4g32(ctx, kernels, stream, &tmp, expected_n, expected_k, name)
     }
 
     /// Loads `unsloth/Qwen3.8-27B-NVFP4` and optional `z-lab/Qwen3.8-27B-DFlash2` onto one SM80 GPU.
@@ -911,9 +815,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
                     caps.sk4_decode,
                     false,
                     false,
-                    false,
                     0,
-                    None,
                     load_w4,
                 )
                 .map_err(|e| format!("load marlin_dense {}: {e}", dir.display()))?;
@@ -962,14 +864,14 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 embed_bf16.len()
             ));
         }
-        let embed_tokens = Self::upload_u16(ctx, &stream, &embed_bf16, &embed_name)?;
+        let embed_tokens = Self::upload(ctx, &stream, "bf16", &embed_bf16, &embed_name)?;
 
         let norm_name = format!("{pfx}.norm.weight");
         let (_, norm_bf16) = reader.read_bf16_flex(&norm_name)?;
         if norm_bf16.len() != h {
             return Err(format!("{norm_name} len {} != {h}", norm_bf16.len()));
         }
-        let final_norm = Self::upload_u16(ctx, &stream, &norm_bf16, &norm_name)?;
+        let final_norm = Self::upload(ctx, &stream, "bf16", &norm_bf16, &norm_name)?;
 
         let lm_head = Self::load_fp8_linear(ctx, &kernels, &stream, &reader, None, "lm_head", v, h)?;
 
@@ -987,48 +889,24 @@ impl<'ctx> Qwen38Engine<'ctx> {
         let gqa_kv_d = cfg.gqa_kv_dim();
         let has_dflash2 = dflash2_cfg.is_some();
 
+        let fp8 = |base: String, n: usize, k: usize| {
+            Self::load_fp8_linear(ctx, &kernels, &stream, &reader, marlin_dense.as_ref(), &base, n, k)
+        };
         for (i, &kind) in cfg.layer_types.iter().enumerate() {
             let lp = format!("{pfx}.layers.{i}");
             let (_, in_ln) = reader.read_bf16_flex(&format!("{lp}.input_layernorm.weight"))?;
             let (_, post_ln) =
                 reader.read_bf16_flex(&format!("{lp}.post_attention_layernorm.weight"))?;
-            let input_layernorm = Self::upload_u16(ctx, &stream, &in_ln, &format!("{lp}.in_ln"))?;
+            let input_layernorm = Self::upload(ctx, &stream, "bf16", &in_ln, &format!("{lp}.in_ln"))?;
             let post_attention_layernorm =
-                Self::upload_u16(ctx, &stream, &post_ln, &format!("{lp}.post_ln"))?;
+                Self::upload(ctx, &stream, "bf16", &post_ln, &format!("{lp}.post_ln"))?;
 
             let (mixer, gdn_idx, gqa_idx) = match kind {
                 LayerKind::LinearAttention => {
                     let la = format!("{lp}.linear_attn");
-                    let in_proj_qkv = Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{la}.in_proj_qkv"),
-                        qkv_d,
-                        h,
-                    )?;
-                    let in_proj_z = Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{la}.in_proj_z"),
-                        val_d,
-                        h,
-                    )?;
-                    let out_proj = Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{la}.out_proj"),
-                        h,
-                        val_d,
-                    )?;
+                    let in_proj_qkv = fp8(format!("{la}.in_proj_qkv"), qkv_d, h)?;
+                    let in_proj_z = fp8(format!("{la}.in_proj_z"), val_d, h)?;
+                    let out_proj = fp8(format!("{la}.out_proj"), h, val_d)?;
                     let (_, a_w) = reader.read_bf16_flex(&format!("{la}.in_proj_a.weight"))?;
                     let (_, b_w) = reader.read_bf16_flex(&format!("{la}.in_proj_b.weight"))?;
                     let mut ab_w = Vec::with_capacity(a_w.len() + b_w.len());
@@ -1044,11 +922,11 @@ impl<'ctx> Qwen38Engine<'ctx> {
                         in_proj_qkv,
                         in_proj_z,
                         out_proj,
-                        in_proj_ab: Self::upload_u16(ctx, &stream, &ab_w, &format!("{la}.ab"))?,
-                        conv1d: Self::upload_u16(ctx, &stream, &c_w, &format!("{la}.conv1d"))?,
-                        norm: Self::upload_u16(ctx, &stream, &n_w, &format!("{la}.norm"))?,
-                        a_log: Self::upload_u16(ctx, &stream, &a_log_w, &format!("{la}.A_log"))?,
-                        dt_bias: Self::upload_u16(ctx, &stream, &dt_bias_w, &format!("{la}.dt_bias"))?,
+                        in_proj_ab: Self::upload(ctx, &stream, "bf16", &ab_w, &format!("{la}.ab"))?,
+                        conv1d: Self::upload(ctx, &stream, "bf16", &c_w, &format!("{la}.conv1d"))?,
+                        norm: Self::upload(ctx, &stream, "bf16", &n_w, &format!("{la}.norm"))?,
+                        a_log: Self::upload(ctx, &stream, "bf16", &a_log_w, &format!("{la}.A_log"))?,
+                        dt_bias: Self::upload(ctx, &stream, "bf16", &dt_bias_w, &format!("{la}.dt_bias"))?,
                     };
 
                     let conv_elems = qkv_d * (conv_k - 1);
@@ -1081,46 +959,10 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 }
                 LayerKind::FullAttention => {
                     let sa = format!("{lp}.self_attn");
-                    let q_proj = Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{sa}.q_proj"),
-                        gqa_q_out,
-                        h,
-                    )?;
-                    let k_proj = Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{sa}.k_proj"),
-                        gqa_kv_d,
-                        h,
-                    )?;
-                    let v_proj = Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{sa}.v_proj"),
-                        gqa_kv_d,
-                        h,
-                    )?;
-                    let o_proj = Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{sa}.o_proj"),
-                        h,
-                        gqa_q_d,
-                    )?;
+                    let q_proj = fp8(format!("{sa}.q_proj"), gqa_q_out, h)?;
+                    let k_proj = fp8(format!("{sa}.k_proj"), gqa_kv_d, h)?;
+                    let v_proj = fp8(format!("{sa}.v_proj"), gqa_kv_d, h)?;
+                    let o_proj = fp8(format!("{sa}.o_proj"), h, gqa_q_d)?;
                     let (_, qn) = reader.read_bf16_flex(&format!("{sa}.q_norm.weight"))?;
                     let (_, kn) = reader.read_bf16_flex(&format!("{sa}.k_norm.weight"))?;
 
@@ -1129,8 +971,8 @@ impl<'ctx> Qwen38Engine<'ctx> {
                         k_proj,
                         v_proj,
                         o_proj,
-                        q_norm: Self::upload_u16(ctx, &stream, &qn, &format!("{sa}.q_norm"))?,
-                        k_norm: Self::upload_u16(ctx, &stream, &kn, &format!("{sa}.k_norm"))?,
+                        q_norm: Self::upload(ctx, &stream, "bf16", &qn, &format!("{sa}.q_norm"))?,
+                        k_norm: Self::upload(ctx, &stream, "bf16", &kn, &format!("{sa}.k_norm"))?,
                     };
 
                     let kv_elems = ecfg.max_context * gqa_kv_d;
@@ -1160,6 +1002,23 @@ impl<'ctx> Qwen38Engine<'ctx> {
                     (Some(repacker), Some(fast))
                         if inter.is_multiple_of(64) && h.is_multiple_of(64) =>
                     {
+                        let repack = |what: &str, lin: &Nvfp4Linear<'ctx>, n: usize, k: usize| {
+                            let (weight, scales, global_scale) = repacker
+                                .repack_single(
+                                    &stream,
+                                    &lin.weight_packed,
+                                    &lin.weight_scale,
+                                    lin.dequant_global_scale,
+                                    n,
+                                    k,
+                                )
+                                .map_err(|e| format!("marlin nvfp4 repack {what} L{i}: {e}"))?;
+                            Ok::<_, String>(MarlinNvfp4Matrix {
+                                weight,
+                                scales,
+                                global_scale,
+                            })
+                        };
                         let can_fuse = fast.has_interleaved_repack_kernels()
                             && fast.has_swiglu_kernels()
                             && (repacker.has_dual_w13_global_scale()
@@ -1188,56 +1047,14 @@ impl<'ctx> Qwen38Engine<'ctx> {
                                 global_scale,
                             })
                         } else {
-                            let (gw, gs, ggs) = repacker
-                                .repack_single(
-                                    &stream,
-                                    &gate_proj.weight_packed,
-                                    &gate_proj.weight_scale,
-                                    gate_proj.dequant_global_scale,
-                                    inter,
-                                    h,
-                                )
-                                .map_err(|e| format!("marlin nvfp4 repack gate L{i}: {e}"))?;
-                            let (uw, us, ugs) = repacker
-                                .repack_single(
-                                    &stream,
-                                    &up_proj.weight_packed,
-                                    &up_proj.weight_scale,
-                                    up_proj.dequant_global_scale,
-                                    inter,
-                                    h,
-                                )
-                                .map_err(|e| format!("marlin nvfp4 repack up L{i}: {e}"))?;
                             MarlinNvfp4GateUp::Separate {
-                                gate: MarlinNvfp4Matrix {
-                                    weight: gw,
-                                    scales: gs,
-                                    global_scale: ggs,
-                                },
-                                up: MarlinNvfp4Matrix {
-                                    weight: uw,
-                                    scales: us,
-                                    global_scale: ugs,
-                                },
+                                gate: repack("gate", &gate_proj, inter, h)?,
+                                up: repack("up", &up_proj, inter, h)?,
                             }
                         };
-                        let (dw, ds, dgs) = repacker
-                            .repack_single(
-                                &stream,
-                                &down_proj.weight_packed,
-                                &down_proj.weight_scale,
-                                down_proj.dequant_global_scale,
-                                h,
-                                inter,
-                            )
-                            .map_err(|e| format!("marlin nvfp4 repack down L{i}: {e}"))?;
                         Some(MarlinNvfp4Mlp {
                             gate_up,
-                            down: MarlinNvfp4Matrix {
-                                weight: dw,
-                                scales: ds,
-                                global_scale: dgs,
-                            },
+                            down: repack("down", &down_proj, h, inter)?,
                         })
                     }
                     _ => None,
@@ -1251,36 +1068,9 @@ impl<'ctx> Qwen38Engine<'ctx> {
             } else {
                 // Unsloth Dynamic V3.0 retains sensitive late-layer MLPs (e.g., layers 56..63) in per-row FP8.
                 MlpWeights::Fp8 {
-                    gate_proj: Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{mp}.gate_proj"),
-                        inter,
-                        h,
-                    )?,
-                    up_proj: Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{mp}.up_proj"),
-                        inter,
-                        h,
-                    )?,
-                    down_proj: Self::load_fp8_linear(
-                        ctx,
-                        &kernels,
-                        &stream,
-                        &reader,
-                        marlin_dense.as_ref(),
-                        &format!("{mp}.down_proj"),
-                        h,
-                        inter,
-                    )?,
+                    gate_proj: fp8(format!("{mp}.gate_proj"), inter, h)?,
+                    up_proj: fp8(format!("{mp}.up_proj"), inter, h)?,
+                    down_proj: fp8(format!("{mp}.down_proj"), h, inter)?,
                 }
             };
 
@@ -1307,10 +1097,10 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 ssm_ptrs.push(st.ssm_state.raw_address());
             }
             Some(GdnSnapPtrTables {
-                snap_conv_ptrs: Self::upload_u64(ctx, &stream, &snap_conv_ptrs, "snap_conv_ptrs")?,
-                conv_ptrs: Self::upload_u64(ctx, &stream, &conv_ptrs, "conv_ptrs")?,
-                snap_ssm_ptrs: Self::upload_u64(ctx, &stream, &snap_ssm_ptrs, "snap_ssm_ptrs")?,
-                ssm_ptrs: Self::upload_u64(ctx, &stream, &ssm_ptrs, "ssm_ptrs")?,
+                snap_conv_ptrs: Self::upload(ctx, &stream, "u64", &snap_conv_ptrs, "snap_conv_ptrs")?,
+                conv_ptrs: Self::upload(ctx, &stream, "u64", &conv_ptrs, "conv_ptrs")?,
+                snap_ssm_ptrs: Self::upload(ctx, &stream, "u64", &snap_ssm_ptrs, "snap_ssm_ptrs")?,
+                ssm_ptrs: Self::upload(ctx, &stream, "u64", &ssm_ptrs, "ssm_ptrs")?,
             })
         } else {
             None
@@ -1319,7 +1109,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
         // 3. Allocate runtime scratch buffers
         let sm_count = ctx.sm_count();
         let num_gqa_splits = q38_gqa_decode_splits(sm_count, cfg.num_key_value_heads as u32);
-        let num_argmax_splits = q38_argmax_splits(sm_count);
+        let num_argmax_splits = argmax_splits(sm_count);
         let (_, total_vram_b) = ctx.memory_info().map_err(|e| e.to_string())?;
         let blas_ws_bytes = if total_vram_b >= 72usize * 1024 * 1024 * 1024 {
             BLAS_WORKSPACE_BYTES_80G
@@ -1421,7 +1211,6 @@ impl<'ctx> Qwen38Engine<'ctx> {
 
         Ok(Self {
             cfg,
-            dflash2_cfg,
             footprint,
             max_context: ecfg.max_context,
             default_cuda_graphs: ecfg.use_cuda_graphs,
@@ -1446,8 +1235,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
             gqa_states,
             dflash2,
             scratch,
-            graph_decode_m1_greedy: None,
-            graph_decode_m1_logits: None,
+            graph_decode_m1: [None, None],
             graph_verify_m8_greedy: None,
             graph_dflash2_draft_m8: None,
             seq_len: 0,
@@ -1471,38 +1259,26 @@ impl<'ctx> Qwen38Engine<'ctx> {
         let coef_d = df_cfg.conv_coef_dim();
 
         let fc_name = reader.resolve_first(&["fc.weight".to_owned(), "model.fc.weight".to_owned()])?;
-        let fc = Self::load_bf16_as_dflash2_linear(
-            ctx,
-            kernels,
-            stream,
-            &reader,
-            marlin_u4,
-            &fc_name,
-            h,
-            DFLASH2_NUM_TAPS * h,
-        )?;
+        let linear = |name: &str, n: usize, k: usize| {
+            Self::load_bf16_as_dflash2_linear(ctx, kernels, stream, &reader, marlin_u4, name, n, k)
+        };
+        let fc = linear(&fc_name, h, DFLASH2_NUM_TAPS * h)?;
         let hnorm_name = reader.resolve_first(&[
             "hidden_norm.weight".to_owned(),
             "model.hidden_norm.weight".to_owned(),
         ])?;
         let (_, hn) = reader.read_bf16_flex(&hnorm_name)?;
-        let hidden_norm = Self::upload_u16(ctx, stream, &hn, &hnorm_name)?;
+        let hidden_norm = Self::upload(ctx, stream, "bf16", &hn, &hnorm_name)?;
 
         let norm_name = reader.resolve_first(&["norm.weight".to_owned(), "model.norm.weight".to_owned()])?;
         let (_, nw) = reader.read_bf16_flex(&norm_name)?;
-        let norm = Self::upload_u16(ctx, stream, &nw, &norm_name)?;
+        let norm = Self::upload(ctx, stream, "bf16", &nw, &norm_name)?;
 
         // Build W4G32 draft lm_head (either from dflash2 checkpoint if present, or dequant+quantize target FP8 lm_head!)
         let draft_lm_head = if reader.contains("lm_head.weight") {
-            Self::load_bf16_as_w4g32(
-                ctx,
-                kernels,
-                stream,
-                &reader,
-                "lm_head.weight",
-                target_lm_head.n,
-                h,
-            )?
+            let (name, v) = ("lm_head.weight", target_lm_head.n);
+            let tmp = Self::upload_bf16_matrix(ctx, stream, &reader, name, v, h)?;
+            Self::quantize_bf16_buf_to_w4g32(ctx, kernels, stream, &tmp, v, h, name)?
         } else {
             // Chunked FP8 -> BF16 -> W4G32 conversion of target lm_head (uses only 16K-row temp BF16 buffer = 160 MiB!)
             let v = target_lm_head.n;
@@ -1577,11 +1353,9 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 }
                 let (_, bk) = reader.read_bf16_flex(&bk_name)?;
                 let kp_name = format!("{lp}.{sub}.kernel_projection.weight");
-                let kernel_proj = Self::load_bf16_as_dflash2_linear(
-                    ctx, kernels, stream, &reader, marlin_u4, &kp_name, coef_d, h,
-                )?;
+                let kernel_proj = linear(&kp_name, coef_d, h)?;
                 Ok(Some(DFlash2ConvWeights {
-                    base_kernel: Self::upload_u16(ctx, stream, &bk, &bk_name)?,
+                    base_kernel: Self::upload(ctx, stream, "bf16", &bk, &bk_name)?,
                     kernel_proj,
                 }))
             };
@@ -1590,29 +1364,29 @@ impl<'ctx> Qwen38Engine<'ctx> {
             let mlp_conv = load_opt_conv("mlp_conv")?;
 
             let sa = format!("{lp}.self_attn");
-            let q_proj = Self::load_bf16_as_dflash2_linear(ctx, kernels, stream, &reader, marlin_u4, &format!("{sa}.q_proj.weight"), q_d, h)?;
-            let k_proj = Self::load_bf16_as_dflash2_linear(ctx, kernels, stream, &reader, marlin_u4, &format!("{sa}.k_proj.weight"), kv_d, h)?;
-            let v_proj = Self::load_bf16_as_dflash2_linear(ctx, kernels, stream, &reader, marlin_u4, &format!("{sa}.v_proj.weight"), kv_d, h)?;
-            let o_proj = Self::load_bf16_as_dflash2_linear(ctx, kernels, stream, &reader, marlin_u4, &format!("{sa}.o_proj.weight"), h, q_d)?;
+            let q_proj = linear(&format!("{sa}.q_proj.weight"), q_d, h)?;
+            let k_proj = linear(&format!("{sa}.k_proj.weight"), kv_d, h)?;
+            let v_proj = linear(&format!("{sa}.v_proj.weight"), kv_d, h)?;
+            let o_proj = linear(&format!("{sa}.o_proj.weight"), h, q_d)?;
             let (_, qn) = reader.read_bf16_flex(&format!("{sa}.q_norm.weight"))?;
             let (_, kn) = reader.read_bf16_flex(&format!("{sa}.k_norm.weight"))?;
 
             let mp = format!("{lp}.mlp");
-            let gate_proj = Self::load_bf16_as_dflash2_linear(ctx, kernels, stream, &reader, marlin_u4, &format!("{mp}.gate_proj.weight"), inter, h)?;
-            let up_proj = Self::load_bf16_as_dflash2_linear(ctx, kernels, stream, &reader, marlin_u4, &format!("{mp}.up_proj.weight"), inter, h)?;
-            let down_proj = Self::load_bf16_as_dflash2_linear(ctx, kernels, stream, &reader, marlin_u4, &format!("{mp}.down_proj.weight"), h, inter)?;
+            let gate_proj = linear(&format!("{mp}.gate_proj.weight"), inter, h)?;
+            let up_proj = linear(&format!("{mp}.up_proj.weight"), inter, h)?;
+            let down_proj = linear(&format!("{mp}.down_proj.weight"), h, inter)?;
 
             layers.push(DFlash2LayerWeights {
-                input_layernorm: Self::upload_u16(ctx, stream, &in_ln, &format!("{lp}.in_ln"))?,
-                post_attention_layernorm: Self::upload_u16(ctx, stream, &post_ln, &format!("{lp}.post_ln"))?,
+                input_layernorm: Self::upload(ctx, stream, "bf16", &in_ln, &format!("{lp}.in_ln"))?,
+                post_attention_layernorm: Self::upload(ctx, stream, "bf16", &post_ln, &format!("{lp}.post_ln"))?,
                 attn_conv,
                 mlp_conv,
                 q_proj,
                 k_proj,
                 v_proj,
                 o_proj,
-                q_norm: Self::upload_u16(ctx, stream, &qn, &format!("{sa}.q_norm"))?,
-                k_norm: Self::upload_u16(ctx, stream, &kn, &format!("{sa}.k_norm"))?,
+                q_norm: Self::upload(ctx, stream, "bf16", &qn, &format!("{sa}.q_norm"))?,
+                k_norm: Self::upload(ctx, stream, "bf16", &kn, &format!("{sa}.k_norm"))?,
                 gate_proj,
                 up_proj,
                 down_proj,
@@ -1724,9 +1498,6 @@ impl<'ctx> Qwen38Engine<'ctx> {
         n: usize,
         k: usize,
     ) -> Result<(), String> {
-        let (c_tmp_buf, locks_buf) = dense
-            .workspace_buffers(false)
-            .map_err(|e| format!("marlin_dense workspace: {e}"))?;
         let prob_m = m as u32;
         let prob_n = n as u32;
         let prob_k = k as u32;
@@ -1734,8 +1505,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
             DenseFormat::W8a16 => dense.split(prob_m, prob_n),
             DenseFormat::W4a16 => dense.split_u4(prob_m, prob_n),
         };
-        for (row_offset, rows) in blocks {
-            let row_offset = row_offset as usize;
+        for (first_row, rows) in blocks {
             let selected = match format {
                 DenseFormat::W8a16 => dense
                     .select_for_qwen38_dense(rows, prob_n, prob_k, marlin_dense_mode())
@@ -1744,33 +1514,20 @@ impl<'ctx> Qwen38Engine<'ctx> {
                     .select_u4(rows, prob_n, prob_k)
                     .map_err(|e| format!("marlin_dense select W4: {e}"))?,
             };
-            let arguments = [
-                x.as_arg_at(row_offset * k).map_err(|e| e.to_string())?,
-                weight.as_arg(),
-                y.as_arg_at(row_offset * n).map_err(|e| e.to_string())?,
-                c_tmp_buf.as_arg(),
-                weight.as_arg(),
-                c_tmp_buf.as_arg(),
-                scales.as_arg(),
-                c_tmp_buf.as_arg(),
-                weight.as_arg(),
-                KernelArg::from(rows as i32),
-                KernelArg::from(prob_n as i32),
-                KernelArg::from(prob_k as i32),
-                KernelArg::from(prob_k as i32),
-                locks_buf.as_arg(),
-                KernelArg::from(0i32),
-                KernelArg::from(0i32),
-                KernelArg::from(1i32),
-                KernelArg::from(selected.shared_memory as i32),
-            ];
-            let config = LaunchConfig::new(
-                [selected.grid, 1, 1],
-                [selected.spec.num_warps * 32, 1, 1],
-                selected.shared_memory,
-            );
-            self.stream
-                .launch(selected.function, config, &arguments)
+            dense
+                .launch_block(
+                    &self.stream,
+                    &selected,
+                    x,
+                    0,
+                    weight.as_arg(),
+                    scales.as_arg(),
+                    y,
+                    first_row,
+                    rows,
+                    prob_n,
+                    prob_k,
+                )
                 .map_err(|e| format!("marlin_dense {}: {e}", selected.spec.name))?;
         }
         Ok(())
@@ -1794,11 +1551,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
             .select_for_dense(m as u32, prob_n as u32, prob_k as u32, fuse_swiglu)
             .map_err(|e| format!("marlin_moe_fast select_for_dense: {e}"))?;
         // For fused uncapped SwiGLU, `a_scales` MUST be null (non-null signals softcap floats).
-        let a_scales_arg: KernelArg<'ctx, '_> = if fuse_swiglu {
-            KernelArg::from(0u64)
-        } else {
-            mat.global_scale.as_arg()
-        };
+        let a_scales_arg = ptr_or_null((!fuse_swiglu).then_some(&mat.global_scale));
         let arguments = [
             x.as_arg(),
             mat.weight.as_arg(),
@@ -1858,7 +1611,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 );
             }
             let gx = if m == 1 {
-                q38_persistent_grid_8(lin.n.div_ceil(8), self.sm_count)
+                persistent_grid_8(lin.n.div_ceil(8), self.sm_count)
             } else {
                 lin.n.div_ceil(16) as u32
             };
@@ -1883,24 +1636,8 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 )
                 .map_err(|e| format!("q38_fp8_gemv_bf16: {e}"))
         } else {
-            // Prefill: 1D persistent 8-weight/thread FP8 -> BF16 dequant then cuBLASLt Tensor Core GEMM!
-            let deq_ctas = q38_persistent_grid_16((lin.n * (lin.k / 8)).div_ceil(256), self.sm_count);
-            self.stream
-                .launch(
-                    &self.kernels.fp8_dequant_bf16_2d,
-                    LaunchConfig::new(
-                        [deq_ctas, 1, 1],
-                        [256, 1, 1],
-                        0,
-                    ),
-                    &[
-                        lin.weight.as_arg(),
-                        lin.scale.as_arg(),
-                        self.scratch.fp8_deq.as_arg(),
-                        KernelArg::from(lin.n as i32),
-                        KernelArg::from(lin.k as i32),
-                    ],
-                )
+            // Prefill: FP8 -> BF16 dequant then cuBLASLt Tensor Core GEMM!
+            Self::launch_fp8_dequant(&self.kernels, &self.stream, self.sm_count, lin, &self.scratch.fp8_deq)
                 .map_err(|e| format!("q38_fp8_dequant_bf16_2d: {e}"))?;
             self.blas
                 .gemm_bf16(
@@ -2042,14 +1779,10 @@ impl<'ctx> Qwen38Engine<'ctx> {
         lin: &DFlash2Linear<'ctx>,
         y: &DeviceBuffer<'ctx, u16>,
         m: usize,
-        add_residual: bool,
     ) -> Result<(), String> {
         match lin {
-            DFlash2Linear::W4g32(w4) => self.launch_w4g32_linear(x, w4, y, m, add_residual),
+            DFlash2Linear::W4g32(w4) => self.launch_w4g32_linear(x, w4, y, m),
             DFlash2Linear::MarlinU4(m4) => {
-                if add_residual {
-                    return Err("Marlin U4G128 DFlash2 linear does not support add_residual=true".to_owned());
-                }
                 let dense = self
                     .marlin_dense
                     .as_ref()
@@ -2075,10 +1808,9 @@ impl<'ctx> Qwen38Engine<'ctx> {
         lin: &W4g32Linear<'ctx>,
         y: &DeviceBuffer<'ctx, u16>,
         m: usize,
-        add_residual: bool,
     ) -> Result<(), String> {
         let gx = if m == 1 {
-            q38_persistent_grid_8(lin.n.div_ceil(8), self.sm_count)
+            persistent_grid_8(lin.n.div_ceil(8), self.sm_count)
         } else {
             lin.n.div_ceil(16) as u32
         };
@@ -2098,7 +1830,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
                     KernelArg::from(m as i32),
                     KernelArg::from(lin.n as i32),
                     KernelArg::from(lin.k as i32),
-                    KernelArg::from(i32::from(add_residual)),
+                    KernelArg::from(0i32),
                 ],
             )
             .map_err(|e| format!("q38_w4g32_gemv_bf16: {e}"))
@@ -2160,6 +1892,82 @@ impl<'ctx> Qwen38Engine<'ctx> {
             .map_err(|e| format!("q38_add_rmsnorm: {e}"))
     }
 
+    fn launch_embed_lookup(
+        &self,
+        ids: &DeviceBuffer<'ctx, i32>,
+        out: &DeviceBuffer<'ctx, u16>,
+        m: usize,
+        h: usize,
+    ) -> crate::cuda::Result<()> {
+        self.stream.launch(
+            &self.kernels.embed_lookup,
+            LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
+            &[
+                self.embed_tokens.as_arg(),
+                ids.as_arg(),
+                out.as_arg(),
+                KernelArg::from(m as i32),
+                KernelArg::from(h as i32),
+            ],
+        )
+    }
+
+    /// SwiGLU of `gate` and `up`, written back into `gate`.
+    fn launch_swiglu(
+        &self,
+        gate: &DeviceBuffer<'ctx, u16>,
+        up: &DeviceBuffer<'ctx, u16>,
+        n_elems: usize,
+    ) -> crate::cuda::Result<()> {
+        self.stream.launch(
+            &self.kernels.swiglu_bf16,
+            LaunchConfig::new([n_elems.div_ceil(2048) as u32, 1, 1], [256, 1, 1], 0),
+            &[gate.as_arg(), up.as_arg(), gate.as_arg(), KernelArg::from(n_elems as i32)],
+        )
+    }
+
+    /// Prefill: dequant NVFP4 -> BF16 (1D coalesced) + cuBLASLt BF16 Tensor Core GEMM. `what` and `l` go into errors.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_nvfp4_prefill(
+        &self,
+        x: &DeviceBuffer<'ctx, u16>,
+        lin: &Nvfp4Linear<'ctx>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        what: &str,
+        l: usize,
+    ) -> Result<(), String> {
+        let deq_ctas = persistent_grid_16((n * (k / 8)).div_ceil(256), self.sm_count);
+        self.stream
+            .launch(
+                &self.kernels.nvfp4_dequant_bf16_2d,
+                LaunchConfig::new([deq_ctas, 1, 1], [256, 1, 1], 0),
+                &[
+                    lin.weight_packed.as_arg(),
+                    lin.weight_scale.as_arg(),
+                    KernelArg::from(lin.dequant_global_scale),
+                    self.scratch.fp8_deq.as_arg(),
+                    KernelArg::from(n as i32),
+                    KernelArg::from(k as i32),
+                ],
+            )
+            .map_err(|e| format!("q38_nvfp4_dequant_bf16_2d {what} L{l}: {e}"))?;
+        self.blas
+            .gemm_bf16(
+                &self.stream,
+                &self.scratch.blas_ws,
+                x,
+                &self.scratch.fp8_deq,
+                y,
+                m as u32,
+                n as u32,
+                k as u32,
+            )
+            .map_err(|e| format!("cuBLASLt nvfp4 {what} L{l}: {e}"))
+    }
+
     /// Enqueues the full 64-layer target forward pass on `self.stream`.
     /// - When `use_device_pos` is true (decode/verify graphs), reads position from `scratch.d_pos`.
     /// - When `use_device_pos` is false (prefill), passes `0u64` for `d_pos` and `pos_offset = pos_start`.
@@ -2180,18 +1988,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
         let is_decode = use_device_pos;
 
         // 1. Embedding lookup + Layer 0 input RMSNorm
-        self.stream
-            .launch(
-                &self.kernels.embed_lookup,
-                LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.embed_tokens.as_arg(),
-                    self.scratch.token_ids.as_arg(),
-                    self.scratch.hidden.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(h as i32),
-                ],
-            )
+        self.launch_embed_lookup(&self.scratch.token_ids, &self.scratch.hidden, m, h)
             .map_err(|e| format!("q38_embed_lookup: {e}"))?;
 
         self.launch_rmsnorm(
@@ -2221,37 +2018,28 @@ impl<'ctx> Qwen38Engine<'ctx> {
         let mut p_mlp_nv_dn = 0.0f64;
         let mut p_mlp_fp8 = 0.0f64;
         let mut p_norms = 0.0f64;
-        let sync_ms = |stream: &Stream<'ctx>, t: Instant| -> Result<f64, String> {
-            stream.synchronize().map_err(|e| e.to_string())?;
-            Ok(t.elapsed().as_secs_f64() * 1000.0)
+        // Profiling only: waits for the GPU, adds the time since the last call to `acc` and restarts the clock.
+        let mut t_phase = Instant::now();
+        let mut lap = |acc: &mut f64| -> Result<(), String> {
+            if prof_decode {
+                self.stream.synchronize().map_err(|e| e.to_string())?;
+                *acc += t_phase.elapsed().as_secs_f64() * 1000.0;
+                t_phase = Instant::now();
+            }
+            Ok(())
         };
 
         // 2. 64 Hybrid Layers
         for (l, layer) in self.layers.iter().enumerate() {
-            let t_phase = if prof_decode {
-                self.stream.synchronize().map_err(|e| e.to_string())?;
-                Some(Instant::now())
-            } else {
-                None
-            };
+            lap(&mut 0.0)?;
             match &layer.mixer {
                 MixerWeights::Gdn(gdn) => {
                     let st = &self.gdn_states[layer.gdn_idx.unwrap()];
                     let hv = self.cfg.linear_num_value_heads;
                     self.launch_fp8_linear(&self.scratch.normed, &gdn.in_proj_qkv, &self.scratch.gdn_qkv, m, false)?;
-                    let t_z = if let Some(t) = t_phase {
-                        p_gdn_qkv += sync_ms(&self.stream, t)?;
-                        Some(Instant::now())
-                    } else {
-                        None
-                    };
+                    lap(&mut p_gdn_qkv)?;
                     self.launch_fp8_linear(&self.scratch.normed, &gdn.in_proj_z, &self.scratch.gdn_z, m, false)?;
-                    let t_ab = if let Some(t) = t_z {
-                        p_gdn_z += sync_ms(&self.stream, t)?;
-                        Some(Instant::now())
-                    } else {
-                        None
-                    };
+                    lap(&mut p_gdn_z)?;
                     let (a_arg, b_arg) = if m == 1 {
                         // Fused `[96, 5120]` BF16 GEMV at M=1: 2x CTAs (24 vs 12) and -48 launches/tok!
                         self.launch_bf16_linear_offset(
@@ -2288,22 +2076,13 @@ impl<'ctx> Qwen38Engine<'ctx> {
                         )?;
                         (self.scratch.gdn_a.as_arg(), self.scratch.gdn_b.as_arg())
                     };
-                    if let Some(t) = t_ab {
-                        p_gdn_ab += sync_ms(&self.stream, t)?;
-                    }
-                    let t_rec = if prof_decode { Some(Instant::now()) } else { None };
+                    lap(&mut p_gdn_ab)?;
 
                     let conv_block = q38_gdn_conv_block_dim(self.sm_count);
                     let conv_blocks = self.cfg.gdn_qkv_dim().div_ceil(conv_block as usize) as u32;
                     if is_decode {
-                        let snap_conv_arg = match &st.snap_conv {
-                            Some(buf) if save_gdn_snaps => buf.as_arg(),
-                            _ => KernelArg::from(0u64),
-                        };
-                        let snap_ssm_arg = match &st.snap_ssm {
-                            Some(buf) if save_gdn_snaps => buf.as_arg(),
-                            _ => KernelArg::from(0u64),
-                        };
+                        let snap_conv_arg = ptr_or_null(st.snap_conv.as_ref().filter(|_| save_gdn_snaps));
+                        let snap_ssm_arg = ptr_or_null(st.snap_ssm.as_ref().filter(|_| save_gdn_snaps));
                         self.stream
                             .launch(
                                 &self.kernels.gdn_conv_step_multi,
@@ -2372,30 +2151,18 @@ impl<'ctx> Qwen38Engine<'ctx> {
                             )
                             .map_err(|e| format!("q38_gdn_prefill_recurrence_norm L{l}: {e}"))?;
                     }
-                    if let Some(t) = t_rec {
-                        p_gdn_rec += sync_ms(&self.stream, t)?;
-                    }
-                    let t_out = if prof_decode { Some(Instant::now()) } else { None };
+                    lap(&mut p_gdn_rec)?;
                     self.launch_fp8_linear(&self.scratch.gdn_y, &gdn.out_proj, &self.scratch.delta, m, false)?;
-                    if let Some(t) = t_out {
-                        p_gdn_out += sync_ms(&self.stream, t)?;
-                    }
+                    lap(&mut p_gdn_out)?;
                 }
                 MixerWeights::Gqa(gqa) => {
                     let st = &self.gqa_states[layer.gqa_idx.unwrap()];
                     self.launch_fp8_linear(&self.scratch.normed, &gqa.q_proj, &self.scratch.gqa_q_gate, m, false)?;
                     self.launch_fp8_linear(&self.scratch.normed, &gqa.k_proj, &self.scratch.gqa_k_in, m, false)?;
                     self.launch_fp8_linear(&self.scratch.normed, &gqa.v_proj, &self.scratch.gqa_v_in, m, false)?;
-                    if let Some(t) = t_phase {
-                        p_gqa_proj += sync_ms(&self.stream, t)?;
-                    }
-                    let t_attn = if prof_decode { Some(Instant::now()) } else { None };
+                    lap(&mut p_gqa_proj)?;
 
-                    let d_pos_arg = if use_device_pos {
-                        self.scratch.d_pos.as_arg()
-                    } else {
-                        KernelArg::from(0u64)
-                    };
+                    let d_pos_arg = ptr_or_null(use_device_pos.then_some(&self.scratch.d_pos));
                     let pos_off = if use_device_pos { 0i32 } else { pos_start as i32 };
                     let total_qk_heads =
                         (self.cfg.num_attention_heads + self.cfg.num_key_value_heads) as u32;
@@ -2490,19 +2257,13 @@ impl<'ctx> Qwen38Engine<'ctx> {
                             )
                             .map_err(|e| format!("q38_gqa_gated_prefill L{l}: {e}"))?;
                     }
-                    if let Some(t) = t_attn {
-                        p_gqa_attn += sync_ms(&self.stream, t)?;
-                    }
-                    let t_o = if prof_decode { Some(Instant::now()) } else { None };
+                    lap(&mut p_gqa_attn)?;
                     self.launch_fp8_linear(&self.scratch.gqa_attn_out, &gqa.o_proj, &self.scratch.delta, m, false)?;
-                    if let Some(t) = t_o {
-                        p_gqa_proj += sync_ms(&self.stream, t)?;
-                    }
+                    lap(&mut p_gqa_proj)?;
                 }
             }
 
             // Residual add + post-attention RMSNorm (plus_one=1)
-            let t_n1 = if prof_decode { Some(Instant::now()) } else { None };
             self.launch_add_rmsnorm(
                 &self.scratch.hidden,
                 &self.scratch.delta,
@@ -2513,12 +2274,9 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 eps,
                 true,
             )?;
-            if let Some(t) = t_n1 {
-                p_norms += sync_ms(&self.stream, t)?;
-            }
+            lap(&mut p_norms)?;
 
             // Dense MLP (NVFP4 layers 0..55, or per-row FP8 layers 56..63 in Unsloth Dynamic V3.0)
-            let t_mlp1 = if prof_decode { Some(Instant::now()) } else { None };
             let mut mlp_deferred_residual = false;
             match &layer.mlp {
                 MlpWeights::Nvfp4 {
@@ -2534,93 +2292,39 @@ impl<'ctx> Qwen38Engine<'ctx> {
                             &self.marlin_nvfp4_routing,
                             marlin,
                         ) {
+                            let gemm = |x: &DeviceBuffer<'ctx, u16>,
+                                        mat: &MarlinNvfp4Matrix<'ctx>,
+                                        y: &DeviceBuffer<'ctx, u16>,
+                                        n: usize,
+                                        k: usize,
+                                        fuse_swiglu: bool| {
+                                self.launch_marlin_nvfp4_gemm(
+                                    repacker, fast, routing, x, mat, y, m, n, k, fuse_swiglu,
+                                )
+                            };
                             match &m_mlp.gate_up {
                                 MarlinNvfp4GateUp::FusedSwiglu(w13) => {
-                                    self.launch_marlin_nvfp4_gemm(
-                                        repacker,
-                                        fast,
-                                        routing,
-                                        &self.scratch.normed,
-                                        w13,
-                                        &self.scratch.mlp_gate,
-                                        m,
-                                        2 * inter,
-                                        h,
-                                        true,
-                                    )?;
+                                    gemm(&self.scratch.normed, w13, &self.scratch.mlp_gate, 2 * inter, h, true)?;
                                 }
                                 MarlinNvfp4GateUp::Separate { gate, up } => {
-                                    self.launch_marlin_nvfp4_gemm(
-                                        repacker,
-                                        fast,
-                                        routing,
-                                        &self.scratch.normed,
-                                        gate,
-                                        &self.scratch.mlp_gate,
-                                        m,
-                                        inter,
-                                        h,
-                                        false,
-                                    )?;
-                                    self.launch_marlin_nvfp4_gemm(
-                                        repacker,
-                                        fast,
-                                        routing,
-                                        &self.scratch.normed,
-                                        up,
-                                        &self.scratch.mlp_up,
-                                        m,
-                                        inter,
-                                        h,
-                                        false,
-                                    )?;
-                                    let n_elems = m * inter;
-                                    self.stream
-                                        .launch(
-                                            &self.kernels.swiglu_bf16,
-                                            LaunchConfig::new(
-                                                [n_elems.div_ceil(2048) as u32, 1, 1],
-                                                [256, 1, 1],
-                                                0,
-                                            ),
-                                            &[
-                                                self.scratch.mlp_gate.as_arg(),
-                                                self.scratch.mlp_up.as_arg(),
-                                                self.scratch.mlp_gate.as_arg(),
-                                                KernelArg::from(n_elems as i32),
-                                            ],
-                                        )
+                                    gemm(&self.scratch.normed, gate, &self.scratch.mlp_gate, inter, h, false)?;
+                                    gemm(&self.scratch.normed, up, &self.scratch.mlp_up, inter, h, false)?;
+                                    self.launch_swiglu(&self.scratch.mlp_gate, &self.scratch.mlp_up, m * inter)
                                         .map_err(|e| format!("q38_swiglu_bf16 marlin nvfp4 L{l}: {e}"))?;
                                 }
                             }
-                            if let Some(t) = t_mlp1 {
-                                p_mlp_nv_gu += sync_ms(&self.stream, t)?;
-                            }
-                            let t_dn = if prof_decode { Some(Instant::now()) } else { None };
-                            self.launch_marlin_nvfp4_gemm(
-                                repacker,
-                                fast,
-                                routing,
-                                &self.scratch.mlp_gate,
-                                &m_mlp.down,
-                                &self.scratch.delta,
-                                m,
-                                h,
-                                inter,
-                                false,
-                            )?;
-                            if let Some(t) = t_dn {
-                                p_mlp_nv_dn += sync_ms(&self.stream, t)?;
-                            }
+                            lap(&mut p_mlp_nv_gu)?;
+                            gemm(&self.scratch.mlp_gate, &m_mlp.down, &self.scratch.delta, h, inter, false)?;
+                            lap(&mut p_mlp_nv_dn)?;
                             mlp_deferred_residual = true;
                         } else {
                             let gu_gx = if m == 1 {
-                                q38_persistent_grid_8(inter.div_ceil(8), self.sm_count)
+                                persistent_grid_8(inter.div_ceil(8), self.sm_count)
                             } else {
                                 inter.div_ceil(32) as u32
                             };
                             let down_gx = if m == 1 {
-                                q38_persistent_grid_8(h.div_ceil(4), self.sm_count)
+                                persistent_grid_8(h.div_ceil(4), self.sm_count)
                             } else {
                                 h.div_ceil(16) as u32
                             };
@@ -2669,100 +2373,12 @@ impl<'ctx> Qwen38Engine<'ctx> {
                                 .map_err(|e| format!("q38_nvfp4_down_add L{l}: {e}"))?;
                         }
                     } else {
-                        // Prefill: dequant NVFP4 -> BF16 (1D coalesced) + cuBLASLt BF16 Tensor Core GEMM
-                        let deq_gu_ctas = q38_persistent_grid_16((inter * (h / 8)).div_ceil(256), self.sm_count);
-                        let deq_dn_ctas = q38_persistent_grid_16((h * (inter / 8)).div_ceil(256), self.sm_count);
-                        self.stream
-                            .launch(
-                                &self.kernels.nvfp4_dequant_bf16_2d,
-                                LaunchConfig::new([deq_gu_ctas, 1, 1], [256, 1, 1], 0),
-                                &[
-                                    gate_proj.weight_packed.as_arg(),
-                                    gate_proj.weight_scale.as_arg(),
-                                    KernelArg::from(gate_proj.dequant_global_scale),
-                                    self.scratch.fp8_deq.as_arg(),
-                                    KernelArg::from(inter as i32),
-                                    KernelArg::from(h as i32),
-                                ],
-                            )
-                            .map_err(|e| format!("q38_nvfp4_dequant_bf16_2d gate L{l}: {e}"))?;
-                        self.blas
-                            .gemm_bf16(
-                                &self.stream,
-                                &self.scratch.blas_ws,
-                                &self.scratch.normed,
-                                &self.scratch.fp8_deq,
-                                &self.scratch.mlp_gate,
-                                m as u32,
-                                inter as u32,
-                                h as u32,
-                            )
-                            .map_err(|e| format!("cuBLASLt nvfp4 gate L{l}: {e}"))?;
-                        self.stream
-                            .launch(
-                                &self.kernels.nvfp4_dequant_bf16_2d,
-                                LaunchConfig::new([deq_gu_ctas, 1, 1], [256, 1, 1], 0),
-                                &[
-                                    up_proj.weight_packed.as_arg(),
-                                    up_proj.weight_scale.as_arg(),
-                                    KernelArg::from(up_proj.dequant_global_scale),
-                                    self.scratch.fp8_deq.as_arg(),
-                                    KernelArg::from(inter as i32),
-                                    KernelArg::from(h as i32),
-                                ],
-                            )
-                            .map_err(|e| format!("q38_nvfp4_dequant_bf16_2d up L{l}: {e}"))?;
-                        self.blas
-                            .gemm_bf16(
-                                &self.stream,
-                                &self.scratch.blas_ws,
-                                &self.scratch.normed,
-                                &self.scratch.fp8_deq,
-                                &self.scratch.mlp_up,
-                                m as u32,
-                                inter as u32,
-                                h as u32,
-                            )
-                            .map_err(|e| format!("cuBLASLt nvfp4 up L{l}: {e}"))?;
-                        let n_elems = m * inter;
-                        self.stream
-                            .launch(
-                                &self.kernels.swiglu_bf16,
-                                LaunchConfig::new([n_elems.div_ceil(2048) as u32, 1, 1], [256, 1, 1], 0),
-                                &[
-                                    self.scratch.mlp_gate.as_arg(),
-                                    self.scratch.mlp_up.as_arg(),
-                                    self.scratch.mlp_gate.as_arg(),
-                                    KernelArg::from(n_elems as i32),
-                                ],
-                            )
+                        let sc = &self.scratch;
+                        self.launch_nvfp4_prefill(&sc.normed, gate_proj, &sc.mlp_gate, m, inter, h, "gate", l)?;
+                        self.launch_nvfp4_prefill(&sc.normed, up_proj, &sc.mlp_up, m, inter, h, "up", l)?;
+                        self.launch_swiglu(&sc.mlp_gate, &sc.mlp_up, m * inter)
                             .map_err(|e| format!("q38_swiglu_bf16 L{l}: {e}"))?;
-                        self.stream
-                            .launch(
-                                &self.kernels.nvfp4_dequant_bf16_2d,
-                                LaunchConfig::new([deq_dn_ctas, 1, 1], [256, 1, 1], 0),
-                                &[
-                                    down_proj.weight_packed.as_arg(),
-                                    down_proj.weight_scale.as_arg(),
-                                    KernelArg::from(down_proj.dequant_global_scale),
-                                    self.scratch.fp8_deq.as_arg(),
-                                    KernelArg::from(h as i32),
-                                    KernelArg::from(inter as i32),
-                                ],
-                            )
-                            .map_err(|e| format!("q38_nvfp4_dequant_bf16_2d down L{l}: {e}"))?;
-                        self.blas
-                            .gemm_bf16(
-                                &self.stream,
-                                &self.scratch.blas_ws,
-                                &self.scratch.mlp_gate,
-                                &self.scratch.fp8_deq,
-                                &self.scratch.delta,
-                                m as u32,
-                                h as u32,
-                                inter as u32,
-                            )
-                            .map_err(|e| format!("cuBLASLt nvfp4 down L{l}: {e}"))?;
+                        self.launch_nvfp4_prefill(&sc.mlp_gate, down_proj, &sc.delta, m, h, inter, "down", l)?;
                         mlp_deferred_residual = true;
                     }
                 }
@@ -2773,18 +2389,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 } => {
                     self.launch_fp8_linear(&self.scratch.normed, gate_proj, &self.scratch.mlp_gate, m, false)?;
                     self.launch_fp8_linear(&self.scratch.normed, up_proj, &self.scratch.mlp_up, m, false)?;
-                    let n_elems = m * inter;
-                    self.stream
-                        .launch(
-                            &self.kernels.swiglu_bf16,
-                            LaunchConfig::new([n_elems.div_ceil(2048) as u32, 1, 1], [256, 1, 1], 0),
-                            &[
-                                self.scratch.mlp_gate.as_arg(),
-                                self.scratch.mlp_up.as_arg(),
-                                self.scratch.mlp_gate.as_arg(),
-                                KernelArg::from(n_elems as i32),
-                            ],
-                        )
+                    self.launch_swiglu(&self.scratch.mlp_gate, &self.scratch.mlp_up, m * inter)
                         .map_err(|e| format!("q38_swiglu_bf16 fp8 mlp L{l}: {e}"))?;
                     if m <= DFLASH2_BLOCK_M
                         && (self.marlin_dense.is_none() || down_proj.marlin_u8.is_none())
@@ -2794,19 +2399,13 @@ impl<'ctx> Qwen38Engine<'ctx> {
                         self.launch_fp8_linear(&self.scratch.mlp_gate, down_proj, &self.scratch.delta, m, false)?;
                         mlp_deferred_residual = true;
                     }
-                    if let Some(t) = t_mlp1 {
-                        p_mlp_fp8 += sync_ms(&self.stream, t)?;
-                    }
+                    lap(&mut p_mlp_fp8)?;
                 }
             }
 
             // Prepare RMSNorm for next layer or final norm (fusing deferred FP8 MLP prefill residual add before DFlash2 taps!)
-            let t_n2 = if prof_decode { Some(Instant::now()) } else { None };
-            let next_norm_w = if l + 1 < self.layers.len() {
-                &self.layers[l + 1].input_layernorm
-            } else {
-                &self.final_norm
-            };
+            let next_norm_w =
+                self.layers.get(l + 1).map_or(&self.final_norm, |next| &next.input_layernorm);
             if mlp_deferred_residual {
                 self.launch_add_rmsnorm(
                     &self.scratch.hidden,
@@ -2842,9 +2441,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
                     }
                 }
             }
-            if let Some(t) = t_n2 {
-                p_norms += sync_ms(&self.stream, t)?;
-            }
+            lap(&mut p_norms)?;
         }
         if prof_decode {
             let p_gdn_proj = p_gdn_qkv + p_gdn_z + p_gdn_ab + p_gdn_out;
@@ -2939,13 +2536,13 @@ impl<'ctx> Qwen38Engine<'ctx> {
             )
             .map_err(|e| format!("q38_dflash2_concat_taps: {e}"))?;
 
-        self.launch_dflash2_linear(&df.taps_concat, &df.fc, &df.ctx_proj, count, false)?;
+        self.launch_dflash2_linear(&df.taps_concat, &df.fc, &df.ctx_proj, count)?;
         self.launch_rmsnorm(&df.ctx_proj, &df.hidden_norm, &df.ctx_norm, count, h, eps, false)?;
 
         // 2. Write K/V into each drafter layer's SWA ring cache (q_in=null, write_ring=1)
         for (l, layer) in df.layers.iter().enumerate() {
-            self.launch_dflash2_linear(&df.ctx_norm, &layer.k_proj, &df.df_k, count, false)?;
-            self.launch_dflash2_linear(&df.ctx_norm, &layer.v_proj, &df.df_v, count, false)?;
+            self.launch_dflash2_linear(&df.ctx_norm, &layer.k_proj, &df.df_k, count)?;
+            self.launch_dflash2_linear(&df.ctx_norm, &layer.v_proj, &df.df_v, count)?;
             self.stream
                 .launch(
                     &self.kernels.dflash2_qk_norm_rope_kv,
@@ -2997,18 +2594,7 @@ impl<'ctx> Qwen38Engine<'ctx> {
         let is_causal = i32::from(df.cfg.is_causal);
         let total_heads = (df.cfg.num_attention_heads + df.cfg.num_key_value_heads) as u32;
 
-        self.stream
-            .launch(
-                &self.kernels.embed_lookup,
-                LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
-                &[
-                    self.embed_tokens.as_arg(),
-                    df.df_token_ids.as_arg(),
-                    df.df_hidden.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(h as i32),
-                ],
-            )
+        self.launch_embed_lookup(&df.df_token_ids, &df.df_hidden, m, h)
             .map_err(|e| format!("dflash2 embed_lookup: {e}"))?;
 
         self.launch_rmsnorm(
@@ -3021,34 +2607,64 @@ impl<'ctx> Qwen38Engine<'ctx> {
             false,
         )?;
 
-        for (l, layer) in df.layers.iter().enumerate() {
-            let attn_in = if let Some(conv) = &layer.attn_conv {
-                self.launch_dflash2_linear(&df.df_norm, &conv.kernel_proj, &df.df_conv_coef, m, false)?;
-                self.stream
-                    .launch(
-                        &self.kernels.dflash2_conv_side,
-                        LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
-                        &[
-                            df.df_norm.as_arg(),
-                            conv.base_kernel.as_arg(),
-                            df.df_conv_coef.as_arg(),
-                            df.df_sub_in.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(0i32),
-                            KernelArg::from(0i32),
-                            KernelArg::from(0u64),
-                        ],
-                    )
-                    .map_err(|e| format!("dflash2 attn_conv side0 L{l}: {e}"))?;
-                &df.df_sub_in
-            } else {
-                &df.df_norm
+        let conv_side = |conv: &DFlash2ConvWeights<'ctx>,
+                         x: &DeviceBuffer<'ctx, u16>,
+                         out: &DeviceBuffer<'ctx, u16>,
+                         side: i32,
+                         residual: Option<&DeviceBuffer<'ctx, u16>>| {
+            self.stream.launch(
+                &self.kernels.dflash2_conv_side,
+                LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
+                &[
+                    x.as_arg(),
+                    conv.base_kernel.as_arg(),
+                    df.df_conv_coef.as_arg(),
+                    out.as_arg(),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(h as i32),
+                    KernelArg::from(side),
+                    KernelArg::from(i32::from(residual.is_some())),
+                    ptr_or_null(residual),
+                ],
+            )
+        };
+        // Conv side 0 over the normed input, for layers that have the conv. Returns the input of the sublayer.
+        let conv_prepare = |what: &str, l: usize, conv: &Option<DFlash2ConvWeights<'ctx>>| {
+            let Some(conv) = conv else {
+                return Ok(&df.df_norm);
             };
+            self.launch_dflash2_linear(&df.df_norm, &conv.kernel_proj, &df.df_conv_coef, m)?;
+            conv_side(conv, &df.df_norm, &df.df_sub_in, 0, None)
+                .map_err(|e| format!("dflash2 {what}_conv side0 L{l}: {e}"))?;
+            Ok::<_, String>(&df.df_sub_in)
+        };
+        // Adds the sublayer output `df_o` (through conv side 1 if there is one) and applies the next norm.
+        let conv_finish = |what: &str,
+                           l: usize,
+                           conv: &Option<DFlash2ConvWeights<'ctx>>,
+                           next_norm_w: &DeviceBuffer<'ctx, u16>| {
+            let Some(conv) = conv else {
+                return self.launch_add_rmsnorm(
+                    &df.df_hidden,
+                    &df.df_o,
+                    next_norm_w,
+                    &df.df_norm,
+                    m,
+                    h,
+                    eps,
+                    false,
+                );
+            };
+            conv_side(conv, &df.df_o, &df.df_hidden, 1, Some(&df.df_hidden))
+                .map_err(|e| format!("dflash2 {what}_conv side1 L{l}: {e}"))?;
+            self.launch_rmsnorm(&df.df_hidden, next_norm_w, &df.df_norm, m, h, eps, false)
+        };
 
-            self.launch_dflash2_linear(attn_in, &layer.q_proj, &df.df_q, m, false)?;
-            self.launch_dflash2_linear(attn_in, &layer.k_proj, &df.df_k, m, false)?;
-            self.launch_dflash2_linear(attn_in, &layer.v_proj, &df.df_v, m, false)?;
+        for (l, layer) in df.layers.iter().enumerate() {
+            let attn_in = conv_prepare("attn", l, &layer.attn_conv)?;
+            self.launch_dflash2_linear(attn_in, &layer.q_proj, &df.df_q, m)?;
+            self.launch_dflash2_linear(attn_in, &layer.k_proj, &df.df_k, m)?;
+            self.launch_dflash2_linear(attn_in, &layer.v_proj, &df.df_v, m)?;
 
             self.stream
                 .launch(
@@ -3094,125 +2710,17 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 )
                 .map_err(|e| format!("dflash2 swa_attn L{l}: {e}"))?;
 
-            self.launch_dflash2_linear(&df.df_attn_out, &layer.o_proj, &df.df_o, m, false)?;
+            self.launch_dflash2_linear(&df.df_attn_out, &layer.o_proj, &df.df_o, m)?;
+            conv_finish("attn", l, &layer.attn_conv, &layer.post_attention_layernorm)?;
 
-            if let Some(conv) = &layer.attn_conv {
-                self.stream
-                    .launch(
-                        &self.kernels.dflash2_conv_side,
-                        LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
-                        &[
-                            df.df_o.as_arg(),
-                            conv.base_kernel.as_arg(),
-                            df.df_conv_coef.as_arg(),
-                            df.df_hidden.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(1i32),
-                            KernelArg::from(1i32),
-                            df.df_hidden.as_arg(),
-                        ],
-                    )
-                    .map_err(|e| format!("dflash2 attn_conv side1 L{l}: {e}"))?;
-                self.launch_rmsnorm(
-                    &df.df_hidden,
-                    &layer.post_attention_layernorm,
-                    &df.df_norm,
-                    m,
-                    h,
-                    eps,
-                    false,
-                )?;
-            } else {
-                self.launch_add_rmsnorm(
-                    &df.df_hidden,
-                    &df.df_o,
-                    &layer.post_attention_layernorm,
-                    &df.df_norm,
-                    m,
-                    h,
-                    eps,
-                    false,
-                )?;
-            }
-
-            let mlp_in = if let Some(conv) = &layer.mlp_conv {
-                self.launch_dflash2_linear(&df.df_norm, &conv.kernel_proj, &df.df_conv_coef, m, false)?;
-                self.stream
-                    .launch(
-                        &self.kernels.dflash2_conv_side,
-                        LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
-                        &[
-                            df.df_norm.as_arg(),
-                            conv.base_kernel.as_arg(),
-                            df.df_conv_coef.as_arg(),
-                            df.df_sub_in.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(0i32),
-                            KernelArg::from(0i32),
-                            KernelArg::from(0u64),
-                        ],
-                    )
-                    .map_err(|e| format!("dflash2 mlp_conv side0 L{l}: {e}"))?;
-                &df.df_sub_in
-            } else {
-                &df.df_norm
-            };
-
-            self.launch_dflash2_linear(mlp_in, &layer.gate_proj, &df.df_gate, m, false)?;
-            self.launch_dflash2_linear(mlp_in, &layer.up_proj, &df.df_up, m, false)?;
-            let n_elems = m * inter;
-            self.stream
-                .launch(
-                    &self.kernels.swiglu_bf16,
-                    LaunchConfig::new([n_elems.div_ceil(2048) as u32, 1, 1], [256, 1, 1], 0),
-                    &[
-                        df.df_gate.as_arg(),
-                        df.df_up.as_arg(),
-                        df.df_gate.as_arg(),
-                        KernelArg::from(n_elems as i32),
-                    ],
-                )
+            let mlp_in = conv_prepare("mlp", l, &layer.mlp_conv)?;
+            self.launch_dflash2_linear(mlp_in, &layer.gate_proj, &df.df_gate, m)?;
+            self.launch_dflash2_linear(mlp_in, &layer.up_proj, &df.df_up, m)?;
+            self.launch_swiglu(&df.df_gate, &df.df_up, m * inter)
                 .map_err(|e| format!("dflash2 swiglu L{l}: {e}"))?;
-
-            let next_norm_w = if l + 1 < df.layers.len() {
-                &df.layers[l + 1].input_layernorm
-            } else {
-                &df.norm
-            };
-            self.launch_dflash2_linear(&df.df_gate, &layer.down_proj, &df.df_o, m, false)?;
-            if let Some(conv) = &layer.mlp_conv {
-                self.stream
-                    .launch(
-                        &self.kernels.dflash2_conv_side,
-                        LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], 0),
-                        &[
-                            df.df_o.as_arg(),
-                            conv.base_kernel.as_arg(),
-                            df.df_conv_coef.as_arg(),
-                            df.df_hidden.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(1i32),
-                            KernelArg::from(1i32),
-                            df.df_hidden.as_arg(),
-                        ],
-                    )
-                    .map_err(|e| format!("dflash2 mlp_conv side1 L{l}: {e}"))?;
-                self.launch_rmsnorm(&df.df_hidden, next_norm_w, &df.df_norm, m, h, eps, false)?;
-            } else {
-                self.launch_add_rmsnorm(
-                    &df.df_hidden,
-                    &df.df_o,
-                    next_norm_w,
-                    &df.df_norm,
-                    m,
-                    h,
-                    eps,
-                    false,
-                )?;
-            }
+            self.launch_dflash2_linear(&df.df_gate, &layer.down_proj, &df.df_o, m)?;
+            let next_norm_w = df.layers.get(l + 1).map_or(&df.norm, |next| &next.input_layernorm);
+            conv_finish("mlp", l, &layer.mlp_conv, next_norm_w)?;
         }
 
         let layers_5l_ms = if let Some(t) = t_draft_5l {
@@ -3279,91 +2787,106 @@ impl<'ctx> Qwen38Engine<'ctx> {
     // Static CUDA Graph Capture & Execution Helpers
     // -----------------------------------------------------------------------
 
+    /// Records what `enqueue` launches into a reusable CUDA graph. `label` goes into errors.
+    fn capture_graph(
+        &self,
+        label: &str,
+        enqueue: impl FnOnce() -> Result<(), String>,
+    ) -> Result<GraphExec<'ctx>, String> {
+        self.stream
+            .begin_capture()
+            .map_err(|e| format!("begin_capture {label}: {e}"))?;
+        let body = enqueue();
+        let graph = self.stream.end_capture().map_err(|e| format!("end_capture {label}: {e}"))?;
+        body?;
+        graph.instantiate().map_err(|e| e.to_string())
+    }
+
+    fn upload_pos(&self, pos: usize) -> Result<(), String> {
+        let mut h_pos = self.scratch.host_pos_pin.borrow_mut();
+        h_pos.as_mut_slice().map_err(|e| e.to_string())?[0] = pos as i32;
+        self.stream
+            .copy_from_host_async(&h_pos, &self.scratch.d_pos)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Input of the next target step: `tokens` at positions `pos..`.
+    fn upload_target_step(&self, tokens: &[i32], pos: usize) -> Result<(), String> {
+        let mut h_tok = self.scratch.host_tokens_pin.borrow_mut();
+        h_tok.as_mut_slice().map_err(|e| e.to_string())?[..tokens.len()].copy_from_slice(tokens);
+        self.stream
+            .copy_from_host_prefix_async(&h_tok, &self.scratch.token_ids, tokens.len())
+            .map_err(|e| e.to_string())?;
+        self.upload_pos(pos)
+    }
+
+    /// Waits for the first `N` argmax tokens.
+    fn read_argmax<const N: usize>(&self) -> Result<[i32; N], String> {
+        let h_out = self.scratch.host_argmax_pin.borrow();
+        self.stream
+            .copy_to_host_range_len(&self.scratch.argmax_out, 0, &h_out, N)
+            .map_err(|e| e.to_string())?;
+        let mut tokens = [0i32; N];
+        tokens.copy_from_slice(&h_out.as_slice().map_err(|e| e.to_string())?[..N]);
+        Ok(tokens)
+    }
+
+    /// `lm_head` over one row: the argmax for greedy requests, else the full logits.
+    fn enqueue_target_lm_head_m1(&self, hidden_in: &DeviceBuffer<'ctx, u16>, greedy: bool) -> Result<(), String> {
+        if greedy {
+            self.enqueue_target_lm_head_argmax(hidden_in, 1)
+        } else {
+            self.enqueue_target_lm_head_logits_m1(hidden_in)
+        }
+    }
+
+    /// Waits for `enqueue_target_lm_head_m1` and picks the next token.
+    fn read_next_token(&self, req: &GenerateRequest, rng: &mut u64) -> Result<i32, String> {
+        if req.temperature <= 0.0 {
+            return Ok(self.read_argmax::<1>()?[0]);
+        }
+        let h_logits = self.scratch.host_logits_pin.borrow();
+        self.stream
+            .copy_to_host(&self.scratch.logits_f32, &h_logits)
+            .map_err(|e| e.to_string())?;
+        Ok(sample_logits_f32(
+            h_logits.as_slice().map_err(|e| e.to_string())?,
+            req.temperature,
+            req.top_p,
+            req.min_p,
+            rng,
+        ))
+    }
+
+    fn enqueue_decode_m1(&self, greedy: bool, allow_profile: bool) -> Result<(), String> {
+        let capture_taps = greedy && self.dflash2.is_some();
+        self.enqueue_target_forward(1, 0, true, false, capture_taps, allow_profile)?;
+        self.enqueue_target_lm_head_m1(&self.scratch.normed, greedy)
+    }
+
     fn run_decode_m1(
         &mut self,
         pos: usize,
         token_id: i32,
-        temperature: f32,
-        top_p: f32,
-        min_p: f32,
+        req: &GenerateRequest,
         rng: &mut u64,
         use_graph: bool,
     ) -> Result<i32, String> {
-        let greedy = temperature <= 0.0;
-        {
-            let mut h_tok = self.scratch.host_tokens_pin.borrow_mut();
-            h_tok.as_mut_slice().map_err(|e| e.to_string())?[0] = token_id;
-            self.stream
-                .copy_from_host_prefix_async(&h_tok, &self.scratch.token_ids, 1)
-                .map_err(|e| e.to_string())?;
-        }
-        {
-            let mut h_pos = self.scratch.host_pos_pin.borrow_mut();
-            h_pos.as_mut_slice().map_err(|e| e.to_string())?[0] = pos as i32;
-            self.stream
-                .copy_from_host_async(&h_pos, &self.scratch.d_pos)
-                .map_err(|e| e.to_string())?;
-        }
-
-        if greedy {
-            if use_graph {
-                if self.graph_decode_m1_greedy.is_none() {
-                    self.stream
-                        .begin_capture(CaptureMode::ThreadLocal)
-                        .map_err(|e| format!("begin_capture m1 greedy: {e}"))?;
-                    let body = (|| {
-                        self.enqueue_target_forward(1, 0, true, false, self.dflash2.is_some(), false)?;
-                        self.enqueue_target_lm_head_argmax(&self.scratch.normed, 1)
-                    })();
-                    let graph = self.stream.end_capture().map_err(|e| format!("end_capture m1 greedy: {e}"))?;
-                    body?;
-                    self.graph_decode_m1_greedy = Some(graph.instantiate().map_err(|e| e.to_string())?);
-                }
-                self.stream
-                    .launch_graph(self.graph_decode_m1_greedy.as_ref().unwrap())
-                    .map_err(|e| e.to_string())?;
-            } else {
-                self.enqueue_target_forward(1, 0, true, false, self.dflash2.is_some(), true)?;
-                self.enqueue_target_lm_head_argmax(&self.scratch.normed, 1)?;
+        self.upload_target_step(&[token_id], pos)?;
+        let greedy = req.temperature <= 0.0;
+        if use_graph {
+            let (slot, label) = if greedy { (0, "m1 greedy") } else { (1, "m1 logits") };
+            if self.graph_decode_m1[slot].is_none() {
+                self.graph_decode_m1[slot] =
+                    Some(self.capture_graph(label, || self.enqueue_decode_m1(greedy, false))?);
             }
-            let h_out = self.scratch.host_argmax_pin.borrow();
             self.stream
-                .copy_to_host_range_len(&self.scratch.argmax_out, 0, &h_out, 1)
+                .launch_graph(self.graph_decode_m1[slot].as_ref().unwrap())
                 .map_err(|e| e.to_string())?;
-            Ok(h_out.as_slice().map_err(|e| e.to_string())?[0])
         } else {
-            if use_graph {
-                if self.graph_decode_m1_logits.is_none() {
-                    self.stream
-                        .begin_capture(CaptureMode::ThreadLocal)
-                        .map_err(|e| format!("begin_capture m1 logits: {e}"))?;
-                    let body = (|| {
-                        self.enqueue_target_forward(1, 0, true, false, false, false)?;
-                        self.enqueue_target_lm_head_logits_m1(&self.scratch.normed)
-                    })();
-                    let graph = self.stream.end_capture().map_err(|e| format!("end_capture m1 logits: {e}"))?;
-                    body?;
-                    self.graph_decode_m1_logits = Some(graph.instantiate().map_err(|e| e.to_string())?);
-                }
-                self.stream
-                    .launch_graph(self.graph_decode_m1_logits.as_ref().unwrap())
-                    .map_err(|e| e.to_string())?;
-            } else {
-                self.enqueue_target_forward(1, 0, true, false, false, true)?;
-                self.enqueue_target_lm_head_logits_m1(&self.scratch.normed)?;
-            }
-            let h_logits = self.scratch.host_logits_pin.borrow();
-            self.stream
-                .copy_to_host(&self.scratch.logits_f32, &h_logits)
-                .map_err(|e| e.to_string())?;
-            Ok(sample_logits_f32(
-                h_logits.as_slice().map_err(|e| e.to_string())?,
-                temperature,
-                top_p,
-                min_p,
-                rng,
-            ))
+            self.enqueue_decode_m1(greedy, true)?;
         }
+        self.read_next_token(req, rng)
     }
 
     fn run_dflash2_draft_m8(
@@ -3372,44 +2895,27 @@ impl<'ctx> Qwen38Engine<'ctx> {
         anchor_tok: i32,
         use_graph: bool,
     ) -> Result<[i32; DFLASH2_DRAFT_K], String> {
-        let (mask_id, ctx_len) = {
-            let df = self.dflash2.as_ref().ok_or("DFlash2 not loaded")?;
-            (df.cfg.mask_token_id, df.ctx_len)
-        };
         {
-            let df = self.dflash2.as_ref().unwrap();
+            let df = self.dflash2.as_ref().ok_or("DFlash2 not loaded")?;
             let mut h_tok = df.host_df_tokens_pin.borrow_mut();
             let sl = h_tok.as_mut_slice().map_err(|e| e.to_string())?;
             sl[0] = anchor_tok;
-            for item in &mut sl[1..DFLASH2_BLOCK_M] {
-                *item = mask_id;
-            }
+            sl[1..DFLASH2_BLOCK_M].fill(df.cfg.mask_token_id);
             self.stream
                 .copy_from_host_async(&h_tok, &df.df_token_ids)
                 .map_err(|e| e.to_string())?;
             let mut h_ctx = df.host_ctx_len_pin.borrow_mut();
-            h_ctx.as_mut_slice().map_err(|e| e.to_string())?[0] = ctx_len as i32;
+            h_ctx.as_mut_slice().map_err(|e| e.to_string())?[0] = df.ctx_len as i32;
             self.stream
                 .copy_from_host_async(&h_ctx, &df.d_ctx_len)
                 .map_err(|e| e.to_string())?;
         }
-        {
-            let mut h_pos = self.scratch.host_pos_pin.borrow_mut();
-            h_pos.as_mut_slice().map_err(|e| e.to_string())?[0] = pos as i32;
-            self.stream
-                .copy_from_host_async(&h_pos, &self.scratch.d_pos)
-                .map_err(|e| e.to_string())?;
-        }
+        self.upload_pos(pos)?;
 
         if use_graph {
             if self.graph_dflash2_draft_m8.is_none() {
-                self.stream
-                    .begin_capture(CaptureMode::ThreadLocal)
-                    .map_err(|e| format!("begin_capture dflash2 m8: {e}"))?;
-                let body = self.enqueue_dflash2_draft_m8(false);
-                let graph = self.stream.end_capture().map_err(|e| format!("end_capture dflash2 m8: {e}"))?;
-                body?;
-                self.graph_dflash2_draft_m8 = Some(graph.instantiate().map_err(|e| e.to_string())?);
+                self.graph_dflash2_draft_m8 =
+                    Some(self.capture_graph("dflash2 m8", || self.enqueue_dflash2_draft_m8(false))?);
             }
             self.stream
                 .launch_graph(self.graph_dflash2_draft_m8.as_ref().unwrap())
@@ -3417,15 +2923,12 @@ impl<'ctx> Qwen38Engine<'ctx> {
         } else {
             self.enqueue_dflash2_draft_m8(true)?;
         }
+        self.read_argmax()
+    }
 
-        let h_out = self.scratch.host_argmax_pin.borrow();
-        self.stream
-            .copy_to_host_range_len(&self.scratch.argmax_out, 0, &h_out, DFLASH2_DRAFT_K)
-            .map_err(|e| e.to_string())?;
-        let sl = h_out.as_slice().map_err(|e| e.to_string())?;
-        let mut drafts = [0i32; DFLASH2_DRAFT_K];
-        drafts.copy_from_slice(&sl[..DFLASH2_DRAFT_K]);
-        Ok(drafts)
+    fn enqueue_target_verify_m8(&self, allow_profile: bool) -> Result<(), String> {
+        self.enqueue_target_forward(DFLASH2_BLOCK_M, 0, true, true, true, allow_profile)?;
+        self.enqueue_target_lm_head_argmax(&self.scratch.normed, DFLASH2_BLOCK_M)
     }
 
     fn run_target_verify_m8(
@@ -3434,61 +2937,23 @@ impl<'ctx> Qwen38Engine<'ctx> {
         tokens: &[i32; DFLASH2_BLOCK_M],
         use_graph: bool,
     ) -> Result<[i32; DFLASH2_BLOCK_M], String> {
-        {
-            let mut h_tok = self.scratch.host_tokens_pin.borrow_mut();
-            h_tok.as_mut_slice().map_err(|e| e.to_string())?.copy_from_slice(tokens);
-            self.stream
-                .copy_from_host_prefix_async(&h_tok, &self.scratch.token_ids, DFLASH2_BLOCK_M)
-                .map_err(|e| e.to_string())?;
-        }
-        {
-            let mut h_pos = self.scratch.host_pos_pin.borrow_mut();
-            h_pos.as_mut_slice().map_err(|e| e.to_string())?[0] = pos as i32;
-            self.stream
-                .copy_from_host_async(&h_pos, &self.scratch.d_pos)
-                .map_err(|e| e.to_string())?;
-        }
-
+        self.upload_target_step(tokens, pos)?;
         if use_graph {
             if self.graph_verify_m8_greedy.is_none() {
-                self.stream
-                    .begin_capture(CaptureMode::ThreadLocal)
-                    .map_err(|e| format!("begin_capture verify m8: {e}"))?;
-                let body = (|| {
-                    self.enqueue_target_forward(DFLASH2_BLOCK_M, 0, true, true, true, false)?;
-                    self.enqueue_target_lm_head_argmax(&self.scratch.normed, DFLASH2_BLOCK_M)
-                })();
-                let graph = self.stream.end_capture().map_err(|e| format!("end_capture verify m8: {e}"))?;
-                body?;
-                self.graph_verify_m8_greedy = Some(graph.instantiate().map_err(|e| e.to_string())?);
+                self.graph_verify_m8_greedy =
+                    Some(self.capture_graph("verify m8", || self.enqueue_target_verify_m8(false))?);
             }
             self.stream
                 .launch_graph(self.graph_verify_m8_greedy.as_ref().unwrap())
                 .map_err(|e| e.to_string())?;
         } else {
-            self.enqueue_target_forward(DFLASH2_BLOCK_M, 0, true, true, true, true)?;
-            self.enqueue_target_lm_head_argmax(&self.scratch.normed, DFLASH2_BLOCK_M)?;
+            self.enqueue_target_verify_m8(true)?;
         }
-
-        let h_out = self.scratch.host_argmax_pin.borrow();
-        self.stream
-            .copy_to_host_range_len(&self.scratch.argmax_out, 0, &h_out, DFLASH2_BLOCK_M)
-            .map_err(|e| e.to_string())?;
-        let sl = h_out.as_slice().map_err(|e| e.to_string())?;
-        let mut verified = [0i32; DFLASH2_BLOCK_M];
-        verified.copy_from_slice(&sl[..DFLASH2_BLOCK_M]);
-        Ok(verified)
+        self.read_argmax()
     }
 
-    /// Generates completion tokens for `req`, invoking `on_token(id)` for every emitted token.
-    pub fn generate<F>(
-        &mut self,
-        req: &GenerateRequest,
-        mut on_token: F,
-    ) -> Result<(Vec<i32>, GenerateStats), String>
-    where
-        F: FnMut(i32),
-    {
+    /// Generates completion tokens for `req`.
+    pub fn generate(&mut self, req: &GenerateRequest) -> Result<(Vec<i32>, GenerateStats), String> {
         if req.prompt_ids.is_empty() {
             return Err("prompt_ids must be non-empty".to_owned());
         }
@@ -3535,110 +3000,44 @@ impl<'ctx> Qwen38Engine<'ctx> {
             )
             .map_err(|e| e.to_string())?;
         let mut rng = req.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let first_tok = if req.temperature <= 0.0 {
-            self.enqueue_target_lm_head_argmax(&self.scratch.final_row, 1)?;
-            let h_out = self.scratch.host_argmax_pin.borrow();
-            self.stream
-                .copy_to_host_range_len(&self.scratch.argmax_out, 0, &h_out, 1)
-                .map_err(|e| e.to_string())?;
-            h_out.as_slice().map_err(|e| e.to_string())?[0]
-        } else {
-            self.enqueue_target_lm_head_logits_m1(&self.scratch.final_row)?;
-            let h_logits = self.scratch.host_logits_pin.borrow();
-            self.stream
-                .copy_to_host(&self.scratch.logits_f32, &h_logits)
-                .map_err(|e| e.to_string())?;
-            sample_logits_f32(
-                h_logits.as_slice().map_err(|e| e.to_string())?,
-                req.temperature,
-                req.top_p,
-                req.min_p,
-                &mut rng,
-            )
-        };
+        self.enqueue_target_lm_head_m1(&self.scratch.final_row, req.temperature <= 0.0)?;
+        let first_tok = self.read_next_token(req, &mut rng)?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         // 2. Decode Loop (`M=1` or `M=8` DFlash2 speculative verify + rollback)
         let t_decode = Instant::now();
-        let mut emitted = Vec::with_capacity(req.max_tokens);
-        let mut finish_reason = "length".to_owned();
+        let mut completion = Completion {
+            tokens: Vec::with_capacity(req.max_tokens),
+            finish_reason: "length".to_owned(),
+            max_tokens: req.max_tokens,
+            eos_ids: &req.eos_ids,
+            think_open_id: req.think_open_id,
+            think_close_id: req.think_close_id,
+            think_cap: resolve_thinking_budget(
+                req.max_tokens,
+                req.thinking_budget,
+                req.thinking_answer_reserve,
+            ),
+            think_tokens: 0,
+            in_think: req.prompt_opens_think,
+        };
         let mut dflash2_accepted = 0usize;
         let mut dflash2_proposed = 0usize;
 
-        let effective_think_cap = resolve_thinking_budget(
-            req.max_tokens,
-            req.thinking_budget,
-            req.thinking_answer_reserve,
-        );
-        let mut in_think = req.prompt_opens_think;
-        let mut think_tokens = 0usize;
-
-        let mut emit_one = |tok: i32,
-                            emitted: &mut Vec<i32>,
-                            in_think: &mut bool,
-                            think_tokens: &mut usize,
-                            finish: &mut String|
-         -> (i32, bool) {
-            let mut actual = tok;
-            if *in_think {
-                *think_tokens += 1;
-                if let (Some(cap), Some(close_id)) = (effective_think_cap, req.think_close_id)
-                    && *think_tokens >= cap
-                    && actual != close_id
-                {
-                    actual = close_id;
-                }
-            }
-            if Some(actual) == req.think_open_id {
-                *in_think = true;
-            } else if Some(actual) == req.think_close_id {
-                *in_think = false;
-            }
-            if req.eos_ids.contains(&actual) {
-                *finish = "stop".to_owned();
-                return (actual, false);
-            }
-            emitted.push(actual);
-            on_token(actual);
-            (actual, emitted.len() < req.max_tokens)
-        };
-
-        let (mut cur_tok, keep_going_first) = emit_one(
-            first_tok,
-            &mut emitted,
-            &mut in_think,
-            &mut think_tokens,
-            &mut finish_reason,
-        );
-        if !keep_going_first {
-            let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-            return Ok((
-                emitted.clone(),
-                GenerateStats {
-                    prompt_tokens: total_p,
-                    generated_tokens: emitted.len(),
-                    prefill_ms,
-                    decode_ms,
-                    decode_tok_s: 0.0,
-                    dflash2_accepted: 0,
-                    dflash2_proposed: 0,
-                    finish_reason,
-                },
-            ));
-        }
+        let (mut cur_tok, keep_going_first) = completion.push(first_tok, &mut |_| true);
 
         let use_graph = req.use_cuda_graphs && self.default_cuda_graphs;
-        while emitted.len() < req.max_tokens {
-            let remaining = req.max_tokens - emitted.len();
-            let near_think_cap = in_think
-                && effective_think_cap
-                    .is_some_and(|cap| think_tokens + DFLASH2_BLOCK_M >= cap);
+        'decode: while keep_going_first && completion.tokens.len() < req.max_tokens {
+            let remaining = req.max_tokens - completion.tokens.len();
+            let near_think_cap = completion.near_think_cap(DFLASH2_BLOCK_M);
             let fits_block = self.seq_len + DFLASH2_BLOCK_M <= self.max_context;
 
-            if profile_round_enabled() && can_dflash2 && !use_graph && emitted.len() == 1 {
-                let base_pos = self.seq_len;
+            let profile_round = profile_round_enabled() && !use_graph && completion.tokens.len() == 1;
+            let base_pos = self.seq_len;
+
+            let round = if can_dflash2 && (profile_round || (!near_think_cap && remaining >= 2 && fits_block)) {
                 let t0 = Instant::now();
-                let drafts = self.run_dflash2_draft_m8(base_pos, cur_tok, false)?;
+                let drafts = self.run_dflash2_draft_m8(base_pos, cur_tok, use_graph)?;
                 let draft_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 dflash2_proposed += DFLASH2_DRAFT_K;
 
@@ -3646,56 +3045,14 @@ impl<'ctx> Qwen38Engine<'ctx> {
                 verify_in[0] = cur_tok;
                 verify_in[1..DFLASH2_BLOCK_M].copy_from_slice(&drafts);
                 let t1 = Instant::now();
-                let verified = self.run_target_verify_m8(base_pos, &verify_in, false)?;
-                let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-                let accepted = count_accepted_drafts(&drafts, &verified);
-                dflash2_accepted += accepted;
-                let t2 = Instant::now();
-                if accepted < DFLASH2_DRAFT_K {
-                    self.restore_gdn_snapshot_slot(accepted)?;
-                }
-                let committed = accepted + 1;
-                self.seq_len = base_pos + committed;
-                self.dflash2_commit_taps(base_pos, committed)?;
-                self.stream.synchronize().map_err(|e| e.to_string())?;
-                let commit_ms = t2.elapsed().as_secs_f64() * 1000.0;
-                eprintln!(
-                    "[QWEN38_PROFILE] round1 (no-graph): draft={draft_ms:.2}ms verify={verify_ms:.2}ms commit+rb={commit_ms:.2}ms (accepted={accepted})"
-                );
-                let mut keep_going = true;
-                for &t in &drafts[..accepted] {
-                    let (_, cont) = emit_one(t, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason);
-                    if !cont {
-                        keep_going = false;
-                        break;
-                    }
-                }
-                if !keep_going {
-                    break;
-                }
-                let bonus = verified[accepted];
-                let (actual_bonus, cont_bonus) = emit_one(bonus, &mut emitted, &mut in_think, &mut think_tokens, &mut finish_reason);
-                cur_tok = actual_bonus;
-                if !cont_bonus {
-                    break;
-                }
-                continue;
-            }
-            if can_dflash2 && !near_think_cap && remaining >= 2 && fits_block {
-                let base_pos = self.seq_len;
-                let drafts = self.run_dflash2_draft_m8(base_pos, cur_tok, use_graph)?;
-                dflash2_proposed += DFLASH2_DRAFT_K;
-
-                let mut verify_in = [0i32; DFLASH2_BLOCK_M];
-                verify_in[0] = cur_tok;
-                verify_in[1..DFLASH2_BLOCK_M].copy_from_slice(&drafts);
                 let verified = self.run_target_verify_m8(base_pos, &verify_in, use_graph)?;
+                let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
                 let accepted = count_accepted_drafts(&drafts, &verified);
                 dflash2_accepted += accepted;
 
                 // Zero-replay GDN rollback from snapshot slot `accepted`!
+                let t2 = Instant::now();
                 if accepted < DFLASH2_DRAFT_K {
                     self.restore_gdn_snapshot_slot(accepted)?;
                 }
@@ -3704,83 +3061,44 @@ impl<'ctx> Qwen38Engine<'ctx> {
 
                 // Commit the `accepted + 1` verified target taps into DFlash2's SWA ring KV
                 self.dflash2_commit_taps(base_pos, committed)?;
-
-                let mut keep_going = true;
-                for &t in &drafts[..accepted] {
-                    let (_, cont) = emit_one(
-                        t,
-                        &mut emitted,
-                        &mut in_think,
-                        &mut think_tokens,
-                        &mut finish_reason,
+                if profile_round {
+                    self.stream.synchronize().map_err(|e| e.to_string())?;
+                    let commit_ms = t2.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "[QWEN38_PROFILE] round1 (no-graph): draft={draft_ms:.2}ms verify={verify_ms:.2}ms commit+rb={commit_ms:.2}ms (accepted={accepted})"
                     );
-                    if !cont {
-                        keep_going = false;
-                        break;
-                    }
                 }
-                if !keep_going {
-                    break;
-                }
-                let bonus = verified[accepted];
-                let (actual_bonus, cont_bonus) = emit_one(
-                    bonus,
-                    &mut emitted,
-                    &mut in_think,
-                    &mut think_tokens,
-                    &mut finish_reason,
-                );
-                cur_tok = actual_bonus;
-                if !cont_bonus {
-                    break;
-                }
+                verified[..committed].to_vec()
             } else {
-                let base_pos = self.seq_len;
-                let next_tok = self.run_decode_m1(
-                    base_pos,
-                    cur_tok,
-                    req.temperature,
-                    req.top_p,
-                    req.min_p,
-                    &mut rng,
-                    use_graph,
-                )?;
+                let next_tok = self.run_decode_m1(base_pos, cur_tok, req, &mut rng, use_graph)?;
                 self.seq_len += 1;
                 if can_dflash2 {
                     self.dflash2_commit_taps(base_pos, 1)?;
                 }
-                let (actual, cont) = emit_one(
-                    next_tok,
-                    &mut emitted,
-                    &mut in_think,
-                    &mut think_tokens,
-                    &mut finish_reason,
-                );
+                vec![next_tok]
+            };
+            for tok in round {
+                let (actual, keep_going) = completion.push(tok, &mut |_| true);
                 cur_tok = actual;
-                if !cont {
-                    break;
+                if !keep_going {
+                    break 'decode;
                 }
             }
         }
 
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-        let gen_n = emitted.len();
-        let decode_tok_s = if decode_ms > 0.0 && gen_n > 1 {
-            (gen_n - 1) as f64 / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
+        let generated_tokens = completion.tokens.len();
         Ok((
-            emitted,
+            completion.tokens,
             GenerateStats {
                 prompt_tokens: total_p,
-                generated_tokens: gen_n,
+                generated_tokens,
                 prefill_ms,
                 decode_ms,
-                decode_tok_s,
+                decode_tok_s: decode_tok_s(generated_tokens, decode_ms),
                 dflash2_accepted,
                 dflash2_proposed,
-                finish_reason,
+                finish_reason: completion.finish_reason,
             },
         ))
     }
@@ -3857,9 +3175,9 @@ mod tests {
             (122, 976, 1952, 61, 64, 16),
             (126, 1008, 2016, 63, 64, 16),
         ] {
-            assert_eq!(q38_argmax_splits(sms), exp_p8);
-            assert_eq!(q38_persistent_grid_8(100_000, sms), exp_p8);
-            assert_eq!(q38_persistent_grid_16(100_000, sms), exp_p16);
+            assert_eq!(argmax_splits(sms), exp_p8);
+            assert_eq!(persistent_grid_8(100_000, sms), exp_p8);
+            assert_eq!(persistent_grid_16(100_000, sms), exp_p16);
             assert_eq!(q38_gqa_decode_splits(sms, 4), exp_gqa);
             assert_eq!(q38_gdn_conv_block_dim(sms), exp_conv_blk);
             assert_eq!(q38_gdn_restore_sub_tiles(sms, 48), exp_restore);

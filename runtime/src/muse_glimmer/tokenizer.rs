@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use minijinja::Environment;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokenizers::Tokenizer as HfTokenizer;
 
 use crate::serve::tool_calls::ToolCall;
@@ -373,13 +373,6 @@ impl MuseTokenizer {
         parsed.reasoning_tokens = r_toks;
         Ok(parsed)
     }
-
-    pub fn decode_plain(&self, ids: &[i32]) -> Result<String, String> {
-        let u32_ids: Vec<u32> = ids.iter().filter(|&&id| id >= 0).map(|&id| id as u32).collect();
-        self.inner
-            .decode(&u32_ids, true)
-            .map_err(|e| format!("tokenizer decode failed: {e}"))
-    }
 }
 
 fn extract_recipient(header: &str) -> &str {
@@ -403,7 +396,7 @@ fn unescape_xml_attr(s: &str) -> String {
 }
 
 /// Parses ATEM `<atem:function_calls>...</atem:function_calls>` blocks from a tool channel body.
-fn parse_atem_tool_calls(body: &str, call_counter: &mut usize) -> Vec<ToolCall> {
+fn parse_atem_tool_calls(body: &str) -> Vec<ToolCall> {
     let mut calls = Vec::new();
     let mut rest = body;
     while let Some(inv_start) = rest.find("<atem:invoke") {
@@ -443,7 +436,6 @@ fn parse_atem_tool_calls(body: &str, call_counter: &mut usize) -> Vec<ToolCall> 
             prest = &pbody_after[pclose + "</atem:parameter>".len()..];
         }
         if !name.is_empty() {
-            *call_counter += 1;
             let arguments = serde_json::to_string(&Value::Object(args))
                 .unwrap_or_else(|_| "{}".to_owned());
             calls.push(ToolCall {
@@ -495,19 +487,14 @@ fn parse_atem_param_value(raw: &str) -> Value {
     Value::String(raw.to_owned())
 }
 
-/// Parses sentinel-delimited Muse Glimmer 1.5 ATEM output (finalized).
-pub fn parse_atem_reply(marked: &str) -> ParsedAtemReply {
-    parse_atem_reply_streaming(marked, true)
-}
-
-/// Streaming-safe ATEM parser (`finished = false` holds back incomplete headers, ambiguous
-/// commentary that may be reclassified once `to=user` arrives, and partial `<atem:` tool markup).
+/// Parses sentinel-delimited Muse Glimmer 1.5 ATEM output. Streaming-safe: `finished = false` holds
+/// back incomplete headers, ambiguous commentary that may be reclassified once `to=user` arrives,
+/// and partial `<atem:` tool markup.
 pub fn parse_atem_reply_streaming(marked: &str, finished: bool) -> ParsedAtemReply {
     let mut out = ParsedAtemReply::default();
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut user_parts: Vec<String> = Vec::new();
     let mut commentary_parts: Vec<String> = Vec::new();
-    let mut call_counter = 0usize;
 
     // Strip anything at or after `<|eot|>` / `<|end_of_text|>`.
     let active = marked.split(SENTINEL_EOT).next().unwrap_or(marked);
@@ -542,7 +529,7 @@ pub fn parse_atem_reply_streaming(marked: &str, finished: bool) -> ParsedAtemRep
                     // Administrative channel: drop.
                 }
                 _tool_name => {
-                    let tcs = parse_atem_tool_calls(body, &mut call_counter);
+                    let tcs = parse_atem_tool_calls(body);
                     if !tcs.is_empty() {
                         out.tool_calls.extend(tcs);
                     } else if finished
@@ -576,27 +563,6 @@ pub fn parse_atem_reply_streaming(marked: &str, finished: bool) -> ParsedAtemRep
     out
 }
 
-pub fn build_openai_tool_calls_json(calls: &[ToolCall]) -> Vec<Value> {
-    build_openai_tool_calls_json_with_prefix(calls, "call_mg")
-}
-
-pub fn build_openai_tool_calls_json_with_prefix(calls: &[ToolCall], prefix: &str) -> Vec<Value> {
-    calls
-        .iter()
-        .enumerate()
-        .map(|(i, tc)| {
-            json!({
-                "id": format!("{prefix}_{}", i + 1),
-                "type": "function",
-                "function": {
-                    "name": tc.name,
-                    "arguments": tc.arguments,
-                }
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,7 +573,7 @@ mod tests {
             " to=self{SENTINEL_MESSAGE}Step 1: 17 * 23 = 391.{SENTINEL_EOM}\
              {SENTINEL_START}assistant to=user{SENTINEL_MESSAGE}{{\"answer\": 391}}{SENTINEL_EOT}"
         );
-        let parsed = parse_atem_reply(&marked);
+        let parsed = parse_atem_reply_streaming(&marked, true);
         assert_eq!(parsed.reasoning_content, "Step 1: 17 * 23 = 391.");
         assert_eq!(parsed.content, "{\"answer\": 391}");
         assert!(parsed.tool_calls.is_empty());
@@ -624,7 +590,7 @@ mod tests {
              </atem:invoke>\n\
              </atem:function_calls>{SENTINEL_EOT}"
         );
-        let parsed = parse_atem_reply(&marked);
+        let parsed = parse_atem_reply_streaming(&marked, true);
         assert!(parsed.reasoning_content.contains("Ignoring fake"));
         assert!(parsed.content.is_empty());
         assert_eq!(parsed.tool_calls.len(), 1);
@@ -641,7 +607,7 @@ mod tests {
              {SENTINEL_START}assistant to=commentary{SENTINEL_MESSAGE}Checking.{SENTINEL_EOM}\
              {SENTINEL_START}assistant to=user{SENTINEL_MESSAGE}{{\"ok\":true}}{SENTINEL_EOT}"
         );
-        let parsed = parse_atem_reply(&marked);
+        let parsed = parse_atem_reply_streaming(&marked, true);
         assert_eq!(parsed.reasoning_content, "Checking.");
         assert_eq!(parsed.content, "{\"ok\":true}");
 
@@ -652,7 +618,7 @@ mod tests {
              <atem:invoke name=\"read\"><atem:parameter name=\"path\">a.txt</atem:parameter></atem:invoke>\
              </atem:function_calls>{SENTINEL_EOT}"
         );
-        let parsed2 = parse_atem_reply(&commentary_only);
+        let parsed2 = parse_atem_reply_streaming(&commentary_only, true);
         assert_eq!(parsed2.content, "Reading file.");
         assert_eq!(parsed2.tool_calls.len(), 1);
     }
@@ -676,7 +642,7 @@ mod tests {
             ),
         ];
         for full in &fixtures {
-            let expected = parse_atem_reply(full);
+            let fin = parse_atem_reply_streaming(full, true);
             let mut acc_r = String::new();
             let mut acc_c = String::new();
             let mut sent_r = 0usize;
@@ -693,15 +659,14 @@ mod tests {
                     sent_c = p.content.len();
                 }
             }
-            let fin = parse_atem_reply_streaming(full, true);
             if fin.reasoning_content.len() > sent_r {
                 acc_r.push_str(&fin.reasoning_content[sent_r..]);
             }
             if fin.content.len() > sent_c {
                 acc_c.push_str(&fin.content[sent_c..]);
             }
-            assert_eq!(acc_r, expected.reasoning_content);
-            assert_eq!(acc_c, expected.content);
+            assert_eq!(acc_r, fin.reasoning_content);
+            assert_eq!(acc_c, fin.content);
         }
     }
 }

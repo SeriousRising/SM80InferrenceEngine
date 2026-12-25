@@ -5,7 +5,7 @@
 //! Each replica owns its engine, tokenizers, scheduler, and prefix cache.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -15,7 +15,6 @@ use super::http::{
     Event, GroupLeaseCleanup, InFlight, Job, WakeOnDrop, WakingSender, WorkerHandle,
 };
 use super::openai::{ApiError, ChatRequest};
-use super::thinking::ReplyFormat;
 
 /// Chunk size in canonicalized prompt bytes (~64 tokens) for prefix-affinity hashing.
 const PREFIX_BLOCK_BYTES: usize = 256;
@@ -130,7 +129,6 @@ struct ReplicaEntry {
     jobs: Arc<WakingSender<Job>>,
     inflight: Arc<AtomicUsize>,
     dead: Arc<AtomicBool>,
-    routed_total: AtomicU64,
 }
 
 #[derive(Clone, Debug)]
@@ -215,8 +213,6 @@ pub struct DpRouter {
     replica_capacity: usize,
     /// Shared queue allowance on top of healthy replica active slots.
     max_queued: usize,
-    /// Total admission cap (`replicas.len() * replica_capacity + max_queued`).
-    total_limit: usize,
     /// Whether prefix-affinity routing is active (enabled only when replica
     /// prefix caching is enabled, i.e. `prefix_cache > 0`). When false,
     /// requests balance strictly by load and free capacity.
@@ -229,8 +225,7 @@ impl DpRouter {
     /// Builds a router over one or more independent replica workers.
     ///
     /// Prefix-affinity routing defaults to off (`prefix_cache == 0`); call
-    /// [`Self::with_prefix_cache`] or [`Self::with_prefix_affinity`] when
-    /// replicas retain prefix cache entries.
+    /// [`Self::with_prefix_cache`] when replicas retain prefix cache entries.
     pub fn new(
         workers: &[WorkerHandle],
         replica_capacity: usize,
@@ -239,76 +234,33 @@ impl DpRouter {
         if workers.is_empty() {
             return Err("DpRouter requires at least one worker replica".to_owned());
         }
-        if workers.len() == 1 {
-            return Ok(Self::single(&workers[0], replica_capacity, max_queued));
-        }
-        let cap = replica_capacity.max(1);
-        let total_limit = workers.len().saturating_mul(cap).saturating_add(max_queued);
+        // `dispatch` counts a request to a single replica only on that replica.
+        let total_inflight = match workers {
+            [worker] => Arc::clone(&worker.inflight),
+            _ => Arc::new(AtomicUsize::new(0)),
+        };
         let replicas = workers
             .iter()
             .map(|worker| ReplicaEntry {
                 jobs: Arc::clone(&worker.jobs),
                 inflight: Arc::clone(&worker.inflight),
                 dead: Arc::clone(&worker.dead),
-                routed_total: AtomicU64::new(0),
             })
             .collect();
         Ok(Self {
             replicas,
-            replica_capacity: cap,
+            replica_capacity: replica_capacity.max(1),
             max_queued,
-            total_limit,
             prefix_affinity: false,
-            total_inflight: Arc::new(AtomicUsize::new(0)),
+            total_inflight,
             state: Arc::new(Mutex::new(RouterState::new(workers.len()))),
         })
-    }
-
-    /// Wraps a single [`WorkerHandle`] with zero routing overhead (`dp == 1`).
-    pub fn single(worker: &WorkerHandle, replica_capacity: usize, max_queued: usize) -> Self {
-        let cap = replica_capacity.max(1);
-        Self {
-            replicas: vec![ReplicaEntry {
-                jobs: Arc::clone(&worker.jobs),
-                inflight: Arc::clone(&worker.inflight),
-                dead: Arc::clone(&worker.dead),
-                routed_total: AtomicU64::new(0),
-            }],
-            replica_capacity: cap,
-            max_queued,
-            total_limit: cap.saturating_add(max_queued),
-            prefix_affinity: false,
-            total_inflight: Arc::clone(&worker.inflight),
-            state: Arc::new(Mutex::new(RouterState::new(1))),
-        }
     }
 
     /// Enables prefix-affinity routing iff replica prefix caching is enabled (`entries > 0`).
     pub fn with_prefix_cache(mut self, entries: usize) -> Self {
         self.prefix_affinity = entries > 0;
         self
-    }
-
-    /// Explicitly toggles prefix-affinity routing.
-    pub fn with_prefix_affinity(mut self, enabled: bool) -> Self {
-        self.prefix_affinity = enabled;
-        self
-    }
-
-    pub fn prefix_affinity(&self) -> bool {
-        self.prefix_affinity
-    }
-
-    pub fn dp(&self) -> usize {
-        self.replicas.len()
-    }
-
-    pub fn replica_capacity(&self) -> usize {
-        self.replica_capacity
-    }
-
-    pub fn total_limit(&self) -> usize {
-        self.total_limit
     }
 
     pub fn total_inflight(&self) -> usize {
@@ -319,13 +271,6 @@ impl DpRouter {
         self.replicas
             .get(replica)
             .map_or(0, |r| r.inflight.load(Ordering::Acquire))
-    }
-
-    pub fn replica_routed_counts(&self) -> Vec<u64> {
-        self.replicas
-            .iter()
-            .map(|r| r.routed_total.load(Ordering::Relaxed))
-            .collect()
     }
 
     pub fn healthy_replicas(&self) -> usize {
@@ -426,7 +371,6 @@ impl DpRouter {
         events: mpsc::UnboundedSender<Event>,
         cancel: Arc<AtomicBool>,
         tokenize_only: bool,
-        reply_format: ReplyFormat,
     ) -> Result<Option<WakeOnDrop>, ApiError> {
         if self.all_dead() {
             return Err(ApiError::unavailable(
@@ -437,20 +381,19 @@ impl DpRouter {
         // Fast single-replica path (`dp == 1`): zero mutex contention or prefix hashing.
         if self.replicas.len() == 1 {
             let replica = &self.replicas[0];
-            if replica.inflight.fetch_add(1, Ordering::AcqRel) >= self.total_limit {
+            let limit = self.replica_capacity.saturating_add(self.max_queued);
+            if replica.inflight.fetch_add(1, Ordering::AcqRel) >= limit {
                 replica.inflight.fetch_sub(1, Ordering::AcqRel);
                 return Err(ApiError::too_many_requests(
                     "the native engine is at capacity and its queue is full",
                 ));
             }
-            replica.routed_total.fetch_add(1, Ordering::Relaxed);
             let job = Job {
                 request,
                 events,
                 cancel,
                 _inflight: InFlight::single(Arc::clone(&replica.inflight)),
                 tokenize_only,
-                reply_format,
             };
             if replica.jobs.send(job).is_err() {
                 return Err(ApiError::unavailable(
@@ -493,15 +436,11 @@ impl DpRouter {
             let chosen = if tokenize_only {
                 *healthy_indices
                     .iter()
-                    .min_by_key(|&&i| (self.replicas[i].inflight.load(Ordering::Acquire), i))
+                    .min_by_key(|&&i| (self.replica_inflight(i), i))
                     .expect("nonempty healthy")
             } else if let Some(group) = &request.start_group {
-                let existing = state
-                    .group_pins
-                    .get(&group.id)
-                    .map(|pin| (pin.replica, pin.count));
-                match existing {
-                    Some((pinned_replica, _)) => {
+                match state.group_pins.get(&group.id).map(|pin| pin.replica) {
+                    Some(pinned_replica) => {
                         if self.replicas[pinned_replica].dead.load(Ordering::Acquire) {
                             state.group_pins.remove(&group.id);
                             return Err(ApiError::unavailable(
@@ -539,8 +478,7 @@ impl DpRouter {
                             .iter()
                             .copied()
                             .filter(|&i| {
-                                self.replicas[i].inflight.load(Ordering::Acquire) + group.count
-                                    <= self.replica_capacity
+                                self.replica_inflight(i) + group.count <= self.replica_capacity
                             })
                             .collect();
                         let candidates = if fits.is_empty() {
@@ -583,16 +521,14 @@ impl DpRouter {
                 let under_cap: Vec<usize> = healthy_indices
                     .iter()
                     .copied()
-                    .filter(|&i| {
-                        self.replicas[i].inflight.load(Ordering::Acquire) < self.replica_capacity
-                    })
+                    .filter(|&i| self.replica_inflight(i) < self.replica_capacity)
                     .collect();
                 let best = if !under_cap.is_empty() {
                     self.choose_with_affinity(&under_cap, &state, &hashes)
                 } else {
                     *healthy_indices
                         .iter()
-                        .min_by_key(|&&i| (self.replicas[i].inflight.load(Ordering::Acquire), i))
+                        .min_by_key(|&&i| (self.replica_inflight(i), i))
                         .expect("nonempty healthy")
                 };
                 if self.prefix_affinity && !hashes.is_empty() {
@@ -605,9 +541,6 @@ impl DpRouter {
                 .inflight
                 .fetch_add(1, Ordering::AcqRel);
             self.total_inflight.fetch_add(1, Ordering::AcqRel);
-            self.replicas[chosen]
-                .routed_total
-                .fetch_add(1, Ordering::Relaxed);
             (chosen, group_cleanup)
         };
 
@@ -623,7 +556,6 @@ impl DpRouter {
             cancel,
             _inflight: inflight_guard,
             tokenize_only,
-            reply_format,
         };
         if replica.jobs.send(job).is_err() {
             return Err(ApiError::unavailable(
@@ -646,7 +578,7 @@ mod tests {
             let (w1, mut rx1) = WorkerHandle::test_channel();
             let router = DpRouter::new(&[w0, w1], 2, 0)
                 .unwrap()
-                .with_prefix_affinity(affinity);
+                .with_prefix_cache(usize::from(affinity));
             let dispatch = |group: Option<usize>| {
                 let mut body = json!({"messages": [
                     {"role": "system", "content": "common context ".repeat(100)},
@@ -665,13 +597,7 @@ mod tests {
                 )
                 .unwrap();
                 let (events, _receiver) = mpsc::unbounded_channel();
-                router.dispatch(
-                    req,
-                    events,
-                    Arc::new(AtomicBool::new(false)),
-                    false,
-                    ReplyFormat::Qwen,
-                )
+                router.dispatch(req, events, Arc::new(AtomicBool::new(false)), false)
             };
 
             dispatch(None).unwrap();

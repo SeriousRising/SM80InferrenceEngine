@@ -485,7 +485,7 @@ fn python_exported_layer_range_round_trips_with_its_host_table() {
     );
     assert!(package.tensor("layers.2.mlp.experts.w2_weight").is_some());
     assert!(package.tensor("layers.1.ple.kv_proj.weight").is_some());
-    let table = HostTensors::open(&manifest.host_tensors, &directory).unwrap();
+    let table = HostTensors::open_with_device(&manifest.host_tensors, &[], &directory).unwrap();
     let (descriptor, rows) = table
         .get("layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight")
         .unwrap();
@@ -493,12 +493,12 @@ fn python_exported_layer_range_round_trips_with_its_host_table() {
     assert_eq!(rows, (36..72).collect::<Vec<u8>>());
     let mut tampered = manifest.host_tensors.clone();
     tampered[0].offset += 1;
-    assert!(HostTensors::open(&tampered, &directory).is_err());
+    assert!(HostTensors::open_with_device(&tampered, &[], &directory).is_err());
 }
 
 #[test]
 fn standalone_qsa_reference_weights_round_trips_from_python_exporter() {
-    use sm80_runtime::host_tensors::{HostTensors, VerifiedHostCache};
+    use sm80_runtime::host_tensors::HostTensors;
 
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -554,12 +554,10 @@ fn standalone_qsa_reference_weights_round_trips_from_python_exporter() {
     assert!(ref_pkg.manifest().tensors.is_empty());
     assert_eq!(ref_pkg.manifest().device_tensors.len(), 22);
 
-    let mut cache = VerifiedHostCache::new();
-    let host = HostTensors::open_with_device_cached(
+    let host = HostTensors::open_with_device(
         &ref_pkg.manifest().host_tensors,
         &ref_pkg.manifest().device_tensors,
         &ckpt_dir,
-        Some(&mut cache),
     )
     .unwrap();
 

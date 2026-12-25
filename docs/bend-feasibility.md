@@ -75,9 +75,9 @@ For each proof module, the final `ALL PROOFS CHECK` is from **`--verdict` with t
 
 ### Bounded admission policy
 
-[`policy.bend`](../experiments/bend/policy.bend) mirrors `ReferencePolicy::admit` using Nat capacities, usage, and token/cache reservations. [`BUDGET_PROOF.bend`](../experiments/bend/BUDGET_PROOF.bend) proves 13 laws: accepted and rejected transitions preserve request/token/cache bounds from valid usage, admission is monotone under componentwise-smaller usage, rejection changes nothing, and acceptance adds exactly the reservation.
+[`policy.bend`](../experiments/bend/policy.bend) is a bounded admission check using Nat capacities, usage, and token/cache reservations. [`BUDGET_PROOF.bend`](../experiments/bend/BUDGET_PROOF.bend) proves 13 laws: accepted and rejected transitions preserve request/token/cache bounds from valid usage, admission is monotone under componentwise-smaller usage, rejection changes nothing, and acceptance adds exactly the reservation.
 
-The checked-in [`generate_cases.py`](../experiments/bend/generate_cases.py) produces 6,561 exhaustive small-input cases and 2,048 seeded random cases. Compiled JavaScript and `ReferencePolicy` agree on all 8,609. Cargo decodes the committed corpus for the Rust test. The standalone native C executable passes the policy's four boundary examples, and the selected runtime bridge below passes the full corpus.
+The checked-in [`generate_cases.py`](../experiments/bend/generate_cases.py) produces 6,561 exhaustive small-input cases and 2,048 seeded random cases. Compiled JavaScript agrees on all 8,609. The standalone native C executable passes the policy's four boundary examples.
 
 These proofs cover the pure functions, not request-identity lifecycle rules, transport, generated-code behavior outside the tested cases, the Rust implementation generally, or CUDA execution.
 
@@ -85,9 +85,11 @@ These proofs cover the pure functions, not request-identity lifecycle rules, tra
 
 [`lifecycle.bend`](../experiments/bend/lifecycle.bend) models one submission as `Idle`, `Running{started}`, `Cancelling`, or `Released`, with generation-tagged inputs and delivery/release outputs. [`LIFECYCLE_PROOF.bend`](../experiments/bend/LIFECYCLE_PROOF.bend) proves nine laws: stale inputs and early cancellation acknowledgements change nothing; cancellation holds the reservation and suppresses delivery; acknowledgement and worker death release active submissions; and every release enters `Released`. Since `Released` is absorbing and silent, the last two properties imply at-most-once release over arbitrary event sequences.
 
-The checked-in [`generate_lifecycle_cases.mjs`](../experiments/bend/generate_lifecycle_cases.mjs) uses compiled Bend JavaScript to generate all 69,905 sequences of lengths zero through four over eight inputs and matching/stale generations. The Rust differential checks the delivered event, release behavior, and reservation usage at every step; no observable divergence was found. Length four covers submit/cancel/acknowledge/duplicate and submit/worker-death/duplicate paths, but longer sequences are not exhaustively tested. The proofs do not certify generated code, transport, the Rust implementation generally, or multi-submission worker death. Rust cancellation and worker death have no generation parameter, so their stale-generation forms are model-side no-op filters rather than callable Rust API cases; submission/request-ID selection is also outside this per-submission model.
+The checked-in [`generate_lifecycle_cases.mjs`](../experiments/bend/generate_lifecycle_cases.mjs) uses compiled Bend JavaScript to generate all 69,905 sequences of lengths zero through four over eight inputs and matching/stale generations. `check.sh` compares them with the committed trace. Length four covers submit/cancel/acknowledge/duplicate and submit/worker-death/duplicate paths, but longer sequences are not exhaustively tested. The proofs do not certify generated code, transport, the Rust implementation generally, or multi-submission worker death. Submission/request-ID selection is outside this per-submission model.
 
-### Runtime bridge comparison
+### Runtime bridge comparison (removed)
+
+Only `sm80-frontend`, archived at `660fd5d7`, could use this bridge. It was removed on 2026-12-24 with the Rust request lifecycle prototype. The last commit that has both is `ad4c2d3d`. The text below describes the code as it was.
 
 Two CPU mechanisms were prototyped on 2026-11-01. Both validated all 8,609 cases before timing, then measured 20,000 decisions after 1,000 warmups using `cargo run --release --bin bend-policy-bench -- 20000` on an AMD Ryzen 7 9800X3D. The Node comparison used Node v24.19.0; the selected C artifact also compiles with GCC 13.3.
 
@@ -96,11 +98,11 @@ Two CPU mechanisms were prototyped on 2026-11-01. Both validated all 8,609 cases
 | In-process FFI to committed Bend-generated C | 0.020 µs | 0.030 µs |
 | Long-lived Node process, one request/response line per decision | 5.180 µs | 7.900 µs |
 
-For FFI, [`bridge.bend`](../experiments/bend/bridge.bend) returns the pure admission function through an IO wrapper so native compilation retains it. A small shim calls the generated decision directly, without allocating a Bend heap. The generated internal function is not a stable Bend ABI, so the exact C artifact and its shim are committed, regeneration is byte-checked by `check.sh`, and compiler upgrades require rerunning the differential tests. The process mechanism instead uses Bend's documented JavaScript exports and a strict eight-integer line protocol; it isolates crashes but adds transport, malformed-response, process-lifetime, and Node-deployment failure modes.
+For FFI, `bridge.bend` returns the pure admission function through an IO wrapper so native compilation retains it. A small shim calls the generated decision directly, without allocating a Bend heap. The generated internal function is not a stable Bend ABI, so the exact C artifact and its shim are committed, regeneration is byte-checked by `check.sh`, and compiler upgrades require rerunning the differential tests. The process mechanism instead uses Bend's documented JavaScript exports and a strict eight-integer line protocol; it isolates crashes but adds transport, malformed-response, process-lifetime, and Node-deployment failure modes.
 
 **Choice: in-process FFI.** Its median and p99 were about 259× and 263× lower respectively, it needs no runtime process or Node installation, and failure reporting is simpler; its cost is a `cc` build dependency and deliberate coupling to the pinned generated C rather than a supported stable native ABI. The Bend proofs still cover only the pure policy laws: they do not prove the shim, generated machine code, transport, range checks, or Rust integration. Inputs or reservation sums above the runtime's `2^48-1` immediate Nat limit are reported and rejected closed before generated code can fail-stop. The frontend uses `ReferencePolicy` by default and selects this bridge with `--policy bend`; the full corpus, failure accounting, and flag selection are Rust tests.
 
-The Cargo build uses the committed C artifact, a C compiler, and `gzip` to decode both corpora into `OUT_DIR`. For proof verification, `check.sh` regenerates the C and JavaScript artifacts and both corpora into `.local/` and compares them with the committed artifacts and the decoded corpus bytes. The corpus generators write to stdout. Use `gzip -n -9` to reproduce the committed archives.
+For proof verification, `check.sh` regenerates both corpora into `.local/` and compares them with the decoded bytes of the committed archives. The corpus generators write to stdout. Use `gzip -n -9` to reproduce the committed archives.
 
 ### Reproducing the independent kernel
 

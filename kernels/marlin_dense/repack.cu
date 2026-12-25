@@ -29,10 +29,10 @@
 //      byte = lowest K), each byte biased by +128 (uint8b128). Columns
 //      at or beyond N are filled with the zero weight (byte 128).
 //   2. `marlin_dense_repack_u8` is upstream's gptq_marlin_repack kernel
-//      for num_bits 8, is_a_8bit false, unchanged.
+//      for num_bits 8, is_a_8bit false (marlin_repack_common.h).
 // Scales are converted FP32 -> BF16 and permuted by
 // `marlin_dense_permute_scales`; padded columns get scale 0.
-#include "marlin.cuh"
+#include "../marlin_common/marlin_repack_common.h"
 #include <cuda_bf16.h>
 #include <cstdint>
 
@@ -59,7 +59,7 @@ __device__ __forceinline__ uint32_t quantize_bf16_pair(uint32_t bits, float scal
 
 __device__ __forceinline__ void dequant_u8b128_word_bf16x2(
     uint32_t q, float scale_f32, uint32_t& lo_bf16x2, uint32_t& hi_bf16x2) {
-  // Byte layout from repack.cu (pack_idx = {0, 2, 1, 3}, tc_offsets = {0, 1, 8, 9}):
+  // Byte layout from marlin_repack_tiles (pack_idx = {0, 2, 1, 3}, tc_offsets = {0, 1, 8, 9}):
   //   byte 0 -> k = tc_row + 0, byte 2 -> k = tc_row + 1  (lo pair)
   //   byte 1 -> k = tc_row + 8, byte 3 -> k = tc_row + 9  (hi pair)
   // int8 in [-127, 127] * BF16 scale is exact in FP32 (8+8=16 <= 24 mantissa bits),
@@ -192,207 +192,29 @@ extern "C" __global__ void marlin_zero_i32(int32_t* values, int count) {
 
 namespace marlin {
 
-template <int const num_threads, int const num_bits, bool is_a_8bit>
+template <int num_bits>
 __device__ inline void gptq_marlin_repack_kernel(
     uint32_t const* __restrict__ b_q_weight_ptr, uint32_t* __restrict__ out_ptr,
     int size_k, int size_n) {
-  constexpr int pack_factor = 32 / num_bits;
-
-  constexpr int target_tile_n_size = tile_n_size / (is_a_8bit ? 2 : 1);
-  constexpr int target_tile_k_size = tile_k_size * (is_a_8bit ? 2 : 1);
-  int k_tiles = size_k / target_tile_k_size;
-  int n_tiles = size_n / target_tile_n_size;
-  int block_k_tiles = div_ceil(k_tiles, gridDim.x);
-
-  auto start_k_tile = blockIdx.x * block_k_tiles;
-  if (start_k_tile >= k_tiles) {
-    return;
-  }
-
-  int finish_k_tile = min(start_k_tile + block_k_tiles, k_tiles);
-
-  // Wait until the next thread tile has been loaded to shared memory.
-  auto wait_for_stage = [&]() {
-    // We only have `stages - 2` active fetches since we are double buffering
-    // and can only issue the next fetch when it is guaranteed that the previous
-    // shared memory load is fully complete (as it may otherwise be
-    // overwritten).
-    cp_async_wait<repack_stages - 2>();
-    __syncthreads();
-  };
-
-  extern __shared__ int4 sh[];
-
-  int4* sh_pipe_ptr = sh;
-
-  constexpr int tile_ints = target_tile_k_size / pack_factor;
-
-  constexpr int stage_n_threads = target_tile_n_size / 4;
-  constexpr int stage_k_threads = tile_ints;
-  constexpr int stage_size = stage_k_threads * stage_n_threads;
-
-  auto fetch_to_shared = [&](int pipe, int k_tile_id, int n_tile_id) {
-    if (n_tile_id >= n_tiles) {
-      cp_async_fence();
-      return;
-    }
-
-    int first_n = n_tile_id * target_tile_n_size;
-
-    int4* sh_ptr = sh_pipe_ptr + stage_size * pipe;
-
-    if (threadIdx.x < stage_size) {
-      auto k_id = threadIdx.x / stage_n_threads;
-      auto n_id = threadIdx.x % stage_n_threads;
-
-      int first_k = k_tile_id * target_tile_k_size;
-      int first_k_packed = first_k / pack_factor;
-
-      cp_async4(&sh_ptr[k_id * stage_n_threads + n_id],
-                reinterpret_cast<int4 const*>(
-                    &(b_q_weight_ptr[(first_k_packed + k_id) * size_n +
-                                     first_n + (n_id * 4)])));
-    }
-
-    cp_async_fence();
-  };
-
-  auto repack_tile = [&](int pipe, int k_tile_id, int n_tile_id) {
-    if (n_tile_id >= n_tiles) {
-      return;
-    }
-
-    auto warp_id = threadIdx.x / 32;
-    auto th_id = threadIdx.x % 32;
-
-    if (warp_id >= 4) {
-      return;
-    }
-
-    int tc_col = th_id / 4;
-    int tc_row = (th_id % 4) * (is_a_8bit ? 4 : 2);
-
-    constexpr int tc_offsets[4] = {0, 1, 8, 9};
-
-    int cur_n = (warp_id / (is_a_8bit ? 2 : 1)) * 16 + tc_col;
-
-    constexpr int sh_stride = target_tile_n_size;
-    constexpr uint32_t mask = (1 << num_bits) - 1;
-
-    int4* sh_stage_ptr = sh_pipe_ptr + stage_size * pipe;
-    uint32_t* sh_stage_int_ptr = reinterpret_cast<uint32_t*>(sh_stage_ptr);
-
-    uint32_t vals[8];
-
-    uint32_t b1_vals[tile_ints];
-    uint32_t b2_vals[tile_ints];
-
-#pragma unroll
-    for (int i = 0; i < tile_ints; i++) {
-      if constexpr (is_a_8bit) {
-        b1_vals[i] =
-            sh_stage_int_ptr[cur_n + sh_stride * i + (warp_id % 2) * 8];
-      } else {
-        b1_vals[i] = sh_stage_int_ptr[cur_n + sh_stride * i];
-        b2_vals[i] = sh_stage_int_ptr[cur_n + 8 + sh_stride * i];
-      }
-    }
-
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-      int cur_elem = tc_row + (is_a_8bit ? i : tc_offsets[i]);
-      int cur_int = cur_elem / pack_factor;
-      int cur_pos = cur_elem % pack_factor;
-
-      vals[i] = (b1_vals[cur_int] >> (cur_pos * num_bits)) & mask;
-      if constexpr (is_a_8bit)
-        vals[4 + i] =
-            (b1_vals[cur_int + tile_ints / 2] >> (cur_pos * num_bits)) & mask;
-      else
-        vals[4 + i] = (b2_vals[cur_int] >> (cur_pos * num_bits)) & mask;
-    }
-
-    constexpr int tile_size =
-        target_tile_k_size * target_tile_n_size / pack_factor;
-    int out_offset = (k_tile_id * n_tiles + n_tile_id) * tile_size;
-
-    // Result of:
-    // https://github.com/NVIDIA/FasterTransformer/blob/main/src/fastertransformer/cutlass_extensions/include/cutlass_extensions/interleaved_numeric_conversion.h
-    if constexpr (!is_a_8bit && num_bits == 4) {
-      int pack_idx[8] = {0, 2, 4, 6, 1, 3, 5, 7};
-
-      uint32_t res = 0;
-#pragma unroll
-      for (int i = 0; i < 8; i++) {
-        res |= vals[pack_idx[i]] << (i * 4);
-      }
-
-      out_ptr[out_offset + th_id * 4 + warp_id] = res;
-
-    } else if constexpr (is_a_8bit && num_bits == 4) {
-      int pack_idx[8] = {0, 4, 1, 5, 2, 6, 3, 7};
-
-      uint32_t res = 0;
-#pragma unroll
-      for (int i = 0; i < 8; i++) {
-        res |= vals[pack_idx[i]] << (i * 4);
-      }
-
-      out_ptr[out_offset + th_id * 4 + warp_id] = res;
-
-    } else {
-      constexpr int pack_idx[4] = {0, 2, 1, 3};
-
-      uint32_t res1 = 0;
-      uint32_t res2 = 0;
-#pragma unroll
-      for (int i = 0; i < 4; i++) {
-        const int ii = is_a_8bit ? i : pack_idx[i];
-        res1 |= vals[ii] << (i * 8);
-        res2 |= vals[4 + ii] << (i * 8);
-      }
-
-      out_ptr[out_offset + th_id * 8 + (warp_id * 2) + 0] = res1;
-      out_ptr[out_offset + th_id * 8 + (warp_id * 2) + 1] = res2;
-    }
-  };
-
-  auto start_pipes = [&](int k_tile_id, int n_tile_id) {
-#pragma unroll
-    for (int pipe = 0; pipe < repack_stages - 1; pipe++) {
-      fetch_to_shared(pipe, k_tile_id, n_tile_id + pipe);
-    }
-
-    wait_for_stage();
-  };
-#pragma unroll
-  for (int k_tile_id = start_k_tile; k_tile_id < finish_k_tile; k_tile_id++) {
-    int n_tile_id = 0;
-
-    start_pipes(k_tile_id, n_tile_id);
-
-    while (n_tile_id < n_tiles) {
-#pragma unroll
-      for (int pipe = 0; pipe < repack_stages; pipe++) {
-        fetch_to_shared((pipe + repack_stages - 1) % repack_stages, k_tile_id,
-                        n_tile_id + pipe + repack_stages - 1);
-        repack_tile(pipe, k_tile_id, n_tile_id + pipe);
-        wait_for_stage();
-      }
-      n_tile_id += repack_stages;
-    }
-  }
+  marlin_repack_tiles<num_bits, unsigned>(
+      out_ptr, size_k, size_n,
+      [&](int4* target, int first_k_packed, unsigned k_id, int first_n,
+          unsigned n_id) {
+        cp_async4(target,
+                  reinterpret_cast<int4 const*>(
+                      &(b_q_weight_ptr[(first_k_packed + k_id) * size_n +
+                                       first_n + (n_id * 4)])));
+      });
 }
 }  // namespace marlin
 
 #ifndef MARLIN_BUILD_W4
-// Upstream launches this with one block per SM and repack_threads
-// threads; the executor mirrors that. size_n is the padded N.
+// Upstream launches this with one block per SM and 256 threads; the
+// executor mirrors that. size_n is the padded N.
 extern "C" __global__ void marlin_dense_repack_u8(
     const uint32_t* __restrict__ input, uint32_t* __restrict__ output,
     int size_k, int size_n) {
-  marlin::gptq_marlin_repack_kernel<marlin::repack_threads, 8, false>(
-      input, output, size_k, size_n);
+  marlin::gptq_marlin_repack_kernel<8>(input, output, size_k, size_n);
 }
 
 // Wave P1a: Vectorized SM80 Marlin W8A16 -> row-major [size_n, size_k] BF16
@@ -521,12 +343,11 @@ namespace {
 __device__ __forceinline__ int grouped_scale_col(int n) {
   return (n & ~63) + (n % 64) / 8 + 8 * (n % 8);
 }
+}  // namespace
 
 // One warp owns a row/group and each adjacent pair of lanes packs one word.
-template <bool gather>
-__device__ __forceinline__ void quantize_pack_u4_g128(
-    const uint16_t* x, uint32_t* q_packed, uint16_t* scales_bf16,
-    const int32_t* ids, int rows, int cols) {
+extern "C" __global__ __launch_bounds__(128) void marlin_dense_quantize_pack_bf16_u4_g128(
+    const uint16_t* x, uint32_t* q_packed, uint16_t* scales_bf16, int rows, int cols) {
   const int n = blockIdx.x * 4 + threadIdx.x / 32;
   const int group = blockIdx.y;
   const int padded = ((rows + 127) / 128) * 128;
@@ -534,8 +355,7 @@ __device__ __forceinline__ void quantize_pack_u4_g128(
   const int lane = threadIdx.x % 32;
   uint2 bits = make_uint2(0, 0);
   if (n < rows) {
-    const int src = gather ? ids[n] : n;
-    bits = reinterpret_cast<const uint2*>(x + size_t(src) * cols + group * 128)[lane];
+    bits = reinterpret_cast<const uint2*>(x + size_t(n) * cols + group * 128)[lane];
   }
   float maximum = fmaxf(bf16_pair_max(bits.x), bf16_pair_max(bits.y));
 #pragma unroll
@@ -558,24 +378,10 @@ __device__ __forceinline__ void quantize_pack_u4_g128(
   if (lane % 2 == 0)
     q_packed[size_t(group * 16 + lane / 2) * padded + n] = half_word | (hi << 16);
 }
-}  // namespace
-
-extern "C" __global__ __launch_bounds__(128) void marlin_dense_quantize_pack_bf16_u4_g128(
-    const uint16_t* x, uint32_t* q_packed, uint16_t* scales_bf16, int rows, int cols) {
-  quantize_pack_u4_g128<false>(x, q_packed, scales_bf16, nullptr, rows, cols);
-}
-
-// Pruning reads just the selected BF16 rows, without an intermediate gathered head.
-extern "C" __global__ __launch_bounds__(128) void marlin_dense_quantize_pack_gather_bf16_u4_g128(
-    const uint16_t* x, uint32_t* q_packed, uint16_t* scales_bf16,
-    const int32_t* ids, int rows, int cols) {
-  quantize_pack_u4_g128<true>(x, q_packed, scales_bf16, ids, rows, cols);
-}
 
 extern "C" __global__ void marlin_dense_repack_u4(
     const uint32_t* input, uint32_t* output, int size_k, int size_n) {
-  marlin::gptq_marlin_repack_kernel<marlin::repack_threads, 4, false>(
-      input, output, size_k, size_n);
+  marlin::gptq_marlin_repack_kernel<4>(input, output, size_k, size_n);
 }
 
 // In each 16x64 tile a word holds K offsets {0,8,1,9} for two N columns.

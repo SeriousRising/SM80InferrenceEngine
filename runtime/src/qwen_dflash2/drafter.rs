@@ -9,13 +9,10 @@
 //! - Captures `draft_block` into a per-`(batch, splits)` CUDA Graph cache so both
 //!   `B = 1` and batched decode replay in a single graph launch.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::cuda::{
-    Blas, CaptureMode, Context, DeviceBuffer, GraphExec, LaunchConfig, PinnedBuffer, Stream,
-};
+use crate::cuda::{Blas, Context, DeviceBuffer, GraphExec, PinnedBuffer, Stream};
 use crate::executor::marlin_dense::{self, MarlinDenseBackend};
 use crate::executor::sample::TOP_K_MAX;
 use crate::executor::small_gemm_cuda::{
@@ -26,12 +23,11 @@ use crate::executor::{DenseFormat, ExecutorError, SharedLmHead, TensorBuffer};
 use crate::host_tensors::HostTensors;
 
 use super::kernels::{
-    DFLASH2_MAX_SPLITS, DFlash2KernelPack, GreedyMaskAbi, K_ADD_RMSNORM, K_ATTN_CAUSAL_SWA_MERGE,
+    DFLASH2_MAX_SPLITS, DFlash2KernelPack, K_ADD_RMSNORM, K_ATTN_CAUSAL_SWA_MERGE,
     K_ATTN_CAUSAL_SWA_SPLIT, K_EMBED_BLOCK, K_GCONV_FINISH_ADD_GEMMA_RMSNORM,
     K_GCONV_FINISH_ADD_RMSNORM, K_GCONV_PREPARE, K_K_NORM_ROPE_RING_WRITE, K_MTP_FUSION_APPLY,
-    K_MTP_FUSION_PREP, K_QK_NORM_ROPE_BLOCK, K_QSA_Q_NORM_ROPE_BLOCK,
-    K_QSA_SPARSE_ATTN_MERGE_GATE, K_QSA_SPARSE_ATTN_SPLIT, K_RMSNORM, K_SELECTOR_WALK, K_SILU_MUL,
-    UniformsAbi,
+    K_MTP_FUSION_PREP, K_QK_NORM_ROPE_BLOCK, K_QSA_Q_NORM_ROPE_BLOCK, K_QSA_SPARSE_ATTN_MERGE_GATE,
+    K_QSA_SPARSE_ATTN_SPLIT, K_RMSNORM, K_SELECTOR_WALK, K_SILU_MUL,
 };
 use super::package::{
     DFLASH2_BLOCK_SIZE, DFLASH2_HEAD_DIM, DFLASH2_HIDDEN_SIZE, DFLASH2_INTERMEDIATE_SIZE,
@@ -73,7 +69,7 @@ const TAPS_WIDTH: usize = DFLASH2_NUM_LAYERS * DFLASH2_HIDDEN_SIZE;
 const RING_LAYER_ELEMS: usize = DFLASH2_SLIDING_WINDOW * DFLASH2_NUM_KV_HEADS * DFLASH2_HEAD_DIM;
 const RING_SLOT_ELEMS: usize = DFLASH2_NUM_LAYERS * RING_LAYER_ELEMS;
 
-/// Complete host-returned output of one `draft_block_with_candidates` call.
+/// Complete host-returned output of one `draft_block` call.
 #[derive(Clone, Debug)]
 pub struct DFlash2DraftOutput {
     /// Drafted token IDs per batch item: `[batch][7]`.
@@ -82,28 +78,6 @@ pub struct DFlash2DraftOutput {
     pub q_rows: Vec<[[f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]>,
     /// Top-16 candidate vocabulary IDs matching `q_rows`: `[batch][7][16]`.
     pub cand_ids: Vec<[[u32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]>,
-}
-
-enum GreedyMaskStaging<'ctx> {
-    U8 {
-        dev: DeviceBuffer<'ctx, u8>,
-        host: PinnedBuffer<'ctx, u8>,
-    },
-    U32 {
-        dev: DeviceBuffer<'ctx, u32>,
-        host: PinnedBuffer<'ctx, u32>,
-    },
-}
-
-enum UniformsStaging<'ctx> {
-    F32 {
-        dev: DeviceBuffer<'ctx, f32>,
-        host: PinnedBuffer<'ctx, f32>,
-    },
-    F64 {
-        dev: DeviceBuffer<'ctx, f64>,
-        host: PinnedBuffer<'ctx, f64>,
-    },
 }
 
 /// Vocabulary head executed by `Qwen4DFlash2Drafter` inside each draft block.
@@ -607,8 +581,8 @@ pub struct Qwen4DFlash2Drafter<'ctx> {
     ctx_lens_dev: DeviceBuffer<'ctx, u32>,
     block_positions_dev: DeviceBuffer<'ctx, u32>,
     temperatures_dev: DeviceBuffer<'ctx, f32>,
-    greedy_mask_staging: GreedyMaskStaging<'ctx>,
-    uniforms_staging: UniformsStaging<'ctx>,
+    greedy_mask_dev: DeviceBuffer<'ctx, u8>,
+    uniforms_dev: DeviceBuffer<'ctx, f32>,
     draft_tokens_out_dev: DeviceBuffer<'ctx, u32>,
     q_rows_out_dev: DeviceBuffer<'ctx, f32>,
 
@@ -619,6 +593,8 @@ pub struct Qwen4DFlash2Drafter<'ctx> {
     ctx_lens_host: PinnedBuffer<'ctx, u32>,
     block_positions_host: PinnedBuffer<'ctx, u32>,
     temperatures_host: PinnedBuffer<'ctx, f32>,
+    greedy_mask_host: PinnedBuffer<'ctx, u8>,
+    uniforms_host: PinnedBuffer<'ctx, f32>,
     draft_tokens_host: PinnedBuffer<'ctx, u32>,
     q_rows_host: PinnedBuffer<'ctx, f32>,
     cand_ids_host: PinnedBuffer<'ctx, i32>,
@@ -626,93 +602,13 @@ pub struct Qwen4DFlash2Drafter<'ctx> {
     // Counters for diagnostics and tests.
     graph_replays: u64,
     eager_drafts: u64,
-    small_gemm_launches: Cell<u64>,
-    blas_gemm_launches: Cell<u64>,
     device_bytes: usize,
     sm_count: u32,
 }
 
 impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        ctx: &'ctx Context,
-        stream: Stream<'ctx>,
-        blas: Blas<'ctx>,
-        kernels: DFlash2KernelPack<'ctx>,
-        weights: DFlash2Weights<'ctx>,
-        lm_head: SharedLmHead<'ctx>,
-        topk: TopkCudaBackend<'ctx>,
-        small_gemm: Option<SmallGemmCudaBackend<'ctx>>,
-        slots: usize,
-        max_batch: usize,
-        max_project_rows: usize,
-        cuda_graph: bool,
-    ) -> Result<Self, ExecutorError> {
-        Self::new_with_options(
-            ctx,
-            stream,
-            blas,
-            kernels,
-            weights,
-            DFlash2LmHead::Bf16(lm_head),
-            None,
-            topk,
-            small_gemm,
-            None,
-            slots,
-            max_batch,
-            max_project_rows,
-            cuda_graph,
-            false,
-            false,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_options(
-        ctx: &'ctx Context,
-        stream: Stream<'ctx>,
-        blas: Blas<'ctx>,
-        kernels: DFlash2KernelPack<'ctx>,
-        weights: DFlash2Weights<'ctx>,
-        lm_head: DFlash2LmHead<'ctx>,
-        marlin_dense: Option<MarlinDenseBackend<'ctx>>,
-        topk: TopkCudaBackend<'ctx>,
-        small_gemm: Option<SmallGemmCudaBackend<'ctx>>,
-        host_embed_tensors: Option<Arc<HostTensors>>,
-        slots: usize,
-        max_batch: usize,
-        max_project_rows: usize,
-        cuda_graph: bool,
-        prepack_b: bool,
-        w8a16_backbone_enabled: bool,
-    ) -> Result<Self, ExecutorError> {
-        Self::new_with_qsa_sidecar(
-            ctx,
-            stream,
-            blas,
-            kernels,
-            weights,
-            lm_head,
-            marlin_dense,
-            topk,
-            small_gemm,
-            host_embed_tensors,
-            None,
-            super::package::DFLASH2_QSA_DEFAULT_MIN_CTX,
-            slots,
-            max_batch,
-            max_project_rows,
-            cuda_graph,
-            prepack_b,
-            w8a16_backbone_enabled,
-        )
-    }
-
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub(crate) fn new_with_qsa_sidecar(
+    pub(crate) fn new(
         ctx: &'ctx Context,
         stream: Stream<'ctx>,
         blas: Blas<'ctx>,
@@ -784,7 +680,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         let qsa_sidecar = if weights.qsa_sidecar.is_some() {
             if !kernels.has_qsa_sidecar_kernels() {
                 return Err(ExecutorError::Manifest(
-                    "DFlash2 QSA-Sparse checkpoint requires qwen4_dflash2.cubin built with all 19 kernels (rebuild with tools/qwen4_dflash2_cuda.py --execute)".to_owned(),
+                    "DFlash2 QSA-Sparse checkpoint requires qwen4_dflash2.cubin built with all 18 kernels (rebuild with tools/qwen4_dflash2_cuda.py --execute)".to_owned(),
                 ));
             }
             let (target_kv, target_max_context) = qsa_target_kv.ok_or_else(|| {
@@ -919,26 +815,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         let ctx_lens_dev = ctx.allocate::<u32>(max_batch)?;
         let block_positions_dev = ctx.allocate::<u32>(max_blk_rows)?;
         let temperatures_dev = ctx.allocate::<f32>(max_batch)?;
-        let greedy_mask_staging = match kernels.greedy_mask_abi() {
-            GreedyMaskAbi::U8 => GreedyMaskStaging::U8 {
-                dev: ctx.allocate::<u8>(max_batch)?,
-                host: ctx.allocate_pinned::<u8>(max_batch)?,
-            },
-            GreedyMaskAbi::U32 => GreedyMaskStaging::U32 {
-                dev: ctx.allocate::<u32>(max_batch)?,
-                host: ctx.allocate_pinned::<u32>(max_batch)?,
-            },
-        };
-        let uniforms_staging = match kernels.uniforms_abi() {
-            UniformsAbi::F32 => UniformsStaging::F32 {
-                dev: ctx.allocate::<f32>(max_step_rows)?,
-                host: ctx.allocate_pinned::<f32>(max_step_rows)?,
-            },
-            UniformsAbi::F64 => UniformsStaging::F64 {
-                dev: ctx.allocate::<f64>(max_step_rows)?,
-                host: ctx.allocate_pinned::<f64>(max_step_rows)?,
-            },
-        };
+        let greedy_mask_dev = ctx.allocate::<u8>(max_batch)?;
+        let greedy_mask_host = ctx.allocate_pinned::<u8>(max_batch)?;
+        let uniforms_dev = ctx.allocate::<f32>(max_step_rows)?;
+        let uniforms_host = ctx.allocate_pinned::<f32>(max_step_rows)?;
         let draft_tokens_out_dev = ctx.allocate::<u32>(max_step_rows)?;
         let q_rows_out_dev = ctx.allocate::<f32>(max_step_rows * DFLASH2_SELECTOR_TOP_K)?;
 
@@ -1023,8 +903,8 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             ctx_lens_dev,
             block_positions_dev,
             temperatures_dev,
-            greedy_mask_staging,
-            uniforms_staging,
+            greedy_mask_dev,
+            uniforms_dev,
             draft_tokens_out_dev,
             q_rows_out_dev,
             slots_host,
@@ -1033,13 +913,13 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             ctx_lens_host,
             block_positions_host,
             temperatures_host,
+            greedy_mask_host,
+            uniforms_host,
             draft_tokens_host,
             q_rows_host,
             cand_ids_host,
             graph_replays: 0,
             eager_drafts: 0,
-            small_gemm_launches: Cell::new(0),
-            blas_gemm_launches: Cell::new(0),
             device_bytes,
             sm_count: ctx.sm_count(),
         })
@@ -1060,7 +940,8 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         self.device_bytes
     }
 
-    pub fn graph_bucket_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn graph_bucket_count(&self) -> usize {
         self.draft_graphs.len()
     }
 
@@ -1078,28 +959,8 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         self.eager_drafts
     }
 
-    pub fn small_gemm_launches(&self) -> u64 {
-        self.small_gemm_launches.get()
-    }
-
-    pub fn blas_gemm_launches(&self) -> u64 {
-        self.blas_gemm_launches.get()
-    }
-
-    pub fn cuda_graph_enabled(&self) -> bool {
-        self.cuda_graph
-    }
-
-    pub fn mask_token_id(&self) -> u32 {
-        self.weights.config.mask_token_id
-    }
-
     pub fn has_qsa_sidecar(&self) -> bool {
         self.qsa_sidecar.is_some()
-    }
-
-    pub fn qsa_sidecar_min_ctx(&self) -> Option<usize> {
-        self.qsa_sidecar.as_ref().map(|s| s.min_ctx as usize)
     }
 
     /// Updates each slot's retained target QSA selection (`[5, 2052]` i32) and final hidden
@@ -1170,11 +1031,6 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         )
     }
 
-    /// Selects the split-K count in `1..=16` for `dflash2_attn_causal_swa_split_cuda`.
-    pub fn select_attn_splits(batch: usize, max_ctx_len: usize) -> u32 {
-        Self::select_attn_splits_for_sms(batch, max_ctx_len, 74)
-    }
-
     /// Dynamic SM-aware split-K selector for `dflash2_attn_causal_swa_split_cuda`
     /// (`grid = [batch * 2 * splits, 8, 1]` = `batch * 16 * splits` CTAs).
     /// Preserves exact 74-SM splits on `<= 80` SMs and doubles split-K at short/medium
@@ -1243,43 +1099,27 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         if src != dst && prefix_len > 0 {
             let src_base = src * RING_SLOT_ELEMS;
             let dst_base = dst * RING_SLOT_ELEMS;
-            if prefix_len >= DFLASH2_SLIDING_WINDOW {
-                self.stream.copy_device_range(
-                    &self.k_ring,
-                    src_base,
-                    &self.k_ring,
-                    dst_base,
-                    RING_SLOT_ELEMS,
-                )?;
-                self.stream.copy_device_range(
-                    &self.v_ring,
-                    src_base,
-                    &self.v_ring,
-                    dst_base,
-                    RING_SLOT_ELEMS,
-                )?;
-            } else {
-                let row_elems = prefix_len * DFLASH2_NUM_KV_HEADS * DFLASH2_HEAD_DIM;
-                self.stream.copy_device_strided(
-                    &self.k_ring,
-                    src_base,
-                    RING_LAYER_ELEMS,
-                    &self.k_ring,
-                    dst_base,
-                    RING_LAYER_ELEMS,
-                    row_elems,
-                    DFLASH2_NUM_LAYERS,
-                )?;
-                self.stream.copy_device_strided(
-                    &self.v_ring,
-                    src_base,
-                    RING_LAYER_ELEMS,
-                    &self.v_ring,
-                    dst_base,
-                    RING_LAYER_ELEMS,
-                    row_elems,
-                    DFLASH2_NUM_LAYERS,
-                )?;
+            for ring in [&self.k_ring, &self.v_ring] {
+                if prefix_len >= DFLASH2_SLIDING_WINDOW {
+                    self.stream.copy_device_range(
+                        ring,
+                        src_base,
+                        ring,
+                        dst_base,
+                        RING_SLOT_ELEMS,
+                    )?;
+                } else {
+                    self.stream.copy_device_strided(
+                        ring,
+                        src_base,
+                        RING_LAYER_ELEMS,
+                        ring,
+                        dst_base,
+                        RING_LAYER_ELEMS,
+                        prefix_len * DFLASH2_NUM_KV_HEADS * DFLASH2_HEAD_DIM,
+                        DFLASH2_NUM_LAYERS,
+                    )?;
+                }
             }
             if let Some(sc) = &self.qsa_sidecar {
                 let sel_elems = DFLASH2_NUM_LAYERS * QSA_SELECTION_STRIDE;
@@ -1352,24 +1192,6 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         Ok(())
     }
 
-    /// Rewinds a slot's logical ring context length to `new_len <= current_len`.
-    pub fn rewind_slot(&mut self, slot: usize, new_len: usize) -> Result<(), ExecutorError> {
-        if slot >= self.slots {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "DFlash2 rewind_slot({slot}) out of range 0..{}",
-                self.slots
-            )));
-        }
-        if new_len > self.slot_ctx_lens[slot] {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "DFlash2 rewind_slot new_len {new_len} exceeds current ctx_len {}",
-                self.slot_ctx_lens[slot]
-            )));
-        }
-        self.slot_ctx_lens[slot] = new_len;
-        Ok(())
-    }
-
     /// Projects `N` committed target hidden tap rows (`[N, 5*2048]`) on GPU 0 into
     /// DFlash2's per-slot sliding-window ring KV caches, updating `slot_ctx_lens`.
     ///
@@ -1388,10 +1210,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
     }
 
     /// Same as [`Self::project_committed_rows`], omitting the trailing stream
-    /// synchronize so an immediately following [`Self::draft_block_with_candidates`]
+    /// synchronize so an immediately following [`Self::draft_block`]
     /// on the same drafter stream runs back-to-back with zero host-GPU bubble.
     ///
-    /// Callers MUST invoke `draft_block_with_candidates` (which synchronizes the
+    /// Callers MUST invoke `draft_block` (which synchronizes the
     /// drafter stream) before the target executor reuses `taps_buf` or before
     /// calling `project_committed_rows*` again.
     pub fn project_committed_rows_async(
@@ -1404,30 +1226,34 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         self.project_committed_rows_inner(taps_buf, row_ranges, slots, positions, false)
     }
 
-    fn launch_project_contiguous_zero_body(
+    /// Projects `rows` tap rows of `features`, starting at `first_element`, into the K/V rings:
+    /// fc `[rows, 10240] @ [2048, 10240]^T -> proj_hidden [rows, 2048]`, RMSNorm, then
+    /// 5 layers × (kv_proj GEMM + k_norm_rope_ring_write).
+    fn launch_project_body(
         &self,
-        taps_buf: &DeviceBuffer<'ctx, u16>,
-        chunk_u32: u32,
+        features: &DeviceBuffer<'ctx, u16>,
+        first_element: usize,
+        rows: u32,
     ) -> Result<(), ExecutorError> {
         self.run_dense_gemm_opt(
-            taps_buf,
-            0,
+            features,
+            first_element,
             &self.weights.fc,
             self.prepacked.as_ref().map(|p| &p.fc),
             self.w8a16_backbone.as_ref().map(|w| &w.fc),
             &self.proj_hidden,
-            chunk_u32,
+            rows,
             DFLASH2_HIDDEN_SIZE as u32,
             TAPS_WIDTH as u32,
         )?;
         self.stream.launch(
             self.kernels.function(K_RMSNORM),
-            self.kernels.launch_config(K_RMSNORM, [chunk_u32, 1, 1]),
+            self.kernels.launch_config(K_RMSNORM, [rows, 1, 1]),
             &[
                 self.proj_hidden.as_arg(),
                 self.weights.hidden_norm.as_arg(),
                 self.proj_normed.as_arg(),
-                chunk_u32.into(),
+                rows.into(),
             ],
         )?;
         for layer_idx in 0..DFLASH2_NUM_LAYERS {
@@ -1438,14 +1264,14 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 None,
                 None,
                 &self.proj_kv,
-                chunk_u32,
+                rows,
                 KV_DIM as u32,
                 DFLASH2_HIDDEN_SIZE as u32,
             )?;
             self.stream.launch(
                 self.kernels.function(K_K_NORM_ROPE_RING_WRITE),
                 self.kernels
-                    .launch_config(K_K_NORM_ROPE_RING_WRITE, [chunk_u32, 1, 1]),
+                    .launch_config(K_K_NORM_ROPE_RING_WRITE, [rows, 1, 1]),
                 &[
                     self.proj_kv.as_arg(),
                     self.weights.layers[layer_idx].k_norm.as_arg(),
@@ -1455,20 +1281,20 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     self.v_ring.as_arg(),
                     (layer_idx as u32).into(),
                     (DFLASH2_NUM_LAYERS as u32).into(),
-                    chunk_u32.into(),
+                    rows.into(),
                 ],
             )?;
         }
         Ok(())
     }
 
-    fn capture_project_contiguous_zero(
+    /// Records what `launch` puts on the drafter stream as a replayable graph.
+    fn capture(
         &self,
-        taps_buf: &DeviceBuffer<'ctx, u16>,
-        chunk_u32: u32,
+        launch: impl FnOnce() -> Result<(), ExecutorError>,
     ) -> Result<GraphExec<'ctx>, ExecutorError> {
-        self.stream.begin_capture(CaptureMode::ThreadLocal)?;
-        let body_res = self.launch_project_contiguous_zero_body(taps_buf, chunk_u32);
+        self.stream.begin_capture()?;
+        let body_res = launch();
         let graph_res = self.stream.end_capture();
         body_res?;
         let graph = graph_res?;
@@ -1573,9 +1399,9 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 if let Some(exec) = self.project_graphs.get(&chunk) {
                     self.stream.launch_graph(exec)?;
                 } else if !self.project_eager_only.contains(&chunk) {
-                    self.launch_project_contiguous_zero_body(taps_buf, chunk_u32)?;
+                    self.launch_project_body(taps_buf, 0, chunk_u32)?;
                     self.stream.synchronize()?;
-                    match self.capture_project_contiguous_zero(taps_buf, chunk_u32) {
+                    match self.capture(|| self.launch_project_body(taps_buf, 0, chunk_u32)) {
                         Ok(exec) => {
                             self.project_graphs.insert(chunk, exec);
                         }
@@ -1587,100 +1413,35 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                         }
                     }
                 } else {
-                    self.launch_project_contiguous_zero_body(taps_buf, chunk_u32)?;
+                    self.launch_project_body(taps_buf, 0, chunk_u32)?;
                 }
-            } else {
-                // Run fc: [chunk, 10240] @ fc [2048, 10240]^T -> proj_hidden [chunk, 2048].
-                if single_contiguous {
-                    let src_row_start = single_first_row + offset;
-                    let src_elem_offset = src_row_start * TAPS_WIDTH;
-                    self.run_dense_gemm_opt(
-                        taps_buf,
-                        src_elem_offset,
-                        &self.weights.fc,
-                        self.prepacked.as_ref().map(|p| &p.fc),
-                        self.w8a16_backbone.as_ref().map(|w| &w.fc),
-                        &self.proj_hidden,
-                        chunk_u32,
-                        DFLASH2_HIDDEN_SIZE as u32,
-                        TAPS_WIDTH as u32,
-                    )?;
-                } else {
-                    // Coalesce contiguous runs from `flat_src_rows[offset..offset+chunk]` via D2D copy.
-                    let slice = &flat_src_rows[offset..offset + chunk];
-                    let mut i = 0usize;
-                    while i < slice.len() {
-                        let run_start_src = slice[i];
-                        let mut run_len = 1usize;
-                        while i + run_len < slice.len()
-                            && slice[i + run_len] == run_start_src + run_len
-                        {
-                            run_len += 1;
-                        }
-                        self.stream.copy_device_range(
-                            taps_buf,
-                            run_start_src * TAPS_WIDTH,
-                            &self.proj_features_scratch,
-                            i * TAPS_WIDTH,
-                            run_len * TAPS_WIDTH,
-                        )?;
-                        i += run_len;
-                    }
-                    self.run_dense_gemm_opt(
-                        &self.proj_features_scratch,
-                        0,
-                        &self.weights.fc,
-                        self.prepacked.as_ref().map(|p| &p.fc),
-                        self.w8a16_backbone.as_ref().map(|w| &w.fc),
-                        &self.proj_hidden,
-                        chunk_u32,
-                        DFLASH2_HIDDEN_SIZE as u32,
-                        TAPS_WIDTH as u32,
-                    )?;
-                }
-
-                // RMSNorm after fc.
-                self.stream.launch(
-                    self.kernels.function(K_RMSNORM),
-                    self.kernels.launch_config(K_RMSNORM, [chunk_u32, 1, 1]),
-                    &[
-                        self.proj_hidden.as_arg(),
-                        self.weights.hidden_norm.as_arg(),
-                        self.proj_normed.as_arg(),
-                        chunk_u32.into(),
-                    ],
+            } else if single_contiguous {
+                self.launch_project_body(
+                    taps_buf,
+                    (single_first_row + offset) * TAPS_WIDTH,
+                    chunk_u32,
                 )?;
-
-                // 5 layers × (kv_proj GEMM + k_norm_rope_ring_write).
-                for layer_idx in 0..DFLASH2_NUM_LAYERS {
-                    self.run_dense_gemm_opt(
-                        &self.proj_normed,
-                        0,
-                        &self.weights.layers[layer_idx].kv_proj,
-                        None,
-                        None,
-                        &self.proj_kv,
-                        chunk_u32,
-                        KV_DIM as u32,
-                        DFLASH2_HIDDEN_SIZE as u32,
+            } else {
+                // Coalesce contiguous runs from `flat_src_rows[offset..offset+chunk]` via D2D copy.
+                let slice = &flat_src_rows[offset..offset + chunk];
+                let mut i = 0usize;
+                while i < slice.len() {
+                    let run_start_src = slice[i];
+                    let mut run_len = 1usize;
+                    while i + run_len < slice.len() && slice[i + run_len] == run_start_src + run_len
+                    {
+                        run_len += 1;
+                    }
+                    self.stream.copy_device_range(
+                        taps_buf,
+                        run_start_src * TAPS_WIDTH,
+                        &self.proj_features_scratch,
+                        i * TAPS_WIDTH,
+                        run_len * TAPS_WIDTH,
                     )?;
-                    self.stream.launch(
-                        self.kernels.function(K_K_NORM_ROPE_RING_WRITE),
-                        self.kernels
-                            .launch_config(K_K_NORM_ROPE_RING_WRITE, [chunk_u32, 1, 1]),
-                        &[
-                            self.proj_kv.as_arg(),
-                            self.weights.layers[layer_idx].k_norm.as_arg(),
-                            self.proj_slots_dev.as_arg(),
-                            self.proj_positions_dev.as_arg(),
-                            self.k_ring.as_arg(),
-                            self.v_ring.as_arg(),
-                            (layer_idx as u32).into(),
-                            (DFLASH2_NUM_LAYERS as u32).into(),
-                            chunk_u32.into(),
-                        ],
-                    )?;
+                    i += run_len;
                 }
+                self.launch_project_body(&self.proj_features_scratch, 0, chunk_u32)?;
             }
 
             if sync_after || offset + chunk < total_rows {
@@ -1712,59 +1473,9 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
 
     /// Runs the 5-layer causal sliding-window DFlash2 draft block + shared `lm_head`
     /// top-16 + `dflash2_selector_walk_cuda` on GPU 0 (with per-`(batch, splits)` CUDA
-    /// Graph replay), returning `(draft_tokens, q_rows)`.
-    #[allow(clippy::type_complexity)]
+    /// Graph replay). Skips the `q_rows` and `cand_ids` D2H copies when all batch items
+    /// are greedy (both come back zeroed then).
     pub fn draft_block(
-        &mut self,
-        slots: &[u32],
-        anchors: &[u32],
-        anchor_positions: &[u32],
-        greedy_mask: &[bool],
-        temperatures: &[f32],
-        uniforms: &[[f64; DFLASH2_STEPS]],
-    ) -> Result<
-        (
-            Vec<[u32; DFLASH2_STEPS]>,
-            Vec<[[f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]>,
-        ),
-        ExecutorError,
-    > {
-        let out = self.draft_block_with_candidates(
-            slots,
-            anchors,
-            anchor_positions,
-            greedy_mask,
-            temperatures,
-            uniforms,
-        )?;
-        Ok((out.draft_tokens, out.q_rows))
-    }
-
-    /// Same as [`Self::draft_block`], additionally returning the top-16 `cand_ids` per
-    /// step so callers can build exact lossless `sample::Proposal` distributions.
-    pub fn draft_block_with_candidates(
-        &mut self,
-        slots: &[u32],
-        anchors: &[u32],
-        anchor_positions: &[u32],
-        greedy_mask: &[bool],
-        temperatures: &[f32],
-        uniforms: &[[f64; DFLASH2_STEPS]],
-    ) -> Result<DFlash2DraftOutput, ExecutorError> {
-        self.draft_block_inner(
-            slots,
-            anchors,
-            anchor_positions,
-            greedy_mask,
-            temperatures,
-            uniforms,
-            true,
-        )
-    }
-
-    /// Fast-path variant that skips `q_rows` and `cand_ids` D2H copies when all batch
-    /// items are greedy (returns zeroed `q_rows`/`cand_ids` for greedy-only batches).
-    pub fn draft_block_for_serving(
         &mut self,
         slots: &[u32],
         anchors: &[u32],
@@ -1774,28 +1485,6 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         uniforms: &[[f64; DFLASH2_STEPS]],
     ) -> Result<DFlash2DraftOutput, ExecutorError> {
         let need_candidates = greedy_mask.iter().any(|&g| !g);
-        self.draft_block_inner(
-            slots,
-            anchors,
-            anchor_positions,
-            greedy_mask,
-            temperatures,
-            uniforms,
-            need_candidates,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draft_block_inner(
-        &mut self,
-        slots: &[u32],
-        anchors: &[u32],
-        anchor_positions: &[u32],
-        greedy_mask: &[bool],
-        temperatures: &[f32],
-        uniforms: &[[f64; DFLASH2_STEPS]],
-        need_candidates: bool,
-    ) -> Result<DFlash2DraftOutput, ExecutorError> {
         let batch = slots.len();
         if batch == 0 || batch > self.max_batch {
             return Err(ExecutorError::InvalidBatch(format!(
@@ -1822,6 +1511,8 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             let ctx_lens_h = self.ctx_lens_host.as_mut_slice()?;
             let blk_pos_h = self.block_positions_host.as_mut_slice()?;
             let temps_h = self.temperatures_host.as_mut_slice()?;
+            let greedy_h = self.greedy_mask_host.as_mut_slice()?;
+            let uniforms_h = self.uniforms_host.as_mut_slice()?;
             for b in 0..batch {
                 let slot = slots[b] as usize;
                 if slot >= self.slots {
@@ -1843,41 +1534,13 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 anchor_pos_h[b] = anchor_positions[b];
                 ctx_lens_h[b] = ctx_len as u32;
                 temps_h[b] = temperatures[b];
+                greedy_h[b] = u8::from(greedy_mask[b]);
                 for s in 0..DFLASH2_BLOCK_SIZE {
                     blk_pos_h[b * DFLASH2_BLOCK_SIZE + s] =
                         anchor_positions[b].saturating_add(s as u32);
                 }
-            }
-        }
-        match &mut self.greedy_mask_staging {
-            GreedyMaskStaging::U8 { host, .. } => {
-                let h = host.as_mut_slice()?;
-                for b in 0..batch {
-                    h[b] = u8::from(greedy_mask[b]);
-                }
-            }
-            GreedyMaskStaging::U32 { host, .. } => {
-                let h = host.as_mut_slice()?;
-                for b in 0..batch {
-                    h[b] = u32::from(greedy_mask[b]);
-                }
-            }
-        }
-        match &mut self.uniforms_staging {
-            UniformsStaging::F32 { host, .. } => {
-                let h = host.as_mut_slice()?;
-                for b in 0..batch {
-                    for s in 0..DFLASH2_STEPS {
-                        h[b * DFLASH2_STEPS + s] = uniforms[b][s] as f32;
-                    }
-                }
-            }
-            UniformsStaging::F64 { host, .. } => {
-                let h = host.as_mut_slice()?;
-                for b in 0..batch {
-                    for s in 0..DFLASH2_STEPS {
-                        h[b * DFLASH2_STEPS + s] = uniforms[b][s];
-                    }
+                for s in 0..DFLASH2_STEPS {
+                    uniforms_h[b * DFLASH2_STEPS + s] = uniforms[b][s] as f32;
                 }
             }
         }
@@ -1907,24 +1570,16 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             &self.temperatures_dev,
             batch,
         )?;
-        match &self.greedy_mask_staging {
-            GreedyMaskStaging::U8 { dev, host } => {
-                self.stream.copy_from_host_prefix_async(host, dev, batch)?;
-            }
-            GreedyMaskStaging::U32 { dev, host } => {
-                self.stream.copy_from_host_prefix_async(host, dev, batch)?;
-            }
-        }
-        match &self.uniforms_staging {
-            UniformsStaging::F32 { dev, host } => {
-                self.stream
-                    .copy_from_host_prefix_async(host, dev, step_rows)?;
-            }
-            UniformsStaging::F64 { dev, host } => {
-                self.stream
-                    .copy_from_host_prefix_async(host, dev, step_rows)?;
-            }
-        }
+        self.stream.copy_from_host_prefix_async(
+            &self.greedy_mask_host,
+            &self.greedy_mask_dev,
+            batch,
+        )?;
+        self.stream.copy_from_host_prefix_async(
+            &self.uniforms_host,
+            &self.uniforms_dev,
+            step_rows,
+        )?;
 
         if let Some(host_embed) = &mut self.host_embed {
             host_embed.stage_anchors(&self.stream, anchors)?;
@@ -1949,7 +1604,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 self.launch_draft_block_body(batch, splits, qsa_active)?;
                 self.stream.synchronize()?;
                 self.eager_drafts += 1;
-                match self.capture_draft_block(batch, splits, qsa_active) {
+                match self.capture(|| self.launch_draft_block_body(batch, splits, qsa_active)) {
                     Ok(exec) => {
                         self.draft_graphs.insert(key, exec);
                     }
@@ -1990,46 +1645,28 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         self.stream.synchronize()?;
 
         let tokens_slice = self.draft_tokens_host.as_slice()?;
-        let mut draft_tokens = Vec::with_capacity(batch);
-        let mut q_rows = Vec::with_capacity(batch);
-        let mut cand_ids = Vec::with_capacity(batch);
-        if need_candidates {
-            let q_slice = self.q_rows_host.as_slice()?;
-            let cand_slice = self.cand_ids_host.as_slice()?;
-            for b in 0..batch {
-                let mut toks = [0u32; DFLASH2_STEPS];
-                let mut qs = [[0.0f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS];
-                let mut cands = [[0u32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS];
-                for s in 0..DFLASH2_STEPS {
-                    let step_idx = b * DFLASH2_STEPS + s;
-                    toks[s] = tokens_slice[step_idx];
+        let q_slice = self.q_rows_host.as_slice()?;
+        let cand_slice = self.cand_ids_host.as_slice()?;
+        let mut output = DFlash2DraftOutput {
+            draft_tokens: vec![[0; DFLASH2_STEPS]; batch],
+            q_rows: vec![[[0.0; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]; batch],
+            cand_ids: vec![[[0; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]; batch],
+        };
+        for b in 0..batch {
+            for s in 0..DFLASH2_STEPS {
+                let step_idx = b * DFLASH2_STEPS + s;
+                output.draft_tokens[b][s] = tokens_slice[step_idx];
+                if need_candidates {
                     let base = step_idx * DFLASH2_SELECTOR_TOP_K;
-                    qs[s].copy_from_slice(&q_slice[base..base + DFLASH2_SELECTOR_TOP_K]);
+                    output.q_rows[b][s]
+                        .copy_from_slice(&q_slice[base..base + DFLASH2_SELECTOR_TOP_K]);
                     for k in 0..DFLASH2_SELECTOR_TOP_K {
-                        cands[s][k] = cand_slice[base + k] as u32;
+                        output.cand_ids[b][s][k] = cand_slice[base + k] as u32;
                     }
                 }
-                draft_tokens.push(toks);
-                q_rows.push(qs);
-                cand_ids.push(cands);
-            }
-        } else {
-            for b in 0..batch {
-                let mut toks = [0u32; DFLASH2_STEPS];
-                for s in 0..DFLASH2_STEPS {
-                    toks[s] = tokens_slice[b * DFLASH2_STEPS + s];
-                }
-                draft_tokens.push(toks);
-                q_rows.push([[0.0f32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]);
-                cand_ids.push([[0u32; DFLASH2_SELECTOR_TOP_K]; DFLASH2_STEPS]);
             }
         }
-
-        Ok(DFlash2DraftOutput {
-            draft_tokens,
-            q_rows,
-            cand_ids,
-        })
+        Ok(output)
     }
 
     fn preplan_draft_block(&self, batch: usize, qsa_active: bool) -> Result<(), ExecutorError> {
@@ -2050,7 +1687,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 && self
                     .small_gemm
                     .as_ref()
-                    .is_some_and(|sg| sg.select(m, n, k).is_some());
+                    .is_some_and(|sg| sg.covers(m, n, k));
             if !handled_by_small {
                 self.blas.preplan_bf16(ws, m, n, k)?;
             }
@@ -2084,20 +1721,6 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         Ok(())
     }
 
-    fn capture_draft_block(
-        &self,
-        batch: usize,
-        splits: u32,
-        qsa_active: bool,
-    ) -> Result<GraphExec<'ctx>, ExecutorError> {
-        self.stream.begin_capture(CaptureMode::ThreadLocal)?;
-        let body_res = self.launch_draft_block_body(batch, splits, qsa_active);
-        let graph_res = self.stream.end_capture();
-        body_res?;
-        let graph = graph_res?;
-        Ok(graph.instantiate()?)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn launch_marlin_dense_gemm(
         &self,
@@ -2114,43 +1737,28 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         let backend = self.marlin_dense.as_ref().ok_or_else(|| {
             ExecutorError::InvalidPackage("DFlash2 Marlin dense GEMM missing backend".to_owned())
         })?;
-        let (c_tmp_buf, locks_buf) = backend.workspace_buffers(false)?;
         let blocks = match format {
             DenseFormat::W8a16 => backend.split(prob_m, prob_n),
             DenseFormat::W4a16 => backend.split_u4(prob_m, prob_n),
         };
-        for (row_offset, rows) in blocks {
-            let row_offset = row_offset as usize;
+        for (first_row, rows) in blocks {
             let selected = match format {
-                DenseFormat::W8a16 => backend.select_for_workspace(rows, prob_n, prob_k, false)?,
+                DenseFormat::W8a16 => backend.select(rows, prob_n, prob_k)?,
                 DenseFormat::W4a16 => backend.select_u4(rows, prob_n, prob_k)?,
             };
-            let arguments = [
-                input.as_arg_at(input_offset + row_offset * prob_k as usize)?,
+            backend.launch_block(
+                &self.stream,
+                &selected,
+                input,
+                input_offset,
                 weight.as_arg(),
-                output.as_arg_at(row_offset * prob_n as usize)?,
-                c_tmp_buf.as_arg(),
-                weight.as_arg(),
-                c_tmp_buf.as_arg(),
                 scales.as_arg(),
-                c_tmp_buf.as_arg(),
-                weight.as_arg(),
-                (rows as i32).into(),
-                (prob_n as i32).into(),
-                (prob_k as i32).into(),
-                (prob_k as i32).into(),
-                locks_buf.as_arg(),
-                0i32.into(),
-                0i32.into(),
-                1i32.into(),
-                (selected.shared_memory as i32).into(),
-            ];
-            let config = LaunchConfig::new(
-                [selected.grid, 1, 1],
-                [selected.spec.num_warps * 32, 1, 1],
-                selected.shared_memory,
-            );
-            self.stream.launch(selected.function, config, &arguments)?;
+                output,
+                first_row,
+                rows,
+                prob_n,
+                prob_k,
+            )?;
         }
         Ok(())
     }
@@ -2204,18 +1812,14 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     n,
                     sk,
                 )?;
-                self.small_gemm_launches
-                    .set(self.small_gemm_launches.get() + 1);
                 return Ok(());
             }
-            if let Some(tile) = sg.select(m, n, k) {
+            if sg.covers(m, n, k) {
                 if let Some(pre) = prepacked {
                     sg.launch_prepacked(&self.stream, input, pre, output, m, n, k, n)?;
                 } else {
-                    sg.launch(&self.stream, tile, input, weight, output, m, n, k, n)?;
+                    sg.launch(&self.stream, input, weight, output, m, n, k, n)?;
                 }
-                self.small_gemm_launches
-                    .set(self.small_gemm_launches.get() + 1);
                 return Ok(());
             }
         }
@@ -2235,8 +1839,6 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 k,
             )?;
         }
-        self.blas_gemm_launches
-            .set(self.blas_gemm_launches.get() + 1);
         Ok(())
     }
 
@@ -2260,8 +1862,6 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     self.vocab_size as u32,
                     h,
                 )?;
-                self.blas_gemm_launches
-                    .set(self.blas_gemm_launches.get() + 1);
             }
             DFlash2LmHead::Marlin {
                 weight,
@@ -2405,14 +2005,13 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         )?;
 
         // 3. Five causal sliding-window GQA + grouped-conv + SwiGLU MLP layers.
-        for l in 0..DFLASH2_NUM_LAYERS {
-            let pre_l = self.prepacked.as_ref().map(|p| &p.layers[l]);
-            let w8_l = self.w8a16_backbone.as_ref().map(|w| &w.layers[l]);
-            // Attention grouped-conv coefficient projection + prepare.
+        let prepare_conv = |projection: &DeviceBuffer<'ctx, u16>,
+                            base_side0: &DeviceBuffer<'ctx, u16>|
+         -> Result<(), ExecutorError> {
             self.run_dense_gemm_opt(
                 &self.x_buf,
                 0,
-                &self.weights.layers[l].attn_conv_proj,
+                projection,
                 None,
                 None,
                 &self.conv_coef_buf,
@@ -2426,10 +2025,39 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 &[
                     self.x_buf.as_arg(),
                     self.conv_coef_buf.as_arg(),
-                    self.weights.layers[l].attn_conv_base_side0.as_arg(),
+                    base_side0.as_arg(),
                     self.x_conv_buf.as_arg(),
                     b.into(),
                 ],
+            )?;
+            Ok(())
+        };
+        let finish_conv = |kernel: &str,
+                           base_side1: &DeviceBuffer<'ctx, u16>,
+                           norm: &DeviceBuffer<'ctx, u16>|
+         -> Result<(), ExecutorError> {
+            self.stream.launch(
+                self.kernels.function(kernel),
+                self.kernels.launch_config(kernel, [b, 8, 1]),
+                &[
+                    self.proj_out_buf.as_arg(),
+                    self.conv_coef_buf.as_arg(),
+                    base_side1.as_arg(),
+                    self.res_buf.as_arg(),
+                    norm.as_arg(),
+                    self.x_buf.as_arg(),
+                    b.into(),
+                ],
+            )?;
+            Ok(())
+        };
+        for l in 0..DFLASH2_NUM_LAYERS {
+            let pre_l = self.prepacked.as_ref().map(|p| &p.layers[l]);
+            let w8_l = self.w8a16_backbone.as_ref().map(|w| &w.layers[l]);
+            // Attention grouped-conv coefficient projection + prepare.
+            prepare_conv(
+                &self.weights.layers[l].attn_conv_proj,
+                &self.weights.layers[l].attn_conv_base_side0,
             )?;
 
             // Fused QKV projection + in-place QK RMSNorm & NeoX RoPE.
@@ -2502,43 +2130,16 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 h,
                 h,
             )?;
-            self.stream.launch(
-                self.kernels.function(K_GCONV_FINISH_ADD_RMSNORM),
-                self.kernels
-                    .launch_config(K_GCONV_FINISH_ADD_RMSNORM, [b, 8, 1]),
-                &[
-                    self.proj_out_buf.as_arg(),
-                    self.conv_coef_buf.as_arg(),
-                    self.weights.layers[l].attn_conv_base_side1.as_arg(),
-                    self.res_buf.as_arg(),
-                    self.weights.layers[l].post_attention_layernorm.as_arg(),
-                    self.x_buf.as_arg(),
-                    b.into(),
-                ],
+            finish_conv(
+                K_GCONV_FINISH_ADD_RMSNORM,
+                &self.weights.layers[l].attn_conv_base_side1,
+                &self.weights.layers[l].post_attention_layernorm,
             )?;
 
             // MLP grouped-conv coefficient projection + prepare.
-            self.run_dense_gemm_opt(
-                &self.x_buf,
-                0,
+            prepare_conv(
                 &self.weights.layers[l].mlp_conv_proj,
-                None,
-                None,
-                &self.conv_coef_buf,
-                m_blk,
-                CONV_COEF_DIM as u32,
-                h,
-            )?;
-            self.stream.launch(
-                self.kernels.function(K_GCONV_PREPARE),
-                self.kernels.launch_config(K_GCONV_PREPARE, [b, 8, 1]),
-                &[
-                    self.x_buf.as_arg(),
-                    self.conv_coef_buf.as_arg(),
-                    self.weights.layers[l].mlp_conv_base_side0.as_arg(),
-                    self.x_conv_buf.as_arg(),
-                    b.into(),
-                ],
+                &self.weights.layers[l].mlp_conv_base_side0,
             )?;
 
             // Fused Gate+Up projection + SiLU*mul + Down projection.
@@ -2575,10 +2176,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             )?;
 
             // Fused MLP gconv finish + residual add + optional DFly2 QSA-Sparse sidecar + next norm.
-            let next_norm_arg = if l + 1 < DFLASH2_NUM_LAYERS {
-                self.weights.layers[l + 1].input_layernorm.as_arg()
+            let next_norm = if l + 1 < DFLASH2_NUM_LAYERS {
+                &self.weights.layers[l + 1].input_layernorm
             } else {
-                self.weights.norm.as_arg()
+                &self.weights.norm
             };
             if let Some((sc_rt, sc_w)) = qsa_pair {
                 let sc_w_l = &sc_w.layers[l];
@@ -2587,19 +2188,10 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     .as_ref()
                     .and_then(|bb| bb.qsa_sidecar.as_ref())
                     .map(|sc| &sc.layers[l]);
-                self.stream.launch(
-                    self.kernels.function(K_GCONV_FINISH_ADD_GEMMA_RMSNORM),
-                    self.kernels
-                        .launch_config(K_GCONV_FINISH_ADD_GEMMA_RMSNORM, [b, 8, 1]),
-                    &[
-                        self.proj_out_buf.as_arg(),
-                        self.conv_coef_buf.as_arg(),
-                        self.weights.layers[l].mlp_conv_base_side1.as_arg(),
-                        self.res_buf.as_arg(),
-                        sc_w_l.input_layernorm.as_arg(),
-                        self.x_buf.as_arg(),
-                        b.into(),
-                    ],
+                finish_conv(
+                    K_GCONV_FINISH_ADD_GEMMA_RMSNORM,
+                    &self.weights.layers[l].mlp_conv_base_side1,
+                    &sc_w_l.input_layernorm,
                 )?;
                 self.run_dense_gemm_opt(
                     &self.x_buf,
@@ -2675,25 +2267,16 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                     &[
                         self.proj_out_buf.as_arg(),
                         self.res_buf.as_arg(),
-                        next_norm_arg,
+                        next_norm.as_arg(),
                         self.x_buf.as_arg(),
                         m_blk.into(),
                     ],
                 )?;
             } else {
-                self.stream.launch(
-                    self.kernels.function(K_GCONV_FINISH_ADD_RMSNORM),
-                    self.kernels
-                        .launch_config(K_GCONV_FINISH_ADD_RMSNORM, [b, 8, 1]),
-                    &[
-                        self.proj_out_buf.as_arg(),
-                        self.conv_coef_buf.as_arg(),
-                        self.weights.layers[l].mlp_conv_base_side1.as_arg(),
-                        self.res_buf.as_arg(),
-                        next_norm_arg,
-                        self.x_buf.as_arg(),
-                        b.into(),
-                    ],
+                finish_conv(
+                    K_GCONV_FINISH_ADD_RMSNORM,
+                    &self.weights.layers[l].mlp_conv_base_side1,
+                    next_norm,
                 )?;
             }
         }
@@ -2813,14 +2396,6 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         }
 
         // 7. On-GPU transition-selector walk (greedy argmax or sampled walk + exact q_rows).
-        let uniforms_arg = match &self.uniforms_staging {
-            UniformsStaging::F32 { dev, .. } => dev.as_arg(),
-            UniformsStaging::F64 { dev, .. } => dev.as_arg(),
-        };
-        let greedy_arg = match &self.greedy_mask_staging {
-            GreedyMaskStaging::U8 { dev, .. } => dev.as_arg(),
-            GreedyMaskStaging::U32 { dev, .. } => dev.as_arg(),
-        };
         self.stream.launch(
             self.kernels.function(K_SELECTOR_WALK),
             self.kernels.launch_config(K_SELECTOR_WALK, [b, 1, 1]),
@@ -2831,9 +2406,9 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
                 self.anchors_dev.as_arg(),
                 self.cand_ids_dev.as_arg(),
                 self.unary_vals_dev.as_arg(),
-                uniforms_arg,
+                self.uniforms_dev.as_arg(),
                 self.temperatures_dev.as_arg(),
-                greedy_arg,
+                self.greedy_mask_dev.as_arg(),
                 self.draft_tokens_out_dev.as_arg(),
                 self.q_rows_out_dev.as_arg(),
                 b.into(),

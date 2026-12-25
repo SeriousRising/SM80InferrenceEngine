@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools._cuda_test_common import Driver
+from tools._cuda_test_common import Driver, time_batched_us
 
 from tools.marlin_moe_fast import (
     CUBIN_NAME,
@@ -51,7 +51,6 @@ W2_N, W2_K = 2560, 640
 MAX_PAIRS = 800
 MAX_PADDED = MAX_PAIRS + EXPERTS * 7
 MAX_BLOCKS = MAX_PADDED // 8
-M32_MAX_PADDED = MAX_PAIRS + EXPERTS * 31
 STOCK_BASELINE_KERNEL = "marlin_nvfp4_m8_k64_n128_t128"
 
 # Target active-expert counts measured on Qwen 3.8 Flash Next (E=512, top_k=10).
@@ -221,6 +220,8 @@ def execute_suite(
 ) -> None:
     import torch
 
+    from tools.test_marlin_moe import repack
+
     torch.cuda.set_device(device)
     torch.cuda.init()
     cap = torch.cuda.get_device_capability(device)
@@ -234,8 +235,7 @@ def execute_suite(
     max_shared = driver.device_attribute(device, 97)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
 
-    for name in (STOCK_BASELINE_KERNEL,):
-        driver.set_max_dynamic_shared(stock_fns[name][1], max_shared)
+    driver.set_max_dynamic_shared(stock_fns[STOCK_BASELINE_KERNEL][1], max_shared)
     variant_meta: dict[str, dict[str, int]] = {}
     print(f"SM80 device={device}: SMs={sms}, max_optin_smem={max_shared} bytes", flush=True)
     print(
@@ -263,84 +263,11 @@ def execute_suite(
             255 * 1024 // (max(regs, 1) * threads * 4)
         )
         max_cta = max(1, min(reg_limit, max_shared // (smem + 1536), cta_cap))
-        variant_meta[name] = {
-            "regs": regs,
-            "threads": threads,
-            "smem": smem,
-            "max_cta": max_cta,
-            "zero_lock_dp": is_dp,
-        }
+        variant_meta[name] = {"smem": smem, "max_cta": max_cta}
         print(
             f"{name:42s} {regs:4d} {smem:6d} {max_cta:7d} {max_cta * (threads // 32):8d}",
             flush=True,
         )
-
-    def run_stock_op(name: str, grid: tuple[int, int, int], block: int, shared: int, args: list[Any]) -> None:
-        driver.launch(stock_fns[name], grid, (block, 1, 1), shared, args, stream)
-
-    dual_global = (
-        stock_fns["marlin_nvfp4_process_global_scales"][0]["constexprs"].get("dual_w13_global_scale") == 1
-    )
-
-    def repack(weight, scales, global_scale, size_n: int, size_k: int, *, interleaved: bool = False):
-        experts = weight.shape[0]
-        weight_out = torch.empty_like(weight)
-        scales_out = torch.empty_like(scales)
-        global_out = torch.empty(
-            (experts, 2) if dual_global else (experts,), dtype=torch.float32, device=weight.device
-        )
-        max_scaled = torch.zeros(1, dtype=torch.int32, device=weight.device)
-        words = size_n * size_k // 8
-        if interleaved:
-            driver.launch(
-                fast_fns["marlin_repack_nvfp4_interleaved"],
-                (sms, experts, 1),
-                (256, 1, 1),
-                4096,
-                [weight, weight_out, size_k, size_n, words, words],
-                stream,
-            )
-        else:
-            run_stock_op(
-                "marlin_repack_nvfp4",
-                (sms, experts, 1),
-                256,
-                4096,
-                [weight, weight_out, size_k, size_n, words, words],
-            )
-        run_stock_op("marlin_zero_i32", (1, 1, 1), 256, 0, [max_scaled, 1])
-        run_stock_op(
-            "marlin_nvfp4_scale_reduce",
-            ((scales.numel() + 255) // 256, 1, 1),
-            256,
-            0,
-            [scales, max_scaled, scales.numel()],
-        )
-        if interleaved:
-            driver.launch(
-                fast_fns["marlin_nvfp4_process_scales_interleaved"],
-                ((size_n * size_k // 16 + 255) // 256, experts, 1),
-                (256, 1, 1),
-                0,
-                [scales, scales_out, max_scaled, size_k // 16, size_n],
-                stream,
-            )
-        else:
-            run_stock_op(
-                "marlin_nvfp4_process_scales",
-                ((size_n * size_k // 16 + 255) // 256, experts, 1),
-                256,
-                0,
-                [scales, scales_out, max_scaled, size_k // 16, size_n],
-            )
-        run_stock_op(
-            "marlin_nvfp4_process_global_scales",
-            (2, 1, 1),
-            256,
-            0,
-            [global_scale, global_out, max_scaled, experts, global_scale.shape[1]],
-        )
-        return weight_out, scales_out, global_out
 
     torch.manual_seed(20261119)
     w13 = torch.randint(256, (EXPERTS, W13_N, W13_K // 2), dtype=torch.uint8, device=device)
@@ -356,16 +283,19 @@ def execute_suite(
     g13 = torch.stack((gate_scales, up_scales), dim=1).contiguous()
     g2 = torch.rand(EXPERTS, 1, dtype=torch.float32, device=device) * 0.2 + 0.1
     repacked = {
-        "w13": repack(w13, s13, g13, W13_N, W13_K),
-        "w2": repack(w2, s2, g2, W2_N, W2_K),
+        "w13": repack(driver, stock_fns, w13, s13, g13, W13_N, W13_K, sms, stream),
+        "w2": repack(driver, stock_fns, w2, s2, g2, W2_N, W2_K, sms, stream),
     }
-    has_interleaved = (
-        "marlin_repack_nvfp4_interleaved" in fast_fns
-        and "marlin_nvfp4_process_scales_interleaved" in fast_fns
-    )
-    repacked_w13_interleaved = (
-        repack(w13, s13, g13, W13_N, W13_K, interleaved=True) if has_interleaved else None
-    )
+    repacked_w13_interleaved = None
+    if {"marlin_repack_nvfp4_interleaved", "marlin_nvfp4_process_scales_interleaved"} <= fast_fns.keys():
+        interleaved_fns = {
+            **stock_fns,
+            "marlin_repack_nvfp4": fast_fns["marlin_repack_nvfp4_interleaved"],
+            "marlin_nvfp4_process_scales": fast_fns["marlin_nvfp4_process_scales_interleaved"],
+        }
+        repacked_w13_interleaved = repack(
+            driver, interleaved_fns, w13, s13, g13, W13_N, W13_K, sms, stream
+        )
     m64_max_padded = MAX_PAIRS + EXPERTS * 63
     sorted_ids = torch.empty(m64_max_padded, dtype=torch.int32, device=device)
     expert_ids = torch.empty(MAX_BLOCKS, dtype=torch.int32, device=device)
@@ -376,12 +306,13 @@ def execute_suite(
     torch.cuda.synchronize()
 
     def align(ids_tensor, tokens: int) -> int:
-        run_stock_op(
-            "marlin_moe_align8",
+        driver.launch(
+            stock_fns["marlin_moe_align8"],
             (1, 1, 1),
-            256,
+            (256, 1, 1),
             0,
             [ids_tensor, sorted_ids, expert_ids, padded, tokens, MAX_PADDED, MAX_BLOCKS],
+            stream,
         )
         torch.cuda.synchronize()
         return int(padded.item())
@@ -400,7 +331,7 @@ def execute_suite(
         expert_ids[: len(experts_host)] = torch.tensor(experts_host, dtype=torch.int32, device=device)
         padded[0] = len(sorted_host)
 
-    def stock_launch_params(prob_m: int, prob_n: int, prob_k: int, top_k: int) -> tuple[int, int]:
+    def stock_launch_params(prob_m: int, prob_n: int, top_k: int) -> tuple[int, int]:
         spec, fn = stock_fns[STOCK_BASELINE_KERNEL]
         regs = driver.num_registers(fn)
         threads = spec["constexprs"]["THREADS"]
@@ -442,6 +373,35 @@ def execute_suite(
                 sorted_ids, expert_ids, padded, weights,
                 top_k, mul_topk, prob_m, prob_n, prob_k,
                 locks, 0, use_atomic, use_fp32_reduce,
+            ],
+            stream,
+        )
+
+    def run_swiglu(
+        fn_entry: tuple[dict[str, Any], ctypes.c_void_p],
+        grid_x: int,
+        shared: int,
+        x,
+        out,
+        weights,
+        top_k: int,
+        mul_topk: int,
+        prob_m: int,
+        prob_n: int,
+        prob_k: int,
+    ) -> None:
+        weight, scales, gscale = repacked_w13_interleaved
+        threads = fn_entry[0]["constexprs"]["THREADS"]
+        driver.launch(
+            fn_entry,
+            (grid_x, 1, 1),
+            (threads, 1, 1),
+            shared,
+            [
+                x, weight, out, c_tmp, weight, 0, scales, gscale, weight,
+                sorted_ids, expert_ids, padded, weights,
+                top_k, mul_topk, prob_m, prob_n, prob_k,
+                locks, 0, 0, 1,
             ],
             stream,
         )
@@ -495,7 +455,7 @@ def execute_suite(
             ref = torch.full((pairs, pn), float("nan"), dtype=torch.bfloat16, device=device)
             out = torch.empty_like(ref)
             w, s, gs = repacked[pname]
-            stock_grid, stock_shared = stock_launch_params(prob_m, pn, pk, ptk)
+            stock_grid, stock_shared = stock_launch_params(prob_m, pn, ptk)
             run_gemm(
                 stock_fns[STOCK_BASELINE_KERNEL],
                 stock_grid, stock_shared,
@@ -514,21 +474,13 @@ def execute_suite(
                     align_host(ids_list, block_size)
                 meta = variant_meta[vname]
                 if is_swiglu:
-                    wi, si, gsi = repacked_w13_interleaved
                     ref_act = (torch.nn.functional.silu(ref[:, : pn // 2].float()) * ref[:, pn // 2 :].float()).to(torch.bfloat16)
                     act_out = torch.full((pairs, pn // 2), float("nan"), dtype=torch.bfloat16, device=device)
-                    driver.launch(
+                    run_swiglu(
                         fast_fns[vname],
-                        (sms * meta["max_cta"], 1, 1),
-                        (meta["threads"], 1, 1),
-                        meta["smem"],
-                        [
-                            x, wi, act_out, c_tmp, wi, 0, si, gsi, wi,
-                            sorted_ids, expert_ids, padded, weights_t,
-                            ptk, pmul, prob_m, pn, pk,
-                            locks, 0, 0, 1,
-                        ],
-                        stream,
+                        sms * meta["max_cta"], meta["smem"],
+                        x, act_out, weights_t,
+                        ptk, pmul, prob_m, pn, pk,
                     )
                     torch.cuda.synchronize()
                     check_parity(act_out, ref_act, f"{case_name} {pname} {vname} fp32", 0, 1)
@@ -556,9 +508,6 @@ def execute_suite(
 
     # 2. Ranked benchmark sweep on Qwen w13 & w2 across M = 5, 20, 40, 80.
     print("\n=== Ranked Benchmark Sweep (Qwen w13 & w2, Skewed Routing) ===", flush=True)
-    start_ev = torch.cuda.Event(enable_timing=True)
-    end_ev = torch.cuda.Event(enable_timing=True)
-
     for proj in PROJECTIONS:
         pname = proj["name"]
         pn, pk, ptk, pmul = proj["n"], proj["k"], proj["top_k"], proj["mul_topk_weights"]
@@ -575,33 +524,19 @@ def execute_suite(
             ref = torch.full((pairs, pn), float("nan"), dtype=torch.bfloat16, device=device)
             out = torch.empty_like(ref)
 
-            stock_grid, stock_shared = stock_launch_params(prob_m, pn, pk, ptk)
-            run_gemm(
-                stock_fns[STOCK_BASELINE_KERNEL],
-                stock_grid, stock_shared,
-                x, w, s, gs, ref, weights_t,
-                ptk, pmul, prob_m, pn, pk, 0, 1,
-            )
-            torch.cuda.synchronize()
-            for _ in range(warmup):
+            stock_grid, stock_shared = stock_launch_params(prob_m, pn, ptk)
+
+            def launch_stock():
                 run_gemm(
                     stock_fns[STOCK_BASELINE_KERNEL],
                     stock_grid, stock_shared,
                     x, w, s, gs, ref, weights_t,
                     ptk, pmul, prob_m, pn, pk, 0, 1,
                 )
+
+            launch_stock()
             torch.cuda.synchronize()
-            start_ev.record()
-            for _ in range(reps):
-                run_gemm(
-                    stock_fns[STOCK_BASELINE_KERNEL],
-                    stock_grid, stock_shared,
-                    x, w, s, gs, ref, weights_t,
-                    ptk, pmul, prob_m, pn, pk, 0, 1,
-                )
-            end_ev.record()
-            torch.cuda.synchronize()
-            stock_us = start_ev.elapsed_time(end_ev) * 1000.0 / reps
+            stock_us = time_batched_us(launch_stock, warmup, reps)
             hbm_bytes = effective_hbm_bytes(pname, m_val, active)
             stock_gbps = hbm_bytes / (stock_us * 1e-6) / 1e9
 
@@ -614,38 +549,24 @@ def execute_suite(
                         # Sweep reduce modes at max_cta; keep default fp32 at smaller grid_mults.
                         if grid_mult != meta["max_cta"] and mode_label != "fp32":
                             continue
+
+                        def launch_fast():
+                            run_gemm(
+                                fast_fns[vname],
+                                grid_x, meta["smem"],
+                                x, w, s, gs, out, weights_t,
+                                ptk, pmul, prob_m, pn, pk, use_atomic, use_fp32_red,
+                            )
+
                         out.fill_(float("nan"))
-                        run_gemm(
-                            fast_fns[vname],
-                            grid_x, meta["smem"],
-                            x, w, s, gs, out, weights_t,
-                            ptk, pmul, prob_m, pn, pk, use_atomic, use_fp32_red,
-                        )
+                        launch_fast()
                         torch.cuda.synchronize()
                         max_abs, mean_abs = check_parity(
                             out, ref,
                             f"{pname} M={m_val} {vname} g{grid_mult} {mode_label}",
                             use_atomic, use_fp32_red,
                         )
-                        for _ in range(warmup):
-                            run_gemm(
-                                fast_fns[vname],
-                                grid_x, meta["smem"],
-                                x, w, s, gs, out, weights_t,
-                                ptk, pmul, prob_m, pn, pk, use_atomic, use_fp32_red,
-                            )
-                        torch.cuda.synchronize()
-                        start_ev.record()
-                        for _ in range(reps):
-                            run_gemm(
-                                fast_fns[vname],
-                                grid_x, meta["smem"],
-                                x, w, s, gs, out, weights_t,
-                                ptk, pmul, prob_m, pn, pk, use_atomic, use_fp32_red,
-                            )
-                        end_ev.record()
-                        torch.cuda.synchronize()
-                        us = start_ev.elapsed_time(end_ev) * 1000.0 / reps
+                        us = time_batched_us(launch_fast, warmup, reps)
                         gbps = hbm_bytes / (us * 1e-6) / 1e9
                         results.append(
                             (us, stock_us / us, gbps, vname, grid_mult, mode_label, max_abs, mean_abs)
@@ -697,32 +618,18 @@ def execute_suite(
                 base_meta = variant_meta[base_name]
                 base_grid = sms * (4 if pname == "w13" and m_val > 1 else (2 if pname == "w13" and m_val == 1 else 3))
                 ref = torch.full((pairs, pn), float("nan"), dtype=torch.bfloat16, device=device)
-                run_gemm(
-                    fast_fns[base_name],
-                    base_grid, base_meta["smem"],
-                    x, w, s, gs, ref, weights_t,
-                    ptk, pmul, prob_m, pn, pk, 0, 1,
-                )
-                torch.cuda.synchronize()
-                for _ in range(warmup):
+
+                def launch_base():
                     run_gemm(
                         fast_fns[base_name],
                         base_grid, base_meta["smem"],
                         x, w, s, gs, ref, weights_t,
                         ptk, pmul, prob_m, pn, pk, 0, 1,
                     )
+
+                launch_base()
                 torch.cuda.synchronize()
-                start_ev.record()
-                for _ in range(reps):
-                    run_gemm(
-                        fast_fns[base_name],
-                        base_grid, base_meta["smem"],
-                        x, w, s, gs, ref, weights_t,
-                        ptk, pmul, prob_m, pn, pk, 0, 1,
-                    )
-                end_ev.record()
-                torch.cuda.synchronize()
-                base_us = start_ev.elapsed_time(end_ev) * 1000.0 / reps
+                base_us = time_batched_us(launch_base, warmup, reps)
                 print(
                     f"\n[DP {pname} M={m_val} active={active} padded={total_padded}] "
                     f"BASE {base_name} grid={base_grid}: {base_us:.1f} us ({hbm_bytes / (base_us * 1e-6) / 1e9:.1f} GB/s)",
@@ -734,34 +641,20 @@ def execute_suite(
                         continue
                     meta = variant_meta[vname]
                     grid_x = min(sms * meta["max_cta"], pairs * (pn // tn))
+
+                    def launch_dp():
+                        run_gemm(
+                            fast_fns[vname],
+                            grid_x, meta["smem"],
+                            x, w, s, gs, out, weights_t,
+                            ptk, pmul, prob_m, pn, pk, 0, 1,
+                        )
+
                     out.fill_(float("nan"))
-                    run_gemm(
-                        fast_fns[vname],
-                        grid_x, meta["smem"],
-                        x, w, s, gs, out, weights_t,
-                        ptk, pmul, prob_m, pn, pk, 0, 1,
-                    )
+                    launch_dp()
                     torch.cuda.synchronize()
                     max_abs, mean_abs = check_parity(out, ref, f"dp {pname} M={m_val} {vname}", 0, 1)
-                    for _ in range(warmup):
-                        run_gemm(
-                            fast_fns[vname],
-                            grid_x, meta["smem"],
-                            x, w, s, gs, out, weights_t,
-                            ptk, pmul, prob_m, pn, pk, 0, 1,
-                        )
-                    torch.cuda.synchronize()
-                    start_ev.record()
-                    for _ in range(reps):
-                        run_gemm(
-                            fast_fns[vname],
-                            grid_x, meta["smem"],
-                            x, w, s, gs, out, weights_t,
-                            ptk, pmul, prob_m, pn, pk, 0, 1,
-                        )
-                    end_ev.record()
-                    torch.cuda.synchronize()
-                    us = start_ev.elapsed_time(end_ev) * 1000.0 / reps
+                    us = time_batched_us(launch_dp, warmup, reps)
                     gbps = hbm_bytes / (us * 1e-6) / 1e9
                     print(
                         f"  {vname:44s} grid={grid_x:3d} {us:7.1f} us "
@@ -772,56 +665,20 @@ def execute_suite(
                 # Fused SwiGLU comparison on W13 against m8_k64_n256_t128_s3_swiglu.
                 swiglu_base = "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu"
                 if pname == "w13" and repacked_w13_interleaved is not None and swiglu_base in fast_fns:
-                    wi, si, gsi = repacked_w13_interleaved
                     sbase_meta = variant_meta[swiglu_base]
                     ref_act = torch.full((pairs, pn // 2), float("nan"), dtype=torch.bfloat16, device=device)
-                    driver.launch(
-                        fast_fns[swiglu_base],
-                        (base_grid, 1, 1),
-                        (sbase_meta["threads"], 1, 1),
-                        sbase_meta["smem"],
-                        [
-                            x, wi, ref_act, c_tmp, wi, 0, si, gsi, wi,
-                            sorted_ids, expert_ids, padded, weights_t,
+
+                    def launch_swiglu_base():
+                        run_swiglu(
+                            fast_fns[swiglu_base],
+                            base_grid, sbase_meta["smem"],
+                            x, ref_act, weights_t,
                             ptk, pmul, prob_m, pn, pk,
-                            locks, 0, 0, 1,
-                        ],
-                        stream,
-                    )
-                    torch.cuda.synchronize()
-                    for _ in range(warmup):
-                        driver.launch(
-                            fast_fns[swiglu_base],
-                            (base_grid, 1, 1),
-                            (sbase_meta["threads"], 1, 1),
-                            sbase_meta["smem"],
-                            [
-                                x, wi, ref_act, c_tmp, wi, 0, si, gsi, wi,
-                                sorted_ids, expert_ids, padded, weights_t,
-                                ptk, pmul, prob_m, pn, pk,
-                                locks, 0, 0, 1,
-                            ],
-                            stream,
                         )
+
+                    launch_swiglu_base()
                     torch.cuda.synchronize()
-                    start_ev.record()
-                    for _ in range(reps):
-                        driver.launch(
-                            fast_fns[swiglu_base],
-                            (base_grid, 1, 1),
-                            (sbase_meta["threads"], 1, 1),
-                            sbase_meta["smem"],
-                            [
-                                x, wi, ref_act, c_tmp, wi, 0, si, gsi, wi,
-                                sorted_ids, expert_ids, padded, weights_t,
-                                ptk, pmul, prob_m, pn, pk,
-                                locks, 0, 0, 1,
-                            ],
-                            stream,
-                        )
-                    end_ev.record()
-                    torch.cuda.synchronize()
-                    sbase_us = start_ev.elapsed_time(end_ev) * 1000.0 / reps
+                    sbase_us = time_batched_us(launch_swiglu_base, warmup, reps)
                     print(
                         f"  BASE {swiglu_base:44s} grid={base_grid:3d} {sbase_us:7.1f} us",
                         flush=True,
@@ -832,55 +689,20 @@ def execute_suite(
                             continue
                         meta = variant_meta[vname]
                         grid_x = min(sms * meta["max_cta"], pairs * (pn // tn))
-                        act_out.fill_(float("nan"))
-                        driver.launch(
-                            fast_fns[vname],
-                            (grid_x, 1, 1),
-                            (meta["threads"], 1, 1),
-                            meta["smem"],
-                            [
-                                x, wi, act_out, c_tmp, wi, 0, si, gsi, wi,
-                                sorted_ids, expert_ids, padded, weights_t,
+
+                        def launch_swiglu_dp():
+                            run_swiglu(
+                                fast_fns[vname],
+                                grid_x, meta["smem"],
+                                x, act_out, weights_t,
                                 ptk, pmul, prob_m, pn, pk,
-                                locks, 0, 0, 1,
-                            ],
-                            stream,
-                        )
+                            )
+
+                        act_out.fill_(float("nan"))
+                        launch_swiglu_dp()
                         torch.cuda.synchronize()
                         max_abs, mean_abs = check_parity(act_out, ref_act, f"dp {pname} M={m_val} {vname}", 0, 1)
-                        for _ in range(warmup):
-                            driver.launch(
-                                fast_fns[vname],
-                                (grid_x, 1, 1),
-                                (meta["threads"], 1, 1),
-                                meta["smem"],
-                                [
-                                    x, wi, act_out, c_tmp, wi, 0, si, gsi, wi,
-                                    sorted_ids, expert_ids, padded, weights_t,
-                                    ptk, pmul, prob_m, pn, pk,
-                                    locks, 0, 0, 1,
-                                ],
-                                stream,
-                            )
-                        torch.cuda.synchronize()
-                        start_ev.record()
-                        for _ in range(reps):
-                            driver.launch(
-                                fast_fns[vname],
-                                (grid_x, 1, 1),
-                                (meta["threads"], 1, 1),
-                                meta["smem"],
-                                [
-                                    x, wi, act_out, c_tmp, wi, 0, si, gsi, wi,
-                                    sorted_ids, expert_ids, padded, weights_t,
-                                    ptk, pmul, prob_m, pn, pk,
-                                    locks, 0, 0, 1,
-                                ],
-                                stream,
-                            )
-                        end_ev.record()
-                        torch.cuda.synchronize()
-                        us = start_ev.elapsed_time(end_ev) * 1000.0 / reps
+                        us = time_batched_us(launch_swiglu_dp, warmup, reps)
                         print(
                             f"  {vname:44s} grid={grid_x:3d} {us:7.1f} us "
                             f"({sbase_us / us:5.2f}x vs n256_swiglu) max_abs={max_abs:.5g} mean_abs={mean_abs:.4g}",

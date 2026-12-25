@@ -8,57 +8,14 @@ import io
 import json
 import os
 from pathlib import Path
-import sys
 import tempfile
 import types
 import unittest
 from unittest import mock
 
+from _cuda_pack_fixtures import fake_elf_cubin, recording_fake_nvcc, write_fake_qsa_base
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def _make_fake_nvcc(directory: Path) -> tuple[Path, Path]:
-    """Fake nvcc recording argv and emitting deterministic cubin + clean ptxas -v stats."""
-    from tools import qsa_scores_cuda
-
-    qsa_score_names = [entry[0] for entry in qsa_scores_cuda.KERNEL_CONFIGS + qsa_scores_cuda.VARIANT_CONFIGS]
-    log_path = directory / "nvcc_invocations.jsonl"
-    nvcc = directory / "fake_nvcc.py"
-    nvcc.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, pathlib, re, sys\n"
-        f"log = pathlib.Path({str(log_path)!r})\n"
-        f"qsa_score_names = {qsa_score_names!r}\n"
-        "with log.open('a', encoding='utf-8') as f:\n"
-        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
-        "arch_flags = [a for a in sys.argv[1:] if a.startswith('-arch=')]\n"
-        "defines = [a for a in sys.argv[1:] if a.startswith('-D')]\n"
-        "src_path = pathlib.Path(sys.argv[-1])\n"
-        "sm_str = arch_flags[0].split('=', 1)[1] if arch_flags else 'sm_80'\n"
-        "out.write_bytes(f'cubin:{src_path.name}:{sm_str}:'.encode() + ','.join(defines).encode())\n"
-        "if any('ptxas' in a and '-v' in a for a in sys.argv[1:]):\n"
-        "    if src_path.name == 'qsa_index_scores_cuda.cu':\n"
-        "        names = qsa_score_names\n"
-        "    else:\n"
-        "        text = src_path.read_text(encoding='utf-8')\n"
-        "        names = re.findall(r'extern\\s+\"C\"\\s+__global__[\\s\\S]{0,120}?\\bvoid\\s+(?:__launch_bounds__\\([^)]*\\)\\s*)?([A-Za-z_][A-Za-z0-9_]*)\\s*\\(', text)\n"
-        "    for name in (names or ['mock']):\n"
-        "        sys.stderr.write(f\"ptxas info    : Compiling entry function '{name}' for '{sm_str}'\\n\")\n"
-        "        sys.stderr.write('ptxas info    : Used 32 registers, 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\\n')\n"
-        "        sys.stderr.write('ptxas info    : Used 32 registers, 0 bytes smem, 360 bytes cmem[0]\\n')\n",
-        encoding="utf-8",
-    )
-    nvcc.chmod(0o755)
-    return nvcc, log_path
-
-
-def _fake_elf_cubin(sm: int, tag: str) -> bytes:
-    header = bytearray(64)
-    header[0:6] = b"\x7fELF\x02\x01"
-    header[18:20] = b"\xbe\x00"
-    header[48] = sm
-    return bytes(header) + f":{sm}:{tag}".encode("utf-8")
 
 
 def _run_cli_json(module, argv: list[str]) -> dict:
@@ -105,9 +62,7 @@ def _manifest_for_builder(label: str, mod, sm: int | None = None) -> dict:
     kwargs = {} if sm is None else {"sm": sm}
     zero = "0" * 64
     if label == "qsa_cuda":
-        return mod.manifest_for_digest(
-            zero, tree_sha256_hex=zero, prep_sha256_hex=zero, **kwargs
-        )
+        return mod.manifest_for_digest(zero, prep_sha256_hex=zero, **kwargs)
     if label == "qsa_scores_cuda":
         return mod.manifest_for_digest(zero, variant_digest=zero, **kwargs)
     if label == "marlin_moe":
@@ -119,7 +74,6 @@ def _manifest_for_builder(label: str, mod, sm: int | None = None) -> dict:
             {
                 "marlin_dense.cubin": zero,
                 "repack.cubin": zero,
-                "marlin_dense_m64.cubin": zero,
                 "marlin_dense_w4.cubin": zero,
                 "repack_w4.cubin": zero,
             },
@@ -198,7 +152,7 @@ class Sm86NativeBuildersTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            nvcc, log_path = _make_fake_nvcc(root)
+            nvcc, log_path = recording_fake_nvcc(root)
             for label, _, _ in _native_builders():
                 for sm in (80, 86):
                     with self.subTest(pack=label, sm=sm):
@@ -274,9 +228,9 @@ class Sm86BuildKernelsTritonTest(unittest.TestCase):
             bk.main(["--sm", "89"])
         self.assertNotEqual(ctx.exception.code, 0)
 
-        cubin80 = _fake_elf_cubin(80, "k")
+        cubin80 = fake_elf_cubin(80, "k")
         sha80 = hashlib.sha256(cubin80).hexdigest()
-        cubin86 = _fake_elf_cubin(86, "k")
+        cubin86 = fake_elf_cubin(86, "k")
         sha86 = hashlib.sha256(cubin86).hexdigest()
 
         bk.check_qsa_cubin(Path("k80.cubin"), cubin80, sha80)
@@ -327,7 +281,7 @@ class Sm86BuildKernelsTritonTest(unittest.TestCase):
                     "  .param .u64 p2\n"
                     ") {}\n"
                 )
-                cubin = _fake_elf_cubin(target.arch, source.fn.__name__)
+                cubin = fake_elf_cubin(target.arch, source.fn.__name__)
                 meta = types.SimpleNamespace(
                     name="fake_kernel",
                     shared=0,
@@ -373,50 +327,10 @@ class Sm86BuildKernelsTritonTest(unittest.TestCase):
 
         saved, installed = _install_triton_stub()
         try:
-            qsa_35b = bk.qsa_kernel_specs("qwen4_35b")
             with tempfile.TemporaryDirectory() as td:
                 base = Path(td) / "qsa_sm86"
-                base.mkdir()
-                entries = []
-                for spec in qsa_35b:
-                    cubin_name = f"{spec.name}.cubin"
-                    ptx_name = f"{spec.name}.ptx"
-                    cubin_bytes = _fake_elf_cubin(86, spec.name)
-                    (base / cubin_name).write_bytes(cubin_bytes)
-                    (base / ptx_name).write_bytes(b"// ptx\n")
-                    entries.append(
-                        {
-                            "name": spec.name,
-                            "entry_symbol": spec.function.__name__,
-                            "cubin": cubin_name,
-                            "ptx": ptx_name,
-                            "sha256": hashlib.sha256(cubin_bytes).hexdigest(),
-                            "arguments": [{"name": k, "type": v} for k, v in spec.types.items()],
-                            "hidden_arguments": [],
-                            "constexprs": dict(spec.constants),
-                            "num_warps": spec.num_warps,
-                            "num_stages": spec.num_stages,
-                            "shared_memory_bytes": 0,
-                            "grid": spec.grid,
-                        }
-                    )
-                (base / "manifest.json").write_text(
-                    json.dumps(
-                        {
-                            "format": "sm80-triton-kernels/v1",
-                            "triton_version": "3.7.1",
-                            "target": {"backend": "cuda", "architecture": 86, "warp_size": 32},
-                            "kernels": entries,
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                reference = {
-                    "format": "sm80-triton-kernels/v1",
-                    "triton_version": "3.7.1",
-                    "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-                    "kernels": entries,
-                }
+                pack = write_fake_qsa_base(base, bk.qsa_kernel_specs("qwen4_35b"), sm=86)
+                reference = {**pack, "target": {"backend": "cuda", "architecture": 80, "warp_size": 32}}
                 selected = {
                     "qsa_attention_direct_pages": {
                         "cubin": "qsa_attention_direct_pages.cubin",

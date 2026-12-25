@@ -29,7 +29,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::cuda::{Context, CudaError, DeviceBuffer, Element, PinnedBuffer, Stream};
+use crate::cuda::{Context, CudaError, DeviceBuffer, Element, PinnedBuffer, Stream, check_range};
 
 use super::{ExecutorError, QwenModelSpec, TensorBuffer};
 
@@ -146,14 +146,7 @@ impl<'ctx, T: Element + Default> HostBuffer<'ctx, T> {
                 stream.copy_from_host_subrange_async(buf, src_offset, dst, dst_offset, len)
             }
             Self::Pageable(vec) => {
-                let src_end = src_offset.checked_add(len);
-                if len == 0 || src_end.is_none_or(|end| end > vec.len()) {
-                    return Err(CudaError::InvalidLength {
-                        what: "pageable host source subrange",
-                        expected: vec.len(),
-                        actual: src_end.unwrap_or(usize::MAX),
-                    });
-                }
+                check_range("pageable host source subrange", src_offset, len, vec.len())?;
                 stream.copy_from_host_slice_at_async(
                     &vec[src_offset..src_offset + len],
                     dst,
@@ -191,13 +184,7 @@ impl<'ctx, T: Element + Default> HostBuffer<'ctx, T> {
         match self {
             Self::Pinned(buf) => stream.copy_from_host_prefix_async(buf, dst, len),
             Self::Pageable(vec) => {
-                if len == 0 || len > vec.len() {
-                    return Err(CudaError::InvalidLength {
-                        what: "pageable host prefix copy",
-                        expected: vec.len(),
-                        actual: len,
-                    });
-                }
+                check_range("pageable host prefix copy", 0, len, vec.len())?;
                 stream.copy_from_host_slice_at_async(&vec[..len], dst, 0)
             }
         }
@@ -215,13 +202,7 @@ impl<'ctx, T: Element + Default> HostBuffer<'ctx, T> {
         match self {
             Self::Pinned(buf) => stream.copy_to_host_range_len_async(src, src_offset, buf, len),
             Self::Pageable(vec) => {
-                if len == 0 || len > vec.len() {
-                    return Err(CudaError::InvalidLength {
-                        what: "pageable host download range",
-                        expected: vec.len(),
-                        actual: len,
-                    });
-                }
+                check_range("pageable host download range", 0, len, vec.len())?;
                 stream.copy_to_host_slice_async(src, src_offset, &mut vec[..len])
             }
         }
@@ -394,40 +375,9 @@ impl<'ctx> MarlinOffloadStaging<'ctx> {
         w13_w + w13_s + w2_w + w2_s + globals
     }
 
-    /// Allocates GPU buffers sized for `num_slots` Marlin-repacked routed NVFP4 experts
-    /// directly from `model` dimensions (full staging uses `model.experts`; each per-layer
-    /// LRU cache uses `capacity`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn allocate_slots(
-        ctx: &'ctx Context,
-        model: QwenModelSpec,
-        dual_w13_global_scale: bool,
-        num_slots: usize,
-    ) -> Result<Self, ExecutorError> {
-        if num_slots == 0 {
-            return Err(ExecutorError::InvalidPackage(
-                "MarlinOffloadStaging requires num_slots > 0".to_owned(),
-            ));
-        }
-        let w13_w_elems = num_slots * model.moe_gate_up_n() * (model.hidden_size / 2);
-        let w13_s_elems = num_slots * model.moe_gate_up_n() * (model.hidden_size / 16);
-        let w2_w_elems = num_slots * model.hidden_size * (model.moe_intermediate / 2);
-        let w2_s_elems = num_slots * model.hidden_size * (model.moe_intermediate / 16);
-        let global_elems = num_slots * if dual_w13_global_scale { 2 } else { 1 };
-        Ok(Self {
-            w13_weight: TensorBuffer::U8(ctx.allocate(w13_w_elems)?),
-            w13_scale: TensorBuffer::U8(ctx.allocate(w13_s_elems)?),
-            w13_global: TensorBuffer::F32(ctx.allocate(global_elems)?),
-            w2_weight: TensorBuffer::U8(ctx.allocate(w2_w_elems)?),
-            w2_scale: TensorBuffer::U8(ctx.allocate(w2_s_elems)?),
-            w2_global: TensorBuffer::F32(ctx.allocate(global_elems)?),
-        })
-    }
-
     /// Allocates GPU buffers sized for `num_slots` experts using the exact per-expert
-    /// element strides of a repacked `HostMarlinLayer` template. Matches `allocate_slots`
-    /// byte-for-byte on real models while also honoring compact synthetic test strides.
-    pub fn from_layer_template_slots(
+    /// element strides of a repacked `HostMarlinLayer` template.
+    pub fn from_layer_template(
         ctx: &'ctx Context,
         template: &HostMarlinLayer<'ctx>,
         num_slots: usize,
@@ -456,20 +406,6 @@ impl<'ctx> MarlinOffloadStaging<'ctx> {
             w2_global: TensorBuffer::F32(
                 ctx.allocate(num_slots * template.w2_global_expert_elems)?,
             ),
-        })
-    }
-
-    pub fn from_layer_template(
-        ctx: &'ctx Context,
-        template: &HostMarlinLayer<'ctx>,
-    ) -> Result<Self, ExecutorError> {
-        Ok(Self {
-            w13_weight: TensorBuffer::U8(ctx.allocate(template.w13_weight.len())?),
-            w13_scale: TensorBuffer::U8(ctx.allocate(template.w13_scale.len())?),
-            w13_global: TensorBuffer::F32(ctx.allocate(template.w13_global.len())?),
-            w2_weight: TensorBuffer::U8(ctx.allocate(template.w2_weight.len())?),
-            w2_scale: TensorBuffer::U8(ctx.allocate(template.w2_scale.len())?),
-            w2_global: TensorBuffer::F32(ctx.allocate(template.w2_global.len())?),
         })
     }
 
@@ -565,17 +501,30 @@ impl LayerLruState {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn capacity(&self) -> usize {
-        self.slot_to_expert.len()
-    }
-
     pub fn hits(&self) -> u64 {
         self.hits
     }
 
     pub fn misses(&self) -> u64 {
         self.misses
+    }
+
+    /// Assigns `expert` to the first empty slot, or evicts the least recently used slot whose
+    /// `slot_last_used < self.clock`. `None` when the current step pins every slot.
+    fn claim_slot(&mut self, expert: usize) -> Option<u16> {
+        let empty = self.slot_to_expert.iter().position(Option::is_none);
+        let slot = empty.or_else(|| {
+            (0..self.slot_last_used.len())
+                .filter(|&slot| self.slot_last_used[slot] < self.clock)
+                .min_by_key(|&slot| self.slot_last_used[slot])
+        })?;
+        if let Some(old_expert) = self.slot_to_expert[slot] {
+            self.expert_to_slot[old_expert as usize] = None;
+        }
+        self.expert_to_slot[expert] = Some(slot as u16);
+        self.slot_to_expert[slot] = Some(expert as u16);
+        self.slot_last_used[slot] = self.clock;
+        Some(slot as u16)
     }
 
     /// Resolves one step's active experts into `(slot, orig_expert, is_miss)` tuples in
@@ -602,11 +551,7 @@ impl LayerLruState {
             )));
         }
         for &orig in active_experts {
-            if orig < 0 || (orig as usize) >= num_experts {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "routed expert id {orig} outside 0..{num_experts}"
-                )));
-            }
+            check_expert_id(orig, num_experts)?;
         }
 
         self.clock += 1;
@@ -627,8 +572,7 @@ impl LayerLruState {
             }
         }
 
-        // Pass 2 (misses): fill the first empty slot, or evict the LRU slot whose
-        // `slot_last_used < self.clock`.
+        // Pass 2 (misses): fill the first empty slot, or evict the LRU slot.
         let mut saw_duplicate_miss = false;
         for entry in out.iter_mut() {
             if !entry.2 {
@@ -639,35 +583,13 @@ impl LayerLruState {
                 saw_duplicate_miss = true;
                 continue;
             }
-            let victim_slot = if let Some(empty) =
-                self.slot_to_expert.iter().position(Option::is_none)
-            {
-                empty
-            } else {
-                let mut best_slot: Option<usize> = None;
-                let mut best_tick = u64::MAX;
-                for (s, &last_used) in self.slot_last_used.iter().enumerate() {
-                    if last_used < self.clock && last_used < best_tick {
-                        best_tick = last_used;
-                        best_slot = Some(s);
-                    }
-                }
-                best_slot.ok_or_else(|| {
-                    ExecutorError::InvalidBatch(format!(
-                        "expert cache has no evictable slot for active_experts={} (capacity={capacity})",
-                        active_experts.len()
-                    ))
-                })?
-            };
-            if let Some(old_expert) = self.slot_to_expert[victim_slot] {
-                self.expert_to_slot[old_expert as usize] = None;
-            }
-            let slot_u16 = victim_slot as u16;
-            self.expert_to_slot[orig_usize] = Some(slot_u16);
-            self.slot_to_expert[victim_slot] = Some(orig_usize as u16);
-            self.slot_last_used[victim_slot] = self.clock;
+            entry.0 = self.claim_slot(orig_usize).ok_or_else(|| {
+                ExecutorError::InvalidBatch(format!(
+                    "expert cache has no evictable slot for active_experts={} (capacity={capacity})",
+                    active_experts.len()
+                ))
+            })?;
             self.misses += 1;
-            entry.0 = slot_u16;
         }
         if saw_duplicate_miss {
             out.retain(|entry| entry.0 != u16::MAX);
@@ -696,11 +618,7 @@ impl LayerLruState {
         }
         let num_experts = self.expert_to_slot.len();
         for &orig in active_experts {
-            if orig < 0 || (orig as usize) >= num_experts {
-                return Err(ExecutorError::InvalidBatch(format!(
-                    "routed expert id {orig} outside 0..{num_experts}"
-                )));
-            }
+            check_expert_id(orig, num_experts)?;
         }
 
         self.clock += 1;
@@ -733,63 +651,22 @@ impl LayerLruState {
             if self.expert_to_slot[orig_usize].is_some() {
                 continue;
             }
-            let victim_slot = if let Some(empty) =
-                self.slot_to_expert.iter().position(Option::is_none)
-            {
-                Some(empty)
-            } else {
-                let mut best_slot: Option<usize> = None;
-                let mut best_tick = u64::MAX;
-                for (s, &last_used) in self.slot_last_used.iter().enumerate() {
-                    if last_used < self.clock && last_used < best_tick {
-                        best_tick = last_used;
-                        best_slot = Some(s);
-                    }
-                }
-                best_slot
-            };
-            let Some(victim_slot) = victim_slot else {
+            entry.2 = self.claim_slot(orig_usize);
+            if entry.2.is_none() {
                 break;
-            };
-            if let Some(old_expert) = self.slot_to_expert[victim_slot] {
-                self.expert_to_slot[old_expert as usize] = None;
             }
-            let slot_u16 = victim_slot as u16;
-            self.expert_to_slot[orig_usize] = Some(slot_u16);
-            self.slot_to_expert[victim_slot] = Some(orig_usize as u16);
-            self.slot_last_used[victim_slot] = self.clock;
-            entry.2 = Some(slot_u16);
         }
         Ok(())
     }
-
-    /// Allocating convenience wrapper around [`Self::resolve_step_into`].
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn resolve_step(
-        &mut self,
-        active_experts: &[i32],
-    ) -> Result<Vec<(u16, i32, bool)>, ExecutorError> {
-        let mut out = Vec::with_capacity(active_experts.len());
-        self.resolve_step_into(active_experts, &mut out)?;
-        Ok(out)
-    }
 }
 
-/// CPU-computed compacted alignment matching `marlin_moe_align8` / `marlin_moe_align_fast_*`
-/// bit-for-bit, except `expert_block_ids` holds compacted local IDs `0..active_experts.len()`
-/// corresponding to staging buffer slots.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SparseAlignment {
-    /// Sorted ascending original expert IDs that received at least 1 pair.
-    pub active_experts: Vec<usize>,
-    /// Compacted sorted token-pair indices (`0..pairs`), padded per active expert to
-    /// `block_size` with sentinel `pairs as i32`.
-    pub sorted_expert_pairs: Vec<i32>,
-    /// Compacted local expert ID (`0..active_experts.len()`) per `block_size` M-block.
-    pub expert_block_ids: Vec<i32>,
-    /// Total padded token-pair slots (`sorted_expert_pairs.len() as i32`).
-    pub total_tokens_post_pad: i32,
+fn check_expert_id(id: i32, num_experts: usize) -> Result<(), ExecutorError> {
+    if id < 0 || (id as usize) >= num_experts {
+        return Err(ExecutorError::InvalidBatch(format!(
+            "routed expert id {id} outside 0..{num_experts}"
+        )));
+    }
+    Ok(())
 }
 
 /// Counts routed pairs per expert and collects strictly ascending unique active expert IDs
@@ -813,11 +690,7 @@ fn collect_active_experts(
     }
     counts[..num_experts].fill(0);
     for &id in router_ids {
-        if id < 0 || (id as usize) >= num_experts {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "routed expert id {id} outside 0..{num_experts}"
-            )));
-        }
+        check_expert_id(id, num_experts)?;
         counts[id as usize] += 1;
     }
     active_experts.clear();
@@ -832,8 +705,7 @@ fn collect_active_experts(
 /// Computes Marlin block alignment into caller-owned slices with zero heap allocation,
 /// writing `slot_of_expert[orig_expert]` into `expert_block_ids_out` while preserving
 /// deterministic ascending-`orig_expert` block order and stable pair order within each
-/// expert (bit-identical to `marlin_moe_align8` / `marlin_moe_align_fast_*` and
-/// [`build_sparse_alignment_into`]).
+/// expert (bit-identical to `marlin_moe_align8` / `marlin_moe_align_fast_*`).
 ///
 /// Used by both uncached sparse offload (`orig_expert -> local_idx 0..u-1`) and cached
 /// LRU offload (`orig_expert -> cache_slot 0..C-1`).
@@ -918,107 +790,6 @@ pub fn build_mapped_alignment_into(
     }
     expert_block_count_out[0] = total as i32;
     Ok((total, num_blocks))
-}
-
-/// Computes compacted sparse alignment into caller-owned slices with zero heap allocation.
-/// Returns `(total_tokens_post_pad, num_blocks)`.
-#[allow(clippy::too_many_arguments)]
-pub fn build_sparse_alignment_into(
-    router_ids: &[i32],
-    num_experts: usize,
-    block_size: usize,
-    active_experts: &mut Vec<usize>,
-    counts: &mut [usize],
-    cursors: &mut [usize],
-    local_of_expert: &mut [i32],
-    sorted_expert_pairs_out: &mut [i32],
-    expert_block_ids_out: &mut [i32],
-    expert_block_count_out: &mut [i32],
-) -> Result<(usize, usize), ExecutorError> {
-    if router_ids.is_empty() || num_experts == 0 || block_size == 0 {
-        return Err(ExecutorError::InvalidBatch(format!(
-            "invalid sparse MoE alignment parameters: pairs={}, experts={}, block_size={}",
-            router_ids.len(),
-            num_experts,
-            block_size
-        )));
-    }
-    if counts.len() < num_experts
-        || cursors.len() < num_experts
-        || local_of_expert.len() < num_experts
-        || expert_block_count_out.is_empty()
-    {
-        return Err(ExecutorError::InvalidBatch(
-            "sparse MoE alignment scratch too small".to_owned(),
-        ));
-    }
-
-    let mut active_i32 = Vec::with_capacity(router_ids.len().min(num_experts));
-    collect_active_experts(router_ids, num_experts, counts, &mut active_i32)?;
-    active_experts.clear();
-    for (local_idx, &orig_i32) in active_i32.iter().enumerate() {
-        let orig_expert = orig_i32 as usize;
-        active_experts.push(orig_expert);
-        local_of_expert[orig_expert] = local_idx as i32;
-    }
-
-    build_mapped_alignment_into(
-        router_ids,
-        num_experts,
-        block_size,
-        counts,
-        &active_i32,
-        local_of_expert,
-        cursors,
-        sorted_expert_pairs_out,
-        expert_block_ids_out,
-        expert_block_count_out,
-    )
-}
-
-/// Allocating convenience wrapper around [`build_sparse_alignment_into`] for reference
-/// comparison and unit tests.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn build_sparse_alignment(
-    router_ids: &[i32],
-    num_experts: usize,
-    block_size: usize,
-) -> Result<SparseAlignment, ExecutorError> {
-    let pairs = router_ids.len();
-    let max_padded = pairs + pairs.min(num_experts) * block_size.saturating_sub(1);
-    let max_blocks = if block_size == 0 {
-        0
-    } else {
-        max_padded.div_ceil(block_size)
-    };
-    let mut active_experts = Vec::with_capacity(pairs.min(num_experts));
-    let mut counts = vec![0usize; num_experts];
-    let mut cursors = vec![0usize; num_experts];
-    let mut local_of_expert = vec![-1i32; num_experts];
-    let mut sorted_expert_pairs = vec![0i32; max_padded.max(1)];
-    let mut expert_block_ids = vec![0i32; max_blocks.max(1)];
-    let mut expert_block_count = [0i32; 1];
-
-    let (total, num_blocks) = build_sparse_alignment_into(
-        router_ids,
-        num_experts,
-        block_size,
-        &mut active_experts,
-        &mut counts,
-        &mut cursors,
-        &mut local_of_expert,
-        &mut sorted_expert_pairs,
-        &mut expert_block_ids,
-        &mut expert_block_count,
-    )?;
-    sorted_expert_pairs.truncate(total);
-    expert_block_ids.truncate(num_blocks);
-    Ok(SparseAlignment {
-        active_experts,
-        sorted_expert_pairs,
-        expert_block_ids,
-        total_tokens_post_pad: expert_block_count[0],
-    })
 }
 
 fn upload_expert_to_slot<'ctx>(
@@ -1186,7 +957,7 @@ impl<'ctx> MarlinOffloadState<'ctx> {
                 )));
             }
         }
-        let staging = MarlinOffloadStaging::from_layer_template(ctx, template)?;
+        let staging = MarlinOffloadStaging::from_layer_template(ctx, template, model.experts)?;
         let mut expert_caches = HashMap::new();
         let mut layer_lrus = HashMap::new();
         if let Some(capacity) = expert_cache_slots {
@@ -1196,8 +967,7 @@ impl<'ctx> MarlinOffloadState<'ctx> {
             layer_lrus.reserve(layer_ids.len());
             for layer_id in layer_ids {
                 let host_layer = &layers[&layer_id];
-                let buffers =
-                    MarlinOffloadStaging::from_layer_template_slots(ctx, host_layer, capacity)?;
+                let buffers = MarlinOffloadStaging::from_layer_template(ctx, host_layer, capacity)?;
                 expert_caches.insert(layer_id, ExpertCacheLayer { buffers, capacity });
                 layer_lrus.insert(layer_id, LayerLruState::new(model.experts, capacity)?);
             }
@@ -1226,11 +996,6 @@ impl<'ctx> MarlinOffloadState<'ctx> {
             expert_cache_slots,
             host_scratch: RefCell::new(host_scratch),
         })
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn layer(&self, layer: u32) -> Option<&HostMarlinLayer<'ctx>> {
-        self.layers.get(&layer)
     }
 
     pub fn contains_layer(&self, layer: u32) -> bool {
@@ -1482,92 +1247,6 @@ impl<'ctx> MarlinOffloadState<'ctx> {
         })
     }
 
-    /// Uncached Sparse Active-Expert Path (`batch <= SPARSE_BATCH_THRESHOLD`):
-    /// 1. Downloads `router_ids[0..batch * top_k]` and synchronizes `stream`.
-    /// 2. Computes compacted CPU alignment (`0..active_experts.len()`) into reusable host scratch.
-    /// 3. Uploads compacted alignment buffers H2D async.
-    /// 4. Uploads ONLY the active experts' slices (`orig_expert -> local_idx`) across all 6
-    ///    buffers from `host_layer` into `self.staging` asynchronously.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_sparse_layer(
-        &self,
-        stream: &Stream<'ctx>,
-        host_layer: &HostMarlinLayer<'ctx>,
-        router_ids_dev: &DeviceBuffer<'ctx, i32>,
-        sorted_expert_pairs_dev: &DeviceBuffer<'ctx, i32>,
-        expert_block_ids_dev: &DeviceBuffer<'ctx, i32>,
-        expert_block_count_dev: &DeviceBuffer<'ctx, i32>,
-        batch: usize,
-        top_k: usize,
-        num_experts: usize,
-        block_size: usize,
-    ) -> Result<usize, ExecutorError> {
-        let pairs = batch * top_k;
-        let mut scratch = self.host_scratch.borrow_mut();
-        let OffloadHostScratch {
-            router_ids,
-            sorted_expert_pairs,
-            expert_block_ids,
-            expert_block_count,
-            active_experts,
-            counts,
-            cursors,
-            slot_of_expert,
-            ..
-        } = &mut *scratch;
-
-        router_ids.enqueue_download_from_device(stream, router_ids_dev, 0, pairs)?;
-        stream.synchronize()?;
-
-        let router_slice = &router_ids.as_slice()?[..pairs];
-        collect_active_experts(router_slice, num_experts, counts, active_experts)?;
-        for (local_idx, &orig_expert) in active_experts.iter().enumerate() {
-            slot_of_expert[orig_expert as usize] = local_idx as i32;
-        }
-        let (total_padded, num_blocks) = build_mapped_alignment_into(
-            router_slice,
-            num_experts,
-            block_size,
-            counts,
-            active_experts,
-            slot_of_expert,
-            cursors,
-            sorted_expert_pairs.as_mut_slice()?,
-            expert_block_ids.as_mut_slice()?,
-            expert_block_count.as_mut_slice()?,
-        )?;
-
-        if total_padded > sorted_expert_pairs_dev.len()
-            || num_blocks > expert_block_ids_dev.len()
-        {
-            return Err(ExecutorError::InvalidBatch(format!(
-                "sparse MoE alignment exceeds device scratch: total_padded={total_padded} (cap {}), num_blocks={num_blocks} (cap {})",
-                sorted_expert_pairs_dev.len(),
-                expert_block_ids_dev.len(),
-            )));
-        }
-
-        sorted_expert_pairs.copy_prefix_to_device_async(
-            stream,
-            sorted_expert_pairs_dev,
-            total_padded,
-        )?;
-        expert_block_ids.copy_prefix_to_device_async(stream, expert_block_ids_dev, num_blocks)?;
-        expert_block_count.copy_prefix_to_device_async(stream, expert_block_count_dev, 1)?;
-
-        for (local_idx, &orig_expert) in active_experts.iter().enumerate() {
-            upload_expert_to_slot(
-                stream,
-                host_layer,
-                &self.staging,
-                orig_expert as usize,
-                local_idx,
-            )?;
-        }
-        Ok(active_experts.len())
-    }
-
     /// Full-Layer Stream Path (`batch > SPARSE_BATCH_THRESHOLD`):
     /// Asynchronously streams all 6 full repacked buffers of `host_layer` into `self.staging`.
     pub fn stream_full_layer(
@@ -1633,6 +1312,99 @@ mod tests {
         (sorted_pairs, block_ids, total)
     }
 
+    /// Offload state with one layer of eight experts in pageable host buffers. Expert `e` holds
+    /// the bytes `0x10 + e` (16 of w13 weight), `0x20 + e` (8 of w13 scale), `0x30 + e` (12 of
+    /// w2 weight), `0x40 + e` (6 of w2 scale) and the global scales `100 + e, 200 + e` (w13)
+    /// and `300 + e, 400 + e` (w2).
+    fn patterned_offload(
+        ctx: &Context,
+        expert_cache_slots: Option<usize>,
+    ) -> MarlinOffloadState<'_> {
+        let experts = 8;
+        let bytes = |first: u8, elems: usize| {
+            let values = (0..experts).flat_map(|e| vec![first + e as u8; elems]);
+            HostBytes::from_pageable(values.collect()).unwrap()
+        };
+        let globals = |first: f32, second: f32| {
+            let values = (0..experts).flat_map(|e| [first + e as f32, second + e as f32]);
+            HostF32::from_pageable(values.collect()).unwrap()
+        };
+        let layer = HostMarlinLayer {
+            w13_weight: bytes(0x10, 16),
+            w13_scale: bytes(0x20, 8),
+            w13_global: globals(100.0, 200.0),
+            w2_weight: bytes(0x30, 12),
+            w2_scale: bytes(0x40, 6),
+            w2_global: globals(300.0, 400.0),
+            w13_weight_expert_elems: 16,
+            w13_scale_expert_elems: 8,
+            w13_global_expert_elems: 2,
+            w2_weight_expert_elems: 12,
+            w2_scale_expert_elems: 6,
+            w2_global_expert_elems: 2,
+        };
+        assert!(!layer.is_all_pinned());
+        let spec = QwenModelSpec {
+            experts,
+            top_k: 4,
+            ..QwenModelSpec::QWEN4_35B_A3B
+        };
+        MarlinOffloadState::new(
+            ctx,
+            HashMap::from([(0, layer)]),
+            spec,
+            8,
+            expert_cache_slots,
+        )
+        .unwrap()
+    }
+
+    fn i32_bytes(values: &[i32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// Active experts, sorted pairs, block ids and padded total of the uncached sparse path.
+    fn sparse_alignment(
+        router_ids: &[i32],
+        num_experts: usize,
+        block_size: usize,
+    ) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>, i32), ExecutorError> {
+        let mut counts = vec![0; num_experts];
+        let mut active_experts = Vec::new();
+        collect_active_experts(router_ids, num_experts, &mut counts, &mut active_experts)?;
+        let mut slot_of_expert = vec![-1; num_experts];
+        for (slot, &expert) in active_experts.iter().enumerate() {
+            slot_of_expert[expert as usize] = slot as i32;
+        }
+        let mut sorted_expert_pairs = vec![0; router_ids.len() * block_size];
+        let mut expert_block_ids = vec![0; router_ids.len()];
+        let mut expert_block_count = [0];
+        let (total, blocks) = build_mapped_alignment_into(
+            router_ids,
+            num_experts,
+            block_size,
+            &counts,
+            &active_experts,
+            &slot_of_expert,
+            &mut vec![0; num_experts],
+            &mut sorted_expert_pairs,
+            &mut expert_block_ids,
+            &mut expert_block_count,
+        )?;
+        sorted_expert_pairs.truncate(total);
+        expert_block_ids.truncate(blocks);
+        Ok((
+            active_experts,
+            sorted_expert_pairs,
+            expert_block_ids,
+            expert_block_count[0],
+        ))
+    }
+
     #[test]
     fn parse_routed_expert_tensor_layer_matches_only_six_expert_tensors() {
         for suffix in EXPERT_TENSOR_SUFFIXES {
@@ -1691,24 +1463,23 @@ mod tests {
                     }
                 }
 
-                let sparse = build_sparse_alignment(&router_ids, num_experts, block_size).unwrap();
+                let (active_experts, sorted_pairs, block_ids, total) =
+                    sparse_alignment(&router_ids, num_experts, block_size).unwrap();
                 let (ref_sorted, ref_blocks, ref_total) =
                     reference_uncompacted_alignment(&router_ids, num_experts, block_size);
 
-                // `sorted_expert_pairs` and `total_tokens_post_pad` are 100% bit-identical!
-                assert_eq!(sparse.total_tokens_post_pad, ref_total);
-                assert_eq!(sparse.sorted_expert_pairs, ref_sorted);
-                assert_eq!(sparse.expert_block_ids.len(), ref_blocks.len());
+                // Sorted pairs and padded total are 100% bit-identical!
+                assert_eq!(total, ref_total);
+                assert_eq!(sorted_pairs, ref_sorted);
 
                 // Active experts are strictly ascending and unique.
-                assert!(sparse.active_experts.windows(2).all(|w| w[0] < w[1]));
+                assert!(active_experts.windows(2).all(|w| w[0] < w[1]));
 
                 // Mapping every compacted local block ID back through `active_experts`
                 // reproduces `ref_blocks` bit-for-bit.
-                let remapped_blocks: Vec<i32> = sparse
-                    .expert_block_ids
+                let remapped_blocks: Vec<i32> = block_ids
                     .iter()
-                    .map(|&local| sparse.active_experts[local as usize] as i32)
+                    .map(|&local| active_experts[local as usize])
                     .collect();
                 assert_eq!(remapped_blocks, ref_blocks);
             }
@@ -1717,9 +1488,9 @@ mod tests {
 
     #[test]
     fn sparse_alignment_rejects_out_of_range_expert_ids() {
-        assert!(build_sparse_alignment(&[-1, 0, 1], 256, 8).is_err());
-        assert!(build_sparse_alignment(&[0, 256, 1], 256, 8).is_err());
-        assert!(build_sparse_alignment(&[], 256, 8).is_err());
+        assert!(sparse_alignment(&[-1, 0, 1], 256, 8).is_err());
+        assert!(sparse_alignment(&[0, 256, 1], 256, 8).is_err());
+        assert!(sparse_alignment(&[], 256, 8).is_err());
     }
 
     #[test]
@@ -1783,55 +1554,7 @@ mod tests {
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let stream = ctx.stream().unwrap();
 
-        let experts = 8usize;
-        let w13_w_stride = 16usize;
-        let w13_s_stride = 8usize;
-        let g_stride = 2usize; // dual_w13_global_scale = true
-        let w2_w_stride = 12usize;
-        let w2_s_stride = 6usize;
-
-        // Build distinct recognizable byte/f32 patterns per expert in pageable fallback buffers.
-        let mut w13_w = vec![0u8; experts * w13_w_stride];
-        let mut w13_s = vec![0u8; experts * w13_s_stride];
-        let mut w13_g = vec![0f32; experts * g_stride];
-        let mut w2_w = vec![0u8; experts * w2_w_stride];
-        let mut w2_s = vec![0u8; experts * w2_s_stride];
-        let mut w2_g = vec![0f32; experts * g_stride];
-        for e in 0..experts {
-            w13_w[e * w13_w_stride..(e + 1) * w13_w_stride].fill(0x10 + e as u8);
-            w13_s[e * w13_s_stride..(e + 1) * w13_s_stride].fill(0x20 + e as u8);
-            w13_g[e * g_stride] = 100.0 + e as f32;
-            w13_g[e * g_stride + 1] = 200.0 + e as f32;
-            w2_w[e * w2_w_stride..(e + 1) * w2_w_stride].fill(0x30 + e as u8);
-            w2_s[e * w2_s_stride..(e + 1) * w2_s_stride].fill(0x40 + e as u8);
-            w2_g[e * g_stride] = 300.0 + e as f32;
-            w2_g[e * g_stride + 1] = 400.0 + e as f32;
-        }
-
-        let pageable_layer = HostMarlinLayer {
-            w13_weight: HostBytes::from_pageable(w13_w.clone()).unwrap(),
-            w13_scale: HostBytes::from_pageable(w13_s.clone()).unwrap(),
-            w13_global: HostF32::from_pageable(w13_g.clone()).unwrap(),
-            w2_weight: HostBytes::from_pageable(w2_w.clone()).unwrap(),
-            w2_scale: HostBytes::from_pageable(w2_s.clone()).unwrap(),
-            w2_global: HostF32::from_pageable(w2_g.clone()).unwrap(),
-            w13_weight_expert_elems: w13_w_stride,
-            w13_scale_expert_elems: w13_s_stride,
-            w13_global_expert_elems: g_stride,
-            w2_weight_expert_elems: w2_w_stride,
-            w2_scale_expert_elems: w2_s_stride,
-            w2_global_expert_elems: g_stride,
-        };
-        assert!(!pageable_layer.is_all_pinned());
-
-        let mut layers = HashMap::new();
-        layers.insert(0u32, pageable_layer);
-        let spec = QwenModelSpec {
-            experts,
-            top_k: 4,
-            ..QwenModelSpec::QWEN4_35B_A3B
-        };
-        let offload = MarlinOffloadState::new(&ctx, layers, spec, 8, None).unwrap();
+        let offload = patterned_offload(&ctx, None);
 
         let router_ids_dev = ctx.allocate::<i32>(16).unwrap();
         let sorted_pairs_dev = ctx.allocate::<i32>(64).unwrap();
@@ -1839,27 +1562,25 @@ mod tests {
         let block_count_dev = ctx.allocate::<i32>(1).unwrap();
 
         // Queue router_ids = [5, 2, 5, 7] (M=1, top_k=4 -> active experts [2, 5, 7]).
-        let routed = [5i32, 2, 5, 7];
-        let routed_bytes: Vec<u8> = routed.iter().flat_map(|v| v.to_le_bytes()).collect();
         mock::clear_uploads();
         mock::enable_upload_contents();
-        mock::queue_download_contents(router_ids_dev.address(), routed_bytes);
+        mock::queue_download_contents(router_ids_dev.address(), i32_bytes(&[5, 2, 5, 7]));
 
-        let active = offload
-            .prepare_sparse_layer(
+        let prepared = offload
+            .prepare_layer_for_step(
+                0,
                 &stream,
-                offload.layer(0).unwrap(),
                 &router_ids_dev,
                 &sorted_pairs_dev,
                 &block_ids_dev,
                 &block_count_dev,
                 1,
                 4,
-                experts,
+                8,
                 8,
             )
             .unwrap();
-        assert_eq!(active, 3);
+        assert!(prepared.cpu_aligned);
 
         let uploads = mock::upload_contents();
         // 3 alignment uploads + 3 active experts * 6 tensors = 21 H2D uploads.
@@ -1869,62 +1590,38 @@ mod tests {
         // Expert 2 (local 0): [1, 4, 4, 4, 4, 4, 4, 4]
         // Expert 5 (local 1): [0, 2, 4, 4, 4, 4, 4, 4]
         // Expert 7 (local 2): [3, 4, 4, 4, 4, 4, 4, 4]
-        let expected_sorted: Vec<u8> = [
-            1i32, 4, 4, 4, 4, 4, 4, 4, // local 0 (orig 2)
+        let expected_sorted = i32_bytes(&[
+            1, 4, 4, 4, 4, 4, 4, 4, // local 0 (orig 2)
             0, 2, 4, 4, 4, 4, 4, 4, // local 1 (orig 5)
             3, 4, 4, 4, 4, 4, 4, 4, // local 2 (orig 7)
-        ]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+        ]);
         assert_eq!(uploads[0], expected_sorted);
-        let expected_blocks: Vec<u8> = [0i32, 1, 2]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        assert_eq!(uploads[1], expected_blocks);
+        assert_eq!(uploads[1], i32_bytes(&[0, 1, 2]));
         assert_eq!(uploads[2], 24i32.to_le_bytes().to_vec());
 
-        // Verify the 3 active experts' w13_weight and w13_global payloads match orig [2, 5, 7].
-        for (local_idx, orig_expert) in [2usize, 5, 7].into_iter().enumerate() {
+        // Verify the 3 active experts' payloads match orig [2, 5, 7].
+        for (local_idx, expert) in [2u8, 5, 7].into_iter().enumerate() {
             let base = 3 + local_idx * 6;
-            assert_eq!(uploads[base], vec![0x10 + orig_expert as u8; w13_w_stride]);
-            assert_eq!(
-                uploads[base + 1],
-                vec![0x20 + orig_expert as u8; w13_s_stride]
-            );
-            let expected_g: Vec<u8> = [100.0 + orig_expert as f32, 200.0 + orig_expert as f32]
-                .iter()
-                .flat_map(|f| f.to_le_bytes())
-                .collect();
-            assert_eq!(uploads[base + 2], expected_g);
-            assert_eq!(
-                uploads[base + 3],
-                vec![0x30 + orig_expert as u8; w2_w_stride]
-            );
-            assert_eq!(
-                uploads[base + 4],
-                vec![0x40 + orig_expert as u8; w2_s_stride]
-            );
-            let expected_w2_g: Vec<u8> = [300.0 + orig_expert as f32, 400.0 + orig_expert as f32]
-                .iter()
-                .flat_map(|f| f.to_le_bytes())
-                .collect();
-            assert_eq!(uploads[base + 5], expected_w2_g);
+            let e = f32::from(expert);
+            assert_eq!(uploads[base], vec![0x10 + expert; 16]);
+            assert_eq!(uploads[base + 1], vec![0x20 + expert; 8]);
+            assert_eq!(uploads[base + 2], f32_bytes(&[100.0 + e, 200.0 + e]));
+            assert_eq!(uploads[base + 3], vec![0x30 + expert; 12]);
+            assert_eq!(uploads[base + 4], vec![0x40 + expert; 6]);
+            assert_eq!(uploads[base + 5], f32_bytes(&[300.0 + e, 400.0 + e]));
         }
 
         // Also test full-layer stream path uploads all 6 full buffers.
         mock::clear_uploads();
         mock::enable_upload_contents();
-        offload
-            .stream_full_layer(&stream, offload.layer(0).unwrap())
-            .unwrap();
+        let layer = &offload.layers[&0];
+        offload.stream_full_layer(&stream, layer).unwrap();
         let full_uploads = mock::upload_contents();
         assert_eq!(full_uploads.len(), 6);
-        assert_eq!(full_uploads[0], w13_w);
-        assert_eq!(full_uploads[1], w13_s);
-        assert_eq!(full_uploads[3], w2_w);
-        assert_eq!(full_uploads[4], w2_s);
+        assert_eq!(full_uploads[0], layer.w13_weight.as_slice().unwrap());
+        assert_eq!(full_uploads[1], layer.w13_scale.as_slice().unwrap());
+        assert_eq!(full_uploads[3], layer.w2_weight.as_slice().unwrap());
+        assert_eq!(full_uploads[4], layer.w2_scale.as_slice().unwrap());
     }
 
     #[test]
@@ -1945,30 +1642,34 @@ mod tests {
         assert!(LayerLruState::new(16, 0).is_err());
         assert!(LayerLruState::new(16, 16).is_err());
 
+        let resolve_step = |lru: &mut LayerLruState, active_experts: &[i32]| {
+            let mut out = Vec::new();
+            lru.resolve_step_into(active_experts, &mut out)
+                .map(|()| out)
+        };
         let mut lru = LayerLruState::new(16, 4).unwrap();
-        assert_eq!(lru.capacity(), 4);
         assert_eq!((lru.hits(), lru.misses()), (0, 0));
 
         // 1. Cold misses fill slots 0, 1, 2 in order.
-        let r1 = lru.resolve_step(&[2, 5, 7]).unwrap();
+        let r1 = resolve_step(&mut lru, &[2, 5, 7]).unwrap();
         assert_eq!(r1, vec![(0, 2, true), (1, 5, true), (2, 7, true)]);
         assert_eq!((lru.hits(), lru.misses()), (0, 3));
 
         // 2. Repeat exact same active set -> 100% hits, same slots!
-        let r2 = lru.resolve_step(&[2, 5, 7]).unwrap();
+        let r2 = resolve_step(&mut lru, &[2, 5, 7]).unwrap();
         assert_eq!(r2, vec![(0, 2, false), (1, 5, false), (2, 7, false)]);
         assert_eq!((lru.hits(), lru.misses()), (3, 3));
 
         // 3. Touch only expert 2 + add expert 9 into empty slot 3.
         //    After this step: slot 0 (exp 2, t=3), slot 1 (exp 5, t=2),
         //    slot 2 (exp 7, t=2), slot 3 (exp 9, t=3).
-        let r3 = lru.resolve_step(&[2, 9]).unwrap();
+        let r3 = resolve_step(&mut lru, &[2, 9]).unwrap();
         assert_eq!(r3, vec![(0, 2, false), (3, 9, true)]);
         assert_eq!((lru.hits(), lru.misses()), (4, 4));
 
         // 4. Touch expert 5 (now t=4) so expert 7 (slot 2, t=2) is strictly LRU.
         //    Then introduce expert 11 -> must evict expert 7 (slot 2), NOT 2, 5, or 9.
-        let r4 = lru.resolve_step(&[5, 11]).unwrap();
+        let r4 = resolve_step(&mut lru, &[5, 11]).unwrap();
         assert_eq!(r4, vec![(1, 5, false), (2, 11, true)]);
         assert_eq!((lru.hits(), lru.misses()), (5, 5));
 
@@ -1978,7 +1679,7 @@ mod tests {
         //    slot 2 (exp 11, t=4), slot 3 (exp 9, t=3).
         //    Ask for [1, 2, 9, 14]: misses 1 and 14 MUST evict 5 and 11 (or LRU among
         //    non-active), and MUST NEVER evict 2 or 9 even though 1 appears before 2 and 9!
-        let r5 = lru.resolve_step(&[1, 2, 9, 14]).unwrap();
+        let r5 = resolve_step(&mut lru, &[1, 2, 9, 14]).unwrap();
         // Hits 2 (slot 0) and 9 (slot 3) stay pinned in slots 0 and 3!
         // Misses 1 and 14 evict slots 1 and 2 (both t=4, oldest non-active).
         assert_eq!(
@@ -1993,22 +1694,20 @@ mod tests {
 
         // 6. Overflow (`active_experts.len() > capacity`) returns Err without mutating state.
         let before = (lru.hits(), lru.misses());
-        assert!(lru.resolve_step(&[0, 1, 2, 3, 4]).is_err());
+        assert!(resolve_step(&mut lru, &[0, 1, 2, 3, 4]).is_err());
         assert_eq!((lru.hits(), lru.misses()), before);
         // Out-of-range expert id returns Err without mutating state.
-        assert!(lru.resolve_step(&[-1, 2]).is_err());
-        assert!(lru.resolve_step(&[2, 16]).is_err());
+        assert!(resolve_step(&mut lru, &[-1, 2]).is_err());
+        assert!(resolve_step(&mut lru, &[2, 16]).is_err());
         assert_eq!((lru.hits(), lru.misses()), before);
         // Previous resident set [1, 2, 9, 14] still hits 100%!
-        let r6 = lru.resolve_step(&[1, 2, 9, 14]).unwrap();
+        let r6 = resolve_step(&mut lru, &[1, 2, 9, 14]).unwrap();
         assert!(r6.iter().all(|&(_, _, is_miss)| !is_miss));
         assert_eq!((lru.hits(), lru.misses()), (11, 7));
     }
 
     #[test]
-    fn marlin_offload_staging_allocate_slots_matches_qwen4_35b_byte_budget() {
-        mock::reset();
-        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+    fn marlin_offload_staging_bytes_for_slots_matches_qwen4_35b_byte_budget() {
         let spec = QwenModelSpec::QWEN4_35B_A3B;
 
         // Full 256-expert staging equals `marlin_hybrid_layer_extra_bytes`.
@@ -2021,13 +1720,11 @@ mod tests {
 
         // Exact 32-slot cache size on Qwen4-35B-A3B:
         // 32 * (1.6875 MiB weights+scales + 16 B dual global scales) = 54.0 MiB + 512 B.
-        let cache32 = MarlinOffloadStaging::allocate_slots(&ctx, spec, true, 32).unwrap();
         let expected_32 = 32 * (1_769_472 + 16);
         assert_eq!(
             MarlinOffloadStaging::bytes_for_slots(spec, true, 32),
             expected_32
         );
-        assert_eq!(cache32.total_bytes(), expected_32);
         // 40 offloaded layers * 32 slots = 2,160.02 MiB (~2.11 GiB).
         assert_eq!(40 * expected_32, 2_264_944_640);
     }
@@ -2039,53 +1736,8 @@ mod tests {
         let ctx = Context::with_driver(mock::driver(), 0).unwrap();
         let stream = ctx.stream().unwrap();
 
-        let experts = 8usize;
-        let w13_w_stride = 16usize;
-        let w13_s_stride = 8usize;
-        let g_stride = 2usize;
-        let w2_w_stride = 12usize;
-        let w2_s_stride = 6usize;
-
-        let mut w13_w = vec![0u8; experts * w13_w_stride];
-        let mut w13_s = vec![0u8; experts * w13_s_stride];
-        let mut w13_g = vec![0f32; experts * g_stride];
-        let mut w2_w = vec![0u8; experts * w2_w_stride];
-        let mut w2_s = vec![0u8; experts * w2_s_stride];
-        let mut w2_g = vec![0f32; experts * g_stride];
-        for e in 0..experts {
-            w13_w[e * w13_w_stride..(e + 1) * w13_w_stride].fill(0x10 + e as u8);
-            w13_s[e * w13_s_stride..(e + 1) * w13_s_stride].fill(0x20 + e as u8);
-            w13_g[e * g_stride] = 100.0 + e as f32;
-            w13_g[e * g_stride + 1] = 200.0 + e as f32;
-            w2_w[e * w2_w_stride..(e + 1) * w2_w_stride].fill(0x30 + e as u8);
-            w2_s[e * w2_s_stride..(e + 1) * w2_s_stride].fill(0x40 + e as u8);
-            w2_g[e * g_stride] = 300.0 + e as f32;
-            w2_g[e * g_stride + 1] = 400.0 + e as f32;
-        }
-
-        let host_layer = HostMarlinLayer {
-            w13_weight: HostBytes::from_pageable(w13_w).unwrap(),
-            w13_scale: HostBytes::from_pageable(w13_s).unwrap(),
-            w13_global: HostF32::from_pageable(w13_g).unwrap(),
-            w2_weight: HostBytes::from_pageable(w2_w).unwrap(),
-            w2_scale: HostBytes::from_pageable(w2_s).unwrap(),
-            w2_global: HostF32::from_pageable(w2_g).unwrap(),
-            w13_weight_expert_elems: w13_w_stride,
-            w13_scale_expert_elems: w13_s_stride,
-            w13_global_expert_elems: g_stride,
-            w2_weight_expert_elems: w2_w_stride,
-            w2_scale_expert_elems: w2_s_stride,
-            w2_global_expert_elems: g_stride,
-        };
-        let mut layers = HashMap::new();
-        layers.insert(0u32, host_layer);
-        let spec = QwenModelSpec {
-            experts,
-            top_k: 4,
-            ..QwenModelSpec::QWEN4_35B_A3B
-        };
         // Cache capacity C = 4 (== top_k, < experts = 8).
-        let offload = MarlinOffloadState::new(&ctx, layers, spec, 8, Some(4)).unwrap();
+        let offload = patterned_offload(&ctx, Some(4));
         assert_eq!(offload.expert_cache_slots(), Some(4));
         assert_eq!(offload.cache_stats(), (0, 0));
 
@@ -2094,29 +1746,33 @@ mod tests {
         let block_ids_dev = ctx.allocate::<i32>(32).unwrap();
         let block_count_dev = ctx.allocate::<i32>(1).unwrap();
         let staging_w13_addr = offload.staging.w13_weight_buf().address();
+        mock::enable_upload_contents();
+        // Prepares layer 0 for `batch` rows and returns it with its H2D uploads.
+        let prepare = |batch| {
+            let prepared = offload
+                .prepare_layer_for_step(
+                    0,
+                    &stream,
+                    &router_ids_dev,
+                    &sorted_pairs_dev,
+                    &block_ids_dev,
+                    &block_count_dev,
+                    batch,
+                    4,
+                    8,
+                    8,
+                )
+                .unwrap();
+            (prepared, mock::upload_contents())
+        };
+        let route = |ids: &[i32]| {
+            mock::clear_uploads();
+            mock::queue_download_contents(router_ids_dev.address(), i32_bytes(ids));
+            prepare(ids.len() as u32 / 4)
+        };
 
         // Step 1 (cold): router_ids = [5, 2, 5, 7] -> active [2, 5, 7], all 3 miss -> slots 0, 1, 2.
-        let routed1: Vec<u8> = [5i32, 2, 5, 7]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        mock::clear_uploads();
-        mock::enable_upload_contents();
-        mock::queue_download_contents(router_ids_dev.address(), routed1.clone());
-        let prep1 = offload
-            .prepare_layer_for_step(
-                0,
-                &stream,
-                &router_ids_dev,
-                &sorted_pairs_dev,
-                &block_ids_dev,
-                &block_count_dev,
-                1,
-                4,
-                experts,
-                8,
-            )
-            .unwrap();
+        let (prep1, uploads1) = route(&[5, 2, 5, 7]);
         assert!(prep1.cpu_aligned);
         assert_ne!(
             prep1.weights.w13_weight_buf().address(),
@@ -2125,26 +1781,10 @@ mod tests {
         );
         assert_eq!(offload.cache_stats(), (0, 3));
         // 3 alignment arrays + 3 misses * 6 tensors = 21 H2D uploads.
-        assert_eq!(mock::upload_contents().len(), 3 + 3 * 6);
+        assert_eq!(uploads1.len(), 3 + 3 * 6);
 
         // Step 2 (100% hit): exact same experts [5, 2, 5, 7] -> 0 weight H2D uploads!
-        mock::clear_uploads();
-        mock::enable_upload_contents();
-        mock::queue_download_contents(router_ids_dev.address(), routed1);
-        let prep2 = offload
-            .prepare_layer_for_step(
-                0,
-                &stream,
-                &router_ids_dev,
-                &sorted_pairs_dev,
-                &block_ids_dev,
-                &block_count_dev,
-                1,
-                4,
-                experts,
-                8,
-            )
-            .unwrap();
+        let (prep2, uploads2) = route(&[5, 2, 5, 7]);
         assert!(prep2.cpu_aligned);
         assert_eq!(
             prep2.weights.w13_weight_buf().address(),
@@ -2152,76 +1792,26 @@ mod tests {
         );
         assert_eq!(offload.cache_stats(), (3, 3));
         // ONLY the 3 alignment arrays uploaded; ZERO weight H2Ds!
-        let uploads2 = mock::upload_contents();
         assert_eq!(uploads2.len(), 3);
-        let expected_blocks: Vec<u8> = [0i32, 1, 2]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        assert_eq!(uploads2[1], expected_blocks);
+        assert_eq!(uploads2[1], i32_bytes(&[0, 1, 2]));
 
         // Step 3 (partial hit: [6, 2, 6, 7]): 2 (slot 0) and 7 (slot 2) hit; 6 misses -> slot 3!
         // Sorted active experts are [2, 6, 7], so mapped block IDs MUST be [0, 3, 2]!
-        let routed3: Vec<u8> = [6i32, 2, 6, 7]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        mock::clear_uploads();
-        mock::enable_upload_contents();
-        mock::queue_download_contents(router_ids_dev.address(), routed3);
-        let prep3 = offload
-            .prepare_layer_for_step(
-                0,
-                &stream,
-                &router_ids_dev,
-                &sorted_pairs_dev,
-                &block_ids_dev,
-                &block_count_dev,
-                1,
-                4,
-                experts,
-                8,
-            )
-            .unwrap();
+        let (prep3, uploads3) = route(&[6, 2, 6, 7]);
         assert!(prep3.cpu_aligned);
         assert_eq!(offload.cache_stats(), (5, 4));
-        let uploads3 = mock::upload_contents();
         // 3 alignment arrays + 1 miss * 6 tensors = 9 H2D uploads.
         assert_eq!(uploads3.len(), 3 + 6);
-        let expected_blocks3: Vec<u8> = [0i32, 3, 2]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        assert_eq!(uploads3[1], expected_blocks3);
+        assert_eq!(uploads3[1], i32_bytes(&[0, 3, 2]));
         // Miss payload must be expert 6 (`0x16`).
-        assert_eq!(uploads3[3], vec![0x16u8; w13_w_stride]);
+        assert_eq!(uploads3[3], vec![0x16u8; 16]);
 
         // Step 4 (hybrid overflow: batch=2, 6 unique experts [0,1,2,3,4,5] > C=4):
         // Cache holds {2: slot 0, 5: slot 1, 7: slot 2, 6: slot 3}; experts {2, 5} are
         // served via D2D from layer_cache, ONLY the 4 misses {0, 1, 3, 4} are uploaded H2D
         // over PCIe into `&self.staging`, and misses `0` and `1` are promoted D2D into the
         // 2 unpinned LRU victim slots (formerly holding `7` and `6`).
-        let routed_overflow: Vec<u8> = [0i32, 1, 2, 3, 4, 5, 0, 1]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        mock::clear_uploads();
-        mock::enable_upload_contents();
-        mock::queue_download_contents(router_ids_dev.address(), routed_overflow);
-        let prep_ov = offload
-            .prepare_layer_for_step(
-                0,
-                &stream,
-                &router_ids_dev,
-                &sorted_pairs_dev,
-                &block_ids_dev,
-                &block_count_dev,
-                2,
-                4,
-                experts,
-                8,
-            )
-            .unwrap();
+        let (prep_ov, uploads_ov) = route(&[0, 1, 2, 3, 4, 5, 0, 1]);
         assert!(prep_ov.cpu_aligned);
         assert_eq!(
             prep_ov.weights.w13_weight_buf().address(),
@@ -2230,63 +1820,28 @@ mod tests {
         );
         assert_eq!(offload.cache_stats(), (7, 8));
         // 3 alignment arrays + ONLY 4 miss experts * 6 tensors = 27 H2D uploads (down from 39!).
-        let uploads_ov = mock::upload_contents();
         assert_eq!(uploads_ov.len(), 3 + 4 * 6);
-        assert_eq!(uploads_ov[3], vec![0x10u8; w13_w_stride]);
-        assert_eq!(uploads_ov[9], vec![0x11u8; w13_w_stride]);
-        assert_eq!(uploads_ov[15], vec![0x13u8; w13_w_stride]);
-        assert_eq!(uploads_ov[21], vec![0x14u8; w13_w_stride]);
+        assert_eq!(uploads_ov[3], vec![0x10u8; 16]);
+        assert_eq!(uploads_ov[9], vec![0x11u8; 16]);
+        assert_eq!(uploads_ov[15], vec![0x13u8; 16]);
+        assert_eq!(uploads_ov[21], vec![0x14u8; 16]);
 
         // Step 4b: Verify promoted experts `0` and `1` (plus kept hits `2` and `5`) are now
         // 100% zero-H2D hits on a subsequent cached step!
-        let routed_promoted: Vec<u8> = [0i32, 1, 2, 5]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        mock::clear_uploads();
-        mock::enable_upload_contents();
-        mock::queue_download_contents(router_ids_dev.address(), routed_promoted);
-        let prep_prom = offload
-            .prepare_layer_for_step(
-                0,
-                &stream,
-                &router_ids_dev,
-                &sorted_pairs_dev,
-                &block_ids_dev,
-                &block_count_dev,
-                1,
-                4,
-                experts,
-                8,
-            )
-            .unwrap();
+        let (prep_prom, uploads_prom) = route(&[0, 1, 2, 5]);
         assert!(prep_prom.cpu_aligned);
         assert_ne!(prep_prom.weights.w13_weight_buf().address(), staging_w13_addr);
         assert_eq!(offload.cache_stats(), (11, 8));
         // 3 alignment arrays + 0 expert H2D uploads!
-        assert_eq!(mock::upload_contents().len(), 3);
+        assert_eq!(uploads_prom.len(), 3);
 
         // Step 5 (prefill batch > SPARSE_BATCH_THRESHOLD):
         // Streams full layer into staging, sets cpu_aligned=false, and leaves LRU untouched!
         mock::clear_uploads();
-        mock::enable_upload_contents();
-        let prep_pf = offload
-            .prepare_layer_for_step(
-                0,
-                &stream,
-                &router_ids_dev,
-                &sorted_pairs_dev,
-                &block_ids_dev,
-                &block_count_dev,
-                SPARSE_BATCH_THRESHOLD + 1,
-                4,
-                experts,
-                8,
-            )
-            .unwrap();
+        let (prep_pf, uploads_pf) = prepare(SPARSE_BATCH_THRESHOLD + 1);
         assert!(!prep_pf.cpu_aligned);
         assert_eq!(prep_pf.weights.w13_weight_buf().address(), staging_w13_addr);
         assert_eq!(offload.cache_stats(), (11, 8));
-        assert_eq!(mock::upload_contents().len(), 6);
+        assert_eq!(uploads_pf.len(), 6);
     }
 }

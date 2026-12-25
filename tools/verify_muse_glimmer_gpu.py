@@ -19,6 +19,7 @@ if __package__:
         Driver as CudaDriver,
         bf16_bits_to_f32_np,
         f32_to_bf16_bits_np,
+        kernel_arguments,
     )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,6 +27,7 @@ else:
         Driver as CudaDriver,
         bf16_bits_to_f32_np,
         f32_to_bf16_bits_np,
+        kernel_arguments,
     )
 
 E2M1_LUT = np.array(
@@ -81,7 +83,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
 
     try:
         def call(fn_ptr, grid, block, args_list):
-            ptrs = (ctypes.c_void_p * len(args_list))(*(ctypes.addressof(a) for a in args_list))
+            _values, ptrs = kernel_arguments(args_list)
             drv.check(
                 drv.lib.cuLaunchKernel(
                     fn_ptr,
@@ -107,8 +109,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         grid = min(1184, ((N * K // 8) + 255) // 256)
         call(
             fn, (grid, 1, 1), (256, 1, 1),
-            [ctypes.c_uint64(t_wp.data_ptr()), ctypes.c_uint64(t_ws.data_ptr()), ctypes.c_float(gs),
-             ctypes.c_uint64(t_out.data_ptr()), ctypes.c_int32(N), ctypes.c_int32(K)],
+            [t_wp, t_ws, gs, t_out, N, K],
         )
         torch.cuda.synchronize()
         got_w = bf16_bits_to_f32_np(t_out.cpu().numpy())
@@ -122,9 +123,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         fn_emb = drv.get_function(ops_mod, "mg_nvfp4_embed_lookup")
         call(
             fn_emb, (3, 1, 1), (256, 1, 1),
-            [ctypes.c_uint64(t_ids.data_ptr()), ctypes.c_uint64(t_wp.data_ptr()), ctypes.c_uint64(t_ws.data_ptr()),
-             ctypes.c_float(gs), ctypes.c_uint64(t_emb.data_ptr()), ctypes.c_int32(3), ctypes.c_int32(K),
-             ctypes.c_int32(1), ctypes.c_float(1e-5)],
+            [t_ids, t_wp, t_ws, gs, t_emb, 3, K, 1, 1e-5],
         )
         torch.cuda.synchronize()
         got_emb = bf16_bits_to_f32_np(t_emb.cpu().numpy())
@@ -146,9 +145,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         fn_sn = drv.get_function(ops_mod, "mg_post_norm_res_pre_norm")
         call(
             fn_sn, (M, 1, 1), (256, 1, 1),
-            [ctypes.c_uint64(t_sub.data_ptr()), ctypes.c_uint64(t_wpost.data_ptr()), ctypes.c_uint64(t_res.data_ptr()),
-             ctypes.c_uint64(t_wpre.data_ptr()), ctypes.c_uint64(t_norm.data_ptr()),
-             ctypes.c_int32(M), ctypes.c_int32(H), ctypes.c_float(1e-8), ctypes.c_float(1e-5), ctypes.c_int32(1)],
+            [t_sub, t_wpost, t_res, t_wpre, t_norm, M, H, 1e-8, 1e-5, 1],
         )
         torch.cuda.synchronize()
         got_res = bf16_bits_to_f32_np(t_res.cpu().numpy())
@@ -170,8 +167,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         fn_mx = drv.get_function(vis_mod, "mg_mxfp8_dequant_bf16_2d")
         call(
             fn_mx, (min(1184, ((VN * VK // 8) + 255) // 256), 1, 1), (256, 1, 1),
-            [ctypes.c_uint64(t_vf.data_ptr()), ctypes.c_uint64(t_vs.data_ptr()),
-             ctypes.c_uint64(t_vo.data_ptr()), ctypes.c_int32(VN), ctypes.c_int32(VK)],
+            [t_vf, t_vs, t_vo, VN, VK],
         )
         torch.cuda.synchronize()
         got_mx = bf16_bits_to_f32_np(t_vo.cpu().numpy())
@@ -187,8 +183,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         fn_ps = drv.get_function(vis_mod, "mg_vit_pixel_shuffle_channel_major")
         call(
             fn_ps, ((gh // 2) * (gw // 2), 1, 1), (256, 1, 1),
-            [ctypes.c_uint64(t_s.data_ptr()), ctypes.c_uint64(t_d.data_ptr()),
-             ctypes.c_int32(gh), ctypes.c_int32(gw), ctypes.c_int32(D)],
+            [t_s, t_d, gh, gw, D],
         )
         torch.cuda.synchronize()
         got_ps = t_d.cpu().numpy()
@@ -206,9 +201,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         fn_cv = drv.get_function(ops_mod, "mg_dflash_grouped_conv")
         call(
             fn_cv, (T, (CH + 255) // 256, 1), (256, 1, 1),
-            [ctypes.c_uint64(t_cx.data_ptr()), ctypes.c_uint64(t_cb.data_ptr()),
-             ctypes.c_uint64(t_cd.data_ptr()), ctypes.c_uint64(t_co.data_ptr()),
-             ctypes.c_int32(T), ctypes.c_int32(CH), ctypes.c_int32(0), ctypes.c_int32(G)],
+            [t_cx, t_cb, t_cd, t_co, T, CH, 0, G],
         )
         torch.cuda.synchronize()
         got_cv = bf16_bits_to_f32_np(t_co.cpu().numpy())
@@ -223,34 +216,9 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         results["dflash_grouped_conv_max_err"] = err_cv
         assert err_cv < 0.02, f"dflash conv err {err_cv}"
 
-        # 5. Softcap + Top16 + CandidateSelector bilinear lattice + greedy walk
-        L, Ktop, R, V = 15, 16, 256, 1024
-        raw_bf = f32_to_bf16_bits_np(rng.standard_normal((L + 1, V)).astype(np.float32) * 15.0)
-        t_raw = torch.from_numpy(raw_bf).cuda()
-        t_tids = torch.empty((L, Ktop), dtype=torch.int32, device="cuda")
-        t_tvals = torch.empty((L, Ktop), dtype=torch.float32, device="cuda")
-        fn_t16 = drv.get_function(ops_mod, "mg_bf16_logits_softcap_top16")
-        mult, cap = 0.19611613513818404, 20.0
-        call(
-            fn_t16, (L, 1, 1), (512, 1, 1),
-            [ctypes.c_uint64(t_raw.data_ptr()), ctypes.c_uint64(t_tids.data_ptr()), ctypes.c_uint64(t_tvals.data_ptr()),
-             ctypes.c_int32(1), ctypes.c_int32(L), ctypes.c_int32(V), ctypes.c_int32(V),
-             ctypes.c_float(mult), ctypes.c_float(cap)],
-        )
-        torch.cuda.synchronize()
-        got_tids = t_tids.cpu().numpy()
-        got_tvals = t_tvals.cpu().numpy()
-        raw_f = bf16_bits_to_f32_np(raw_bf[1:])
-        ref_sc = cap * np.tanh((raw_f * mult) / cap)
-        ref_tids = np.argsort(-ref_sc, axis=-1, kind="stable")[:, :Ktop]
-        ref_tvals = np.take_along_axis(ref_sc, ref_tids, axis=-1)
-        assert np.array_equal(got_tids, ref_tids), "top16 ids mismatch!"
-        err_t16 = float(np.max(np.abs(got_tvals - ref_tvals)))
-        results["softcap_top16_max_err"] = err_t16
-        assert err_t16 < 1e-4, f"top16 val err {err_t16}"
-
         # 6. Wave 1-5: 2-stage split-V top16 & top64 (exact parity on realistic V=202048, stride=202240)
         M64, V_real, V_stride, splits = 4, 202048, 202240, 16
+        mult, cap = 0.19611613513818404, 20.0
         raw64_f = rng.standard_normal((M64, V_stride)).astype(np.float32) * 12.0
         raw64_bf = f32_to_bf16_bits_np(raw64_f)
         t_raw64 = torch.from_numpy(raw64_bf).cuda()
@@ -261,16 +229,12 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(ops_mod, "mg_bf16_logits_softcap_top16_s1"),
             (M64 - 1, splits, 1), (256, 1, 1),
-            [ctypes.c_uint64(t_raw64.data_ptr()), ctypes.c_uint64(t_p16_i.data_ptr()),
-             ctypes.c_uint64(t_p16_v.data_ptr()), ctypes.c_int32(1), ctypes.c_int32(M64 - 1),
-             ctypes.c_int32(V_real), ctypes.c_int32(V_stride), ctypes.c_int32(splits)],
+            [t_raw64, t_p16_i, t_p16_v, 1, M64 - 1, V_real, V_stride, splits],
         )
         call(
             drv.get_function(ops_mod, "mg_bf16_logits_softcap_top16_s2"),
             (M64 - 1, 1, 1), (32, 1, 1),
-            [ctypes.c_uint64(t_p16_i.data_ptr()), ctypes.c_uint64(t_p16_v.data_ptr()),
-             ctypes.c_uint64(t_o16_i.data_ptr()), ctypes.c_uint64(t_o16_v.data_ptr()),
-             ctypes.c_int32(M64 - 1), ctypes.c_int32(splits), ctypes.c_float(mult), ctypes.c_float(cap)],
+            [t_p16_i, t_p16_v, t_o16_i, t_o16_v, M64 - 1, splits, mult, cap],
         )
         t_p64_i = torch.empty((M64, splits, 64), dtype=torch.int32, device="cuda")
         t_p64_v = torch.empty((M64, splits, 64), dtype=torch.float32, device="cuda")
@@ -279,16 +243,12 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(ops_mod, "mg_bf16_logits_softcap_top64_s1"),
             (M64, splits, 1), (256, 1, 1),
-            [ctypes.c_uint64(t_raw64.data_ptr()), ctypes.c_uint64(t_p64_i.data_ptr()),
-             ctypes.c_uint64(t_p64_v.data_ptr()), ctypes.c_int32(M64),
-             ctypes.c_int32(V_real), ctypes.c_int32(V_stride), ctypes.c_int32(splits)],
+            [t_raw64, t_p64_i, t_p64_v, M64, V_real, V_stride, splits],
         )
         call(
             drv.get_function(ops_mod, "mg_bf16_logits_softcap_top64_s2"),
             (M64, 1, 1), (32, 1, 1),
-            [ctypes.c_uint64(t_p64_i.data_ptr()), ctypes.c_uint64(t_p64_v.data_ptr()),
-             ctypes.c_uint64(t_o64_i.data_ptr()), ctypes.c_uint64(t_o64_v.data_ptr()),
-             ctypes.c_int32(M64), ctypes.c_int32(splits), ctypes.c_float(mult), ctypes.c_float(cap)],
+            [t_p64_i, t_p64_v, t_o64_i, t_o64_v, M64, splits, mult, cap],
         )
         torch.cuda.synchronize()
         raw64_ref = bf16_bits_to_f32_np(raw64_bf[:, :V_real])
@@ -318,11 +278,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(ops_mod, "mg_gqa_gated_prefill_v2"),
             (Hq, (seq_kv + 63) // 64, 1), (128, 1, 1),
-            [ctypes.c_uint64(q_t.data_ptr()), ctypes.c_uint64(k_t.data_ptr()),
-             ctypes.c_uint64(v_t.data_ptr()), ctypes.c_uint64(g_t.data_ptr()),
-             ctypes.c_uint64(o_pre.data_ptr()), ctypes.c_int32(0), ctypes.c_int32(seq_kv),
-             ctypes.c_int32(Hq), ctypes.c_int32(Hkv), ctypes.c_int32(Dh),
-             ctypes.c_float(scale), ctypes.c_int32(0), ctypes.c_int32(0)],
+            [q_t, k_t, v_t, g_t, o_pre, 0, seq_kv, Hq, Hkv, Dh, scale, 0, 0],
         )
         torch.cuda.synchronize()
         qf = q_t.float().transpose(0, 1)  # [Hq, S, D]
@@ -351,11 +307,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(ops_mod, "mg_gqa_gated_prefill_v2"),
             (Hq, (m_chunk + 63) // 64, 1), (128, 1, 1),
-            [ctypes.c_uint64(q_sw.data_ptr()), ctypes.c_uint64(k_ring.data_ptr()),
-             ctypes.c_uint64(v_ring.data_ptr()), ctypes.c_uint64(g_sw.data_ptr()),
-             ctypes.c_uint64(o_sw.data_ptr()), ctypes.c_int32(pos_chunk), ctypes.c_int32(m_chunk),
-             ctypes.c_int32(Hq), ctypes.c_int32(Hkv), ctypes.c_int32(Dh),
-             ctypes.c_float(scale), ctypes.c_int32(sw_win), ctypes.c_int32(ring_len)],
+            [q_sw, k_ring, v_ring, g_sw, o_sw, pos_chunk, m_chunk, Hq, Hkv, Dh, scale, sw_win, ring_len],
         )
         torch.cuda.synchronize()
         scores_sw = scores[:, pos_chunk:, :].clone()
@@ -387,34 +339,20 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
                     call(
                         drv.get_function(ops_mod, "mg_gqa_gated_decode_tc_v3_m1"),
                         (Hkv, sp_dec, 1), (128, 1, 1),
-                        [ctypes.c_uint64(q_sub.data_ptr()), ctypes.c_uint64(k_buf.data_ptr()),
-                         ctypes.c_uint64(v_buf.data_ptr()), ctypes.c_uint64(g_sub.data_ptr()),
-                         ctypes.c_uint64(o_dec.data_ptr()), ctypes.c_uint64(po.data_ptr()),
-                         ctypes.c_uint64(pm.data_ptr()), ctypes.c_uint64(pl.data_ptr()),
-                         ctypes.c_uint64(t_pos.data_ptr()), ctypes.c_int32(Hq), ctypes.c_int32(Hkv),
-                         ctypes.c_int32(Dh), ctypes.c_int32(sp_dec), ctypes.c_float(scale),
-                         ctypes.c_int32(sw_cfg), ctypes.c_int32(r_cfg)],
+                        [q_sub, k_buf, v_buf, g_sub, o_dec, po, pm, pl, t_pos, Hq, Hkv, Dh, sp_dec, scale, sw_cfg,
+                         r_cfg],
                     )
                 else:
                     call(
                         drv.get_function(ops_mod, "mg_gqa_gated_decode_tc_v3_m16"),
                         (Hkv, sp_dec, (m_dec + 3) // 4), (128, 1, 1),
-                        [ctypes.c_uint64(q_sub.data_ptr()), ctypes.c_uint64(k_buf.data_ptr()),
-                         ctypes.c_uint64(v_buf.data_ptr()), ctypes.c_uint64(g_sub.data_ptr()),
-                         ctypes.c_uint64(o_dec.data_ptr()), ctypes.c_uint64(po.data_ptr()),
-                         ctypes.c_uint64(pm.data_ptr()), ctypes.c_uint64(pl.data_ptr()),
-                         ctypes.c_uint64(t_pos.data_ptr()), ctypes.c_int32(m_dec), ctypes.c_int32(Hq),
-                         ctypes.c_int32(Hkv), ctypes.c_int32(Dh), ctypes.c_int32(sp_dec),
-                         ctypes.c_float(scale), ctypes.c_int32(sw_cfg), ctypes.c_int32(r_cfg)],
+                        [q_sub, k_buf, v_buf, g_sub, o_dec, po, pm, pl, t_pos, m_dec, Hq, Hkv, Dh, sp_dec, scale,
+                         sw_cfg, r_cfg],
                     )
                 call(
                     drv.get_function(ops_mod, "mg_gqa_gated_decode_merge_v3"),
                     (Hq, m_dec, 1), (128, 1, 1),
-                    [ctypes.c_uint64(po.data_ptr()), ctypes.c_uint64(pm.data_ptr()),
-                     ctypes.c_uint64(pl.data_ptr()), ctypes.c_uint64(g_sub.data_ptr()),
-                     ctypes.c_uint64(o_dec.data_ptr()), ctypes.c_uint64(t_pos.data_ptr()),
-                     ctypes.c_int32(m_dec), ctypes.c_int32(Hq), ctypes.c_int32(Dh),
-                     ctypes.c_int32(sp_dec), ctypes.c_int32(sw_cfg), ctypes.c_int32(r_cfg)],
+                    [po, pm, pl, g_sub, o_dec, t_pos, m_dec, Hq, Dh, sp_dec, sw_cfg, r_cfg],
                 )
                 torch.cuda.synchronize()
                 expected_dec = ref_all[pos0:] if ref_all is not None else ref_sw[pos0 - pos_chunk:]
@@ -433,10 +371,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(vis_mod, "mg_vit_attn_tc_bf16"),
             ((80 + 63) // 64, v_heads, 2), (128, 1, 1),
-            [ctypes.c_uint64(vq.data_ptr()), ctypes.c_uint64(vk.data_ptr()),
-             ctypes.c_uint64(vv.data_ptr()), ctypes.c_uint64(vo.data_ptr()),
-             ctypes.c_uint64(cu.data_ptr()), ctypes.c_int32(2), ctypes.c_int32(80),
-             ctypes.c_int32(v_heads), ctypes.c_int32(v_hd), ctypes.c_float(vscale)],
+            [vq, vk, vv, vo, cu, 2, 80, v_heads, v_hd, vscale],
         )
         torch.cuda.synchronize()
         ref_vo = torch.empty_like(vo, dtype=torch.float32)
@@ -459,11 +394,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(marlin_mod, "mg_dense_reduce_splitk_post_norm_res_pre_norm"),
             (sk_m, 1, 1), (512, 1, 1),
-            [ctypes.c_uint64(part_f.data_ptr()), ctypes.c_uint64(gs_t.data_ptr()),
-             ctypes.c_uint64(t_wpost.data_ptr()), ctypes.c_uint64(res_sk.data_ptr()),
-             ctypes.c_uint64(t_wpre.data_ptr()), ctypes.c_uint64(norm_sk.data_ptr()),
-             ctypes.c_uint64(tap_sk.data_ptr()), ctypes.c_int32(sk_m), ctypes.c_int32(sk_h),
-             ctypes.c_int32(sk_k), ctypes.c_float(1e-8), ctypes.c_float(1e-5), ctypes.c_int32(1)],
+            [part_f, gs_t, t_wpost, res_sk, t_wpre, norm_sk, tap_sk, sk_m, sk_h, sk_k, 1e-8, 1e-5, 1],
         )
         torch.cuda.synchronize()
         sub_ref = (part_f.sum(dim=0) * 0.5).cpu().numpy()
@@ -471,7 +402,6 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         ref_r2_bf = bf16_bits_to_f32_np(f32_to_bf16_bits_np(ref_r2))
         ref_n2 = bf16_bits_to_f32_np(f32_to_bf16_bits_np((ref_r2_bf / np.sqrt(np.mean(ref_r2_bf ** 2, axis=-1, keepdims=True) + 1e-5)) * (1.0 + wpre_f)))
         got_r2 = bf16_bits_to_f32_np(res_sk.cpu().numpy())
-        got_t2 = bf16_bits_to_f32_np(tap_sk.cpu().numpy())
         got_n2 = bf16_bits_to_f32_np(norm_sk.cpu().numpy())
         check_cond(np.array_equal(res_sk.cpu().numpy(), tap_sk.cpu().numpy()), "tap_out mismatch!")
         err_sk = float(max(np.max(np.abs(got_r2 - ref_r2_bf)), np.max(np.abs(got_n2 - ref_n2))))
@@ -484,8 +414,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(ops_mod, "mg_precompute_rope_cos_sin"),
             (4, 1, 1), (64, 1, 1),
-            [ctypes.c_uint64(t_rtbl.data_ptr()), ctypes.c_uint64(t_rpos.data_ptr()),
-             ctypes.c_int32(4), ctypes.c_int32(128), ctypes.c_float(500_000.0)],
+            [t_rtbl, t_rpos, 4, 128, 500_000.0],
         )
         t_apv = torch.empty((M64, 16), dtype=torch.float32, device="cuda")
         t_api = torch.empty((M64, 16), dtype=torch.int32, device="cuda")
@@ -493,16 +422,12 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(ops_mod, "mg_bf16_logits_argmax_s1"),
             (M64, 16, 1), (128, 1, 1),
-            [ctypes.c_uint64(t_raw64.data_ptr()), ctypes.c_uint64(t_apv.data_ptr()),
-             ctypes.c_uint64(t_api.data_ptr()), ctypes.c_int32(M64),
-             ctypes.c_int32(V_real), ctypes.c_int32(V_stride), ctypes.c_int32(16)],
+            [t_raw64, t_apv, t_api, M64, V_real, V_stride, 16],
         )
         call(
             drv.get_function(ops_mod, "mg_bf16_logits_argmax_s2"),
             (M64, 1, 1), (128, 1, 1),
-            [ctypes.c_uint64(t_apv.data_ptr()), ctypes.c_uint64(t_api.data_ptr()),
-             ctypes.c_uint64(t_am.data_ptr()), ctypes.c_int32(M64),
-             ctypes.c_int32(V_real), ctypes.c_int32(16)],
+            [t_apv, t_api, t_am, M64, V_real, 16],
         )
         torch.cuda.synchronize()
         ref_am = np.argmax(raw64_ref, axis=-1).astype(np.int32)
@@ -528,11 +453,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(ops_mod, "mg_dflash_cand_walk_sampled"),
             (1, 1, 1), (32, 1, 1),
-            [ctypes.c_uint64(sc_w.data_ptr()), ctypes.c_uint64(cid_w.data_ptr()),
-             ctypes.c_uint64(anc_w.data_ptr()), ctypes.c_uint64(ru_w.data_ptr()),
-             ctypes.c_uint64(blk_w.data_ptr()), ctypes.c_uint64(rp_w.data_ptr()),
-             ctypes.c_int32(15), ctypes.c_int32(16), ctypes.c_float(1.0 / 0.6),
-             ctypes.c_float(0.95), ctypes.c_int32(16)],
+            [sc_w, cid_w, anc_w, ru_w, blk_w, rp_w, 15, 16, 1.0 / 0.6, 0.95, 16],
         )
         torch.cuda.synchronize()
         blk_np, rp_np = blk_w.cpu().numpy(), rp_w.cpu().numpy()
@@ -548,8 +469,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(vis_mod, "mg_vit_bias_gelu_exact_vec"),
             (vn_g, ((vd_g // 8) + 255) // 256, 1), (256, 1, 1),
-            [ctypes.c_uint64(gx.data_ptr()), ctypes.c_uint64(gb.data_ptr()),
-             ctypes.c_int32(vn_g), ctypes.c_int32(vd_g)],
+            [gx, gb, vn_g, vd_g],
         )
         v_sub = torch.randn((vn_g, vd_g), device="cuda", dtype=torch.bfloat16)
         v_b = torch.randn((vd_g,), device="cuda", dtype=torch.bfloat16) * 0.1
@@ -562,10 +482,7 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(vis_mod, "mg_vit_bias_res_layernorm_bf16"),
             (vn_g, 1, 1), (256, 1, 1),
-            [ctypes.c_uint64(v_sub.data_ptr()), ctypes.c_uint64(v_b.data_ptr()),
-             ctypes.c_uint64(v_res.data_ptr()), ctypes.c_uint64(v_lw.data_ptr()),
-             ctypes.c_uint64(v_lb.data_ptr()), ctypes.c_uint64(v_out.data_ptr()),
-             ctypes.c_int32(vn_g), ctypes.c_int32(vd_g), ctypes.c_float(1e-5)],
+            [v_sub, v_b, v_res, v_lw, v_lb, v_out, vn_g, vd_g, 1e-5],
         )
         torch.cuda.synchronize()
         err_gelu = float((gx.float() - ref_gelu).abs().max().item())
@@ -591,28 +508,17 @@ def verify_all(kernels_dir: Path, device: int) -> dict:
         call(
             drv.get_function(ops_mod, "mg_precompute_rope_cos_sin"),
             (m_qk, 1, 1), (d_qk // 2, 1, 1),
-            [ctypes.c_uint64(rtbl_qk.data_ptr()), ctypes.c_uint64(pos_qk.data_ptr()),
-             ctypes.c_int32(m_qk), ctypes.c_int32(d_qk), ctypes.c_float(500_000.0)],
+            [rtbl_qk, pos_qk, m_qk, d_qk, 500_000.0],
         )
         call(
             drv.get_function(ops_mod, "mg_qk_norm_rope_kv_write_tbl"),
             (m_qk, hq_qk + hkv_qk, 1), (128, 1, 1),
-            [ctypes.c_uint64(qkvg_qk.data_ptr()), ctypes.c_uint64(q_v1.data_ptr()),
-             ctypes.c_uint64(g_v1.data_ptr()), ctypes.c_uint64(k_v1.data_ptr()),
-             ctypes.c_uint64(v_v1.data_ptr()), ctypes.c_uint64(pos_qk.data_ptr()),
-             ctypes.c_uint64(rtbl_qk.data_ptr()), ctypes.c_int32(m_qk), ctypes.c_int32(hq_qk),
-             ctypes.c_int32(hkv_qk), ctypes.c_int32(d_qk), ctypes.c_int32(1),
-             ctypes.c_int32(64), ctypes.c_float(1e-5)],
+            [qkvg_qk, q_v1, g_v1, k_v1, v_v1, pos_qk, rtbl_qk, m_qk, hq_qk, hkv_qk, d_qk, 1, 64, 1e-5],
         )
         call(
             drv.get_function(ops_mod, "mg_qk_norm_rope_kv_write_tbl_v2"),
             (m_qk, (hq_qk + hkv_qk + 7) // 8, 1), (128, 1, 1),
-            [ctypes.c_uint64(qkvg_qk.data_ptr()), ctypes.c_uint64(q_v2.data_ptr()),
-             ctypes.c_uint64(g_v2.data_ptr()), ctypes.c_uint64(k_v2.data_ptr()),
-             ctypes.c_uint64(v_v2.data_ptr()), ctypes.c_uint64(pos_qk.data_ptr()),
-             ctypes.c_uint64(rtbl_qk.data_ptr()), ctypes.c_int32(m_qk), ctypes.c_int32(hq_qk),
-             ctypes.c_int32(hkv_qk), ctypes.c_int32(d_qk), ctypes.c_int32(1),
-             ctypes.c_int32(64), ctypes.c_float(1e-5)],
+            [qkvg_qk, q_v2, g_v2, k_v2, v_v2, pos_qk, rtbl_qk, m_qk, hq_qk, hkv_qk, d_qk, 1, 64, 1e-5],
         )
         torch.cuda.synchronize()
         err_qk_v2 = float(max(

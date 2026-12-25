@@ -94,11 +94,6 @@ pub trait Tokenizer {
             "this tokenizer cannot look up token ids",
         ))
     }
-
-    /// IDs registered as special by the tokenizer, including added special tokens.
-    fn special_token_ids(&mut self) -> Result<Vec<i64>, TokenizerError> {
-        Ok(Vec::new())
-    }
 }
 
 /// Stands for the `<` of a real tag token in decoded text. A Unicode
@@ -225,7 +220,7 @@ impl TokenEntry {
 ///
 /// Eliminates per-step stdin/stdout IPC round-trips to the Python tokenizer
 /// helper while preserving exact byte-for-byte parity with `tools/tokenize_prompt.py`
-/// (`decode_ids`, `decode_marked`, `decode_marked_batch`, multi-byte UTF-8 splits,
+/// (`decode_marked`, `decode_marked_batch`, multi-byte UTF-8 splits,
 /// special-token skipping, and `MARK`/`ESCAPE` handling).
 #[derive(Debug)]
 pub struct NativeByteLevelDetokenizer {
@@ -237,15 +232,9 @@ pub struct NativeByteLevelDetokenizer {
 }
 
 impl NativeByteLevelDetokenizer {
-    /// Parses `<checkpoint_dir>/tokenizer.json` (and checks optional
-    /// `<checkpoint_dir>/tokenizer_config.json`) into a native detokenizer.
-    /// Returns `Err(reason)` if the file is missing or uses an unsupported
+    /// Builds the detokenizer from the parsed `tokenizer.json` and the optional
+    /// `tokenizer_config.json`. Returns `Err(reason)` for an unsupported
     /// decoder/normalizer/cleanup configuration so callers can fall back cleanly.
-    pub fn load_from_checkpoint_dir(checkpoint_dir: &Path) -> Result<Self, String> {
-        let (_, root, config) = read_checkpoint_tokenizer(checkpoint_dir)?;
-        Self::from_checkpoint_values(&root, config.as_ref())
-    }
-
     fn from_checkpoint_values(root: &Value, config: Option<&Value>) -> Result<Self, String> {
         if config.and_then(|cfg| cfg["clean_up_tokenization_spaces"].as_bool()) == Some(true) {
             return Err("tokenizer_config.json enables clean_up_tokenization_spaces".to_owned());
@@ -255,13 +244,6 @@ impl NativeByteLevelDetokenizer {
             detok.reconcile_tokenizer_config(cfg)?;
         }
         Ok(detok)
-    }
-
-    /// Parses a `tokenizer.json` string directly (primarily for unit tests).
-    pub fn from_json_str(json_str: &str) -> Result<Self, String> {
-        let root: Value =
-            serde_json::from_str(json_str).map_err(|e| format!("invalid tokenizer.json: {e}"))?;
-        Self::from_value(&root)
     }
 
     fn from_value(root: &Value) -> Result<Self, String> {
@@ -465,50 +447,6 @@ impl NativeByteLevelDetokenizer {
             .map(|&(_, marked)| marked)
     }
 
-    /// Attempts to decode `ids` in-process without reply-tag marking.
-    /// Returns `None` if any token requires fallback to the Python helper
-    /// (e.g. out-of-range id, `lstrip`/`rstrip` added token, or non-ByteLevel vocab entry).
-    pub fn try_decode_ids(
-        &self,
-        ids: &[i32],
-        skip_special_tokens: bool,
-    ) -> Option<Result<String, TokenizerError>> {
-        if ids.is_empty() {
-            return Some(Ok(String::new()));
-        }
-        let mut raw = Vec::with_capacity(ids.len().saturating_mul(4));
-        for &id in ids {
-            if id < 0 {
-                return Some(Err(TokenizerError::helper(
-                    "tokenizer helper: ids must be a list of nonnegative integers",
-                )));
-            }
-            let entry = *self.entries.get(id as usize)?;
-            if !entry.is_present() || entry.needs_fallback() {
-                return None;
-            }
-            if skip_special_tokens && entry.is_special() {
-                continue;
-            }
-            raw.extend_from_slice(self.entry_bytes(entry));
-        }
-        Some(Ok(String::from_utf8_lossy(&raw).into_owned()))
-    }
-
-    /// Decodes `ids` in-process without reply-tag marking.
-    pub fn decode_ids(
-        &self,
-        ids: &[i32],
-        skip_special_tokens: bool,
-    ) -> Result<String, TokenizerError> {
-        self.try_decode_ids(ids, skip_special_tokens)
-            .ok_or_else(|| {
-                TokenizerError::helper(
-                    "native detokenizer encountered an unknown or fallback-only token id",
-                )
-            })?
-    }
-
     /// Attempts to decode `ids` in-process with exact `decode_marked` semantics
     /// matching `tools/tokenize_prompt.py`. Returns `None` if any token requires
     /// fallback to the Python helper.
@@ -518,7 +456,6 @@ impl NativeByteLevelDetokenizer {
         }
         // Validate every id upfront (and check whether fallback is required) so a negative
         // id always produces the helper error while an unknown/strip token cleanly delegates.
-        let mut has_tag = false;
         for &id in ids {
             if id < 0 {
                 return Some(Err(TokenizerError::helper(
@@ -529,23 +466,9 @@ impl NativeByteLevelDetokenizer {
             if !entry.is_present() || entry.needs_fallback() {
                 return None;
             }
-            if !has_tag && self.reply_tag_for(id).is_some() {
-                has_tag = true;
-            }
         }
 
         let mut raw = Vec::with_capacity(ids.len().saturating_mul(4));
-        if !has_tag {
-            for &id in ids {
-                let entry = self.entries[id as usize];
-                if !entry.is_special() {
-                    raw.extend_from_slice(self.entry_bytes(entry));
-                }
-            }
-            let text = String::from_utf8_lossy(&raw);
-            return Some(Ok(escape_marked_text(&text)));
-        }
-
         let mut out = String::with_capacity(ids.len().saturating_mul(4));
         for &id in ids {
             if let Some(marked_tag) = self.reply_tag_for(id) {
@@ -567,20 +490,6 @@ impl NativeByteLevelDetokenizer {
             push_escaped_marked_text(&mut out, &run_text);
         }
         Some(Ok(out))
-    }
-
-    /// Decodes `ids` in-process with exact `decode_marked` semantics.
-    pub fn decode_marked(&self, ids: &[i32]) -> Result<String, TokenizerError> {
-        self.try_decode_marked(ids).ok_or_else(|| {
-            TokenizerError::helper(
-                "native detokenizer encountered an unknown or fallback-only token id",
-            )
-        })?
-    }
-
-    /// Batch version of [`Self::decode_marked`], returning one independent result per row.
-    pub fn decode_marked_batch(&self, rows: &[&[i32]]) -> Vec<DecodedRow> {
-        rows.iter().map(|ids| self.decode_marked(ids)).collect()
     }
 }
 
@@ -699,7 +608,6 @@ struct NativeByteLevelTokenizer {
     whole_piece: HashMap<Box<[u8]>, u32>,
     merges: MergeTable,
     added: HashMap<String, i64>,
-    special_ids: Vec<i64>,
     atoms: [i64; QWEN_TEMPLATE_ATOMS.len()],
 }
 
@@ -915,46 +823,27 @@ impl NativeByteLevelTokenizer {
 
         // Qwen2/TokenizersBackend can reconstruct the pipeline from tokenizer_config.json and
         // register more tokens. Accept only the verified config's options.
-        let config_keys: &[&str] = match template {
-            ChatTemplateKind::Qwen38 => &[
-                "tokenizer_class",
-                "chat_template",
-                "model_max_length",
-                "added_tokens_decoder",
-                "add_bos_token",
-                "add_prefix_space",
-                "split_special_tokens",
-                "errors",
-                "clean_up_tokenization_spaces",
-                "pretokenize_regex",
-                "bos_token",
-                "eos_token",
-                "pad_token",
-                "unk_token",
-                "additional_special_tokens",
-                "extra_special_tokens",
-            ],
-            ChatTemplateKind::Qwen4 => &[
-                "tokenizer_class",
-                "chat_template",
-                "model_max_length",
-                "model_input_names",
-                "response_template",
-                "added_tokens_decoder",
-                "add_bos_token",
-                "add_prefix_space",
-                "split_special_tokens",
-                "errors",
-                "clean_up_tokenization_spaces",
-                "pretokenize_regex",
-                "bos_token",
-                "eos_token",
-                "pad_token",
-                "unk_token",
-                "additional_special_tokens",
-                "extra_special_tokens",
-            ],
-        };
+        let mut config_keys = vec![
+            "tokenizer_class",
+            "chat_template",
+            "model_max_length",
+            "added_tokens_decoder",
+            "add_bos_token",
+            "add_prefix_space",
+            "split_special_tokens",
+            "errors",
+            "clean_up_tokenization_spaces",
+            "pretokenize_regex",
+            "bos_token",
+            "eos_token",
+            "pad_token",
+            "unk_token",
+            "additional_special_tokens",
+            "extra_special_tokens",
+        ];
+        if template == ChatTemplateKind::Qwen4 {
+            config_keys.extend(["model_input_names", "response_template"]);
+        }
         let tokenizer_class_ok = match template {
             ChatTemplateKind::Qwen38 => config["tokenizer_class"] == "Qwen2Tokenizer",
             ChatTemplateKind::Qwen4 => matches!(
@@ -1004,7 +893,6 @@ impl NativeByteLevelTokenizer {
             ));
         }
 
-        special_ids.sort_unstable();
         let [Some(start), Some(end), Some(think), Some(think_end)] =
             QWEN_TEMPLATE_ATOMS.map(|atom| added.get(atom).copied())
         else {
@@ -1024,7 +912,6 @@ impl NativeByteLevelTokenizer {
             whole_piece,
             merges,
             added,
-            special_ids,
             atoms: [start, end, think, think_end],
         })
     }
@@ -1045,15 +932,6 @@ impl NativeByteLevelTokenizer {
         self.added.keys().any(|token| {
             (1..token.len()).any(|i| text.starts_with(&token[i..]) || text.ends_with(&token[..i]))
         })
-    }
-
-    fn try_encode_raw(&self, text: &str, cache: &mut PieceCache) -> Option<Vec<i64>> {
-        if !self.supports_text(text) {
-            return None;
-        }
-        let mut ids = Vec::with_capacity(text.len() / 4);
-        self.append_plain(&mut ids, text, cache);
-        Some(ids)
     }
 
     fn try_encode_chat(
@@ -1572,16 +1450,7 @@ fn parse_token_id(value: &Value, context: &str) -> Result<usize, String> {
 }
 
 #[inline]
-fn escape_marked_text(text: &str) -> String {
-    if !text.contains([MARK, ESCAPE]) {
-        return text.to_owned();
-    }
-    text.replace(ESCAPE, LITERAL_ESCAPE)
-        .replace(MARK, LITERAL_MARK)
-}
-
-#[inline]
-pub(super) fn push_escaped_marked_text(out: &mut String, text: &str) {
+pub(crate) fn push_escaped_marked_text(out: &mut String, text: &str) {
     if !text.contains([MARK, ESCAPE]) {
         out.push_str(text);
     } else {
@@ -1876,25 +1745,6 @@ impl PersistentTokenizer {
         Ok(())
     }
 
-    /// Returns `true` when in-process native ByteLevel detokenization is active.
-    pub fn has_native_detokenizer(&self) -> bool {
-        self.native.decoder.is_some()
-    }
-
-    /// Encodes raw text without a chat template or wrapping special tokens.
-    pub fn encode_raw(&mut self, text: &str) -> Result<Vec<i64>, TokenizerError> {
-        if let Some(native) = &self.native.encoder
-            && let Some(ids) = native.try_encode_raw(text, &mut self.piece_cache)
-        {
-            return Ok(ids);
-        }
-        self.call(
-            &json!({"op": "encode_raw", "text": text}),
-            parse_prompt_response,
-        )?
-        .into_ids(true)
-    }
-
     fn decode_via_helper(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
         if ids.is_empty() {
             return Ok(String::new());
@@ -2080,7 +1930,7 @@ fn parse_python_prompt_ids(line: &str) -> Option<Vec<i64>> {
 }
 
 impl PromptResponse {
-    fn into_ids(self, allow_empty: bool) -> Result<Vec<i64>, TokenizerError> {
+    fn into_ids(self) -> Result<Vec<i64>, TokenizerError> {
         let ids = match self {
             Self::Ids(ids) => ids,
             Self::Other(response) => response["prompt_ids"]
@@ -2096,7 +1946,7 @@ impl PromptResponse {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         };
-        if !allow_empty && ids.is_empty() {
+        if ids.is_empty() {
             return Err(TokenizerError::helper("the templated prompt is empty"));
         }
         Ok(ids)
@@ -2126,7 +1976,7 @@ impl Tokenizer for PersistentTokenizer {
             }),
             parse_prompt_response,
         )?
-        .into_ids(false)
+        .into_ids()
     }
 
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
@@ -2237,19 +2087,6 @@ impl Tokenizer for PersistentTokenizer {
             .ok_or_else(malformed)?;
         Ok((response["added"].as_i64(), ids))
     }
-
-    fn special_token_ids(&mut self) -> Result<Vec<i64>, TokenizerError> {
-        if let Some(native) = &self.native.encoder {
-            return Ok(native.special_ids.clone());
-        }
-        let response = self.call(&json!({"op": "special_token_ids"}), parse_response)?;
-        response["ids"]
-            .as_array()
-            .and_then(|ids| ids.iter().map(Value::as_i64).collect())
-            .ok_or_else(|| {
-                TokenizerError::unavailable("tokenizer helper returned invalid special token IDs")
-            })
-    }
 }
 
 /// Byte-level mock: token ids 0..=255 are raw bytes, `SPECIAL_BASE + n`
@@ -2260,14 +2097,12 @@ impl Tokenizer for PersistentTokenizer {
 /// bytes, and `MOCK_THINKING` ends a prompt rendered with
 /// `enable_thinking` true, after the bytes of any `reasoning_effort`,
 /// so a test can read back what reached the tokenizer.
+#[derive(Default)]
 pub struct MockTokenizer {
-    pub specials: HashMap<i32, String>,
     /// Pre-programmed encode result; overrides the byte encoding.
     pub encoded: Option<Vec<i64>>,
-    pub fail_encode: bool,
     /// Total ids passed to `decode` across calls (bounded-window checks).
     pub decoded_ids: usize,
-    pub decode_calls: usize,
 }
 
 pub const MOCK_EOS: i32 = 256;
@@ -2284,18 +2119,6 @@ const MOCK_TAGS: [(i32, &str); 4] = [
     (263, "\u{fdd1}/tool_call>"),
 ];
 
-impl Default for MockTokenizer {
-    fn default() -> Self {
-        Self {
-            specials: HashMap::from([(MOCK_EOS, "<|im_end|>".to_owned())]),
-            encoded: None,
-            fail_encode: false,
-            decoded_ids: 0,
-            decode_calls: 0,
-        }
-    }
-}
-
 impl Tokenizer for MockTokenizer {
     fn encode_chat(
         &mut self,
@@ -2303,9 +2126,6 @@ impl Tokenizer for MockTokenizer {
         tools: &[Value],
         chat_template_kwargs: Option<&Value>,
     ) -> Result<Vec<i64>, TokenizerError> {
-        if self.fail_encode {
-            return Err(TokenizerError::helper("mock tokenizer encode failure"));
-        }
         if let Some(ids) = &self.encoded {
             return Ok(ids.clone());
         }
@@ -2341,7 +2161,6 @@ impl Tokenizer for MockTokenizer {
     }
 
     fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
-        self.decode_calls += 1;
         self.decoded_ids += ids.len();
         let tag = |id: &i32| MOCK_TAGS.iter().find(|(tag, _)| tag == id);
         let mut text = String::new();
@@ -2356,12 +2175,8 @@ impl Tokenizer for MockTokenizer {
                 })
                 .collect();
             // Lossy on purpose: an incomplete trailing sequence becomes
-            // U+FFFD, exactly the signal PrefixDetokenizer holds back.
-            text.push_str(
-                &String::from_utf8_lossy(&bytes)
-                    .replace(ESCAPE, LITERAL_ESCAPE)
-                    .replace(MARK, LITERAL_MARK),
-            );
+            // U+FFFD, exactly the signal the detokenizer holds back.
+            push_escaped_marked_text(&mut text, &String::from_utf8_lossy(&bytes));
             if let Some((_, marked)) = run.last().and_then(tag) {
                 text.push_str(marked);
             }
@@ -2386,96 +2201,6 @@ impl Tokenizer for MockTokenizer {
             })
             .collect();
         Ok((tag, ids))
-    }
-
-    fn special_token_ids(&mut self) -> Result<Vec<i64>, TokenizerError> {
-        let mut ids: Vec<_> = self.specials.keys().copied().map(i64::from).collect();
-        ids.sort_unstable();
-        Ok(ids)
-    }
-}
-
-/// Shared control for [`ControlledMockTokenizer`]: tests hold an `Arc`
-/// to gate, delay, or fail `decode` calls while the tokenizer itself is
-/// owned by the (possibly separate) detokenization thread. Encoding is
-/// never gated, so admission stays fast while detokenization lags.
-pub struct DetokControl {
-    gate_open: std::sync::Mutex<bool>,
-    gate_cvar: std::sync::Condvar,
-    fail_token: std::sync::Mutex<Option<i32>>,
-    delay: std::sync::Mutex<Duration>,
-    pub decode_started: AtomicU64,
-}
-
-impl DetokControl {
-    pub fn new(gate_open: bool) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
-            gate_open: std::sync::Mutex::new(gate_open),
-            gate_cvar: std::sync::Condvar::new(),
-            fail_token: std::sync::Mutex::new(None),
-            delay: std::sync::Mutex::new(Duration::ZERO),
-            decode_started: AtomicU64::new(0),
-        })
-    }
-
-    pub fn release_gate(&self) {
-        *self.gate_open.lock().unwrap() = true;
-        self.gate_cvar.notify_all();
-    }
-
-    pub fn set_fail_token(&self, token: Option<i32>) {
-        *self.fail_token.lock().unwrap() = token;
-    }
-
-    pub fn set_delay(&self, delay: Duration) {
-        *self.delay.lock().unwrap() = delay;
-    }
-
-    fn wait_gate(&self) {
-        let mut open = self.gate_open.lock().unwrap();
-        while !*open {
-            open = self.gate_cvar.wait(open).unwrap();
-        }
-    }
-}
-
-/// A [`MockTokenizer`] whose `decode` can block, sleep, or fail on a
-/// chosen token id, driven through a shared [`DetokControl`]. Failing on
-/// a token fails only requests whose decode window contains it, which
-/// lets HTTP tests fail exactly one concurrent request. Every `decode`
-/// increments `control.decode_started` *before* waiting on the gate, so
-/// a test can prove detokenization is blocked while other work proceeds.
-pub struct ControlledMockTokenizer {
-    pub inner: MockTokenizer,
-    pub control: std::sync::Arc<DetokControl>,
-}
-
-impl Tokenizer for ControlledMockTokenizer {
-    fn encode_chat(
-        &mut self,
-        messages: &[Message],
-        tools: &[Value],
-        chat_template_kwargs: Option<&Value>,
-    ) -> Result<Vec<i64>, TokenizerError> {
-        self.inner
-            .encode_chat(messages, tools, chat_template_kwargs)
-    }
-
-    fn decode(&mut self, ids: &[i32]) -> Result<String, TokenizerError> {
-        self.control.decode_started.fetch_add(1, Ordering::Relaxed);
-        self.control.wait_gate();
-        let delay = *self.control.delay.lock().unwrap();
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-        if let Some(token) = *self.control.fail_token.lock().unwrap()
-            && ids.contains(&token)
-        {
-            return Err(TokenizerError::helper(
-                "controlled mock decode failure".to_owned(),
-            ));
-        }
-        self.inner.decode(ids)
     }
 }
 
@@ -2558,6 +2283,20 @@ mod tests {
         })
     }
 
+    /// The `added_tokens_decoder` table of tokenizer_config.json for this tokenizer.json.
+    fn added_tokens_decoder(root: &Value) -> Value {
+        root["added_tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let mut definition = row.as_object().unwrap().clone();
+                let id = definition.remove("id").unwrap().to_string();
+                (id, definition)
+            })
+            .collect()
+    }
+
     fn native_tokenizer_fixture() -> (Value, Value) {
         let mut root = build_qwen_test_tokenizer_json();
         let mut vocab: serde_json::Map<_, _> = (0u8..=255)
@@ -2580,19 +2319,9 @@ mod tests {
             ],
         });
         root["post_processor"] = root["decoder"].clone();
-        let config_rows = root["added_tokens"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| {
-                let mut definition = row.as_object().unwrap().clone();
-                let id = definition.remove("id").unwrap().to_string();
-                (id, Value::Object(definition))
-            })
-            .collect::<serde_json::Map<_, _>>();
         let config = json!({
             "tokenizer_class": "Qwen2Tokenizer",
-            "added_tokens_decoder": config_rows,
+            "added_tokens_decoder": added_tokens_decoder(&root),
             "add_bos_token": false, "add_prefix_space": false,
             "split_special_tokens": false, "clean_up_tokenization_spaces": false,
             "errors": "replace", "pretokenize_regex": QWEN_SPLIT,
@@ -2628,8 +2357,6 @@ for line in sys.stdin:
     op = req["op"]
     if op == "decode_marked":
         out = {"text": "helper" if req["ids"] else ""}
-    elif op == "encode_raw":
-        out = {"prompt_ids": [900]}
     else:
         out = {"prompt_ids": [901]}
     print(json.dumps(out), flush=True)
@@ -2656,13 +2383,11 @@ for line in sys.stdin:
             )),
         };
         let mut tokenizer = PersistentTokenizer::with_native(spec, native).unwrap();
-        assert_eq!(tokenizer.encode_raw("ok").unwrap(), [111, 107]);
         assert_eq!(tokenizer.decode(&[111, 107]).unwrap(), "ok");
         assert_eq!(
             tokenizer.token_ids("</think>", &["\n"]).unwrap(),
             (Some(263), vec![vec![10]])
         );
-        assert_eq!(tokenizer.special_token_ids().unwrap(), [260, 261]);
         assert_eq!(
             tokenizer
                 .encode_chat(&[message("user", "ok")], &[], None)
@@ -2671,10 +2396,15 @@ for line in sys.stdin:
         );
         assert!(!spawned.exists());
         // UTF-8 non-ASCII now encodes natively in-process without spawning the helper!
-        assert_eq!(tokenizer.encode_raw("caf\u{e9}").unwrap(), [99, 97, 102, 195, 169]);
+        assert!(
+            tokenizer
+                .encode_chat(&[message("user", "caf\u{e9}")], &[], None)
+                .unwrap()
+                .windows(5)
+                .any(|ids| ids == [99, 97, 102, 195, 169])
+        );
         assert!(!spawned.exists());
         // Special/added token still triggers lazy fallback to the helper subprocess.
-        assert_eq!(tokenizer.encode_raw("<think>").unwrap(), [900]);
         assert_eq!(
             tokenizer
                 .encode_chat(&[message("user", "<think>")], &[], None)
@@ -2700,9 +2430,10 @@ for line in sys.stdin:
             (&[260, 261, 302, 303], "中\u{fdd1}think>\u{fdd1}/think>"),
         ];
         for (ids, expected) in cases {
-            assert_eq!(decoder.decode_marked(ids).unwrap(), *expected, "{ids:?}");
+            let decoded = decoder.try_decode_marked(ids).unwrap();
+            assert_eq!(decoded.unwrap(), *expected, "{ids:?}");
         }
-        assert!(decoder.decode_marked(&[307]).is_err());
+        assert!(decoder.try_decode_marked(&[307]).is_none());
     }
 
     #[test]
@@ -2781,18 +2512,8 @@ for line in sys.stdin:
             row["id"] = json!(258 + offset);
             row["special"] = json!(true);
         }
-        let config_rows = root["added_tokens"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| {
-                let mut definition = row.as_object().unwrap().clone();
-                let id = definition.remove("id").unwrap().to_string();
-                (id, Value::Object(definition))
-            })
-            .collect::<serde_json::Map<_, _>>();
         config["tokenizer_class"] = json!("TokenizersBackend");
-        config["added_tokens_decoder"] = Value::Object(config_rows);
+        config["added_tokens_decoder"] = added_tokens_decoder(&root);
         config["model_input_names"] = json!(["input_ids", "attention_mask"]);
         config["response_template"] = json!({"start_anchor": "<|im_start|>assistant\n"});
         config["additional_special_tokens"] = json!([
@@ -2808,8 +2529,12 @@ for line in sys.stdin:
     }
 
     fn decode_prompt_verbatim(detok: &NativeByteLevelDetokenizer, ids: &[i64]) -> String {
-        let ids_i32: Vec<i32> = ids.iter().map(|&id| i32::try_from(id).unwrap()).collect();
-        detok.decode_ids(&ids_i32, false).unwrap()
+        let bytes: Vec<u8> = ids
+            .iter()
+            .flat_map(|&id| detok.entry_bytes(detok.entries[id as usize]))
+            .copied()
+            .collect();
+        String::from_utf8(bytes).unwrap()
     }
 
     #[test]
@@ -2850,7 +2575,9 @@ for line in sys.stdin:
 
         // Verify `ignore_merges: true` emits the direct vocab ID (256) for `foo` without BPE merges.
         let mut cache = PieceCache::new();
-        assert_eq!(qwen4.try_encode_raw("foo", &mut cache).unwrap(), vec![256]);
+        let mut ids = Vec::new();
+        qwen4.append_plain(&mut ids, "foo", &mut cache);
+        assert_eq!(ids, [256]);
     }
 
     #[test]

@@ -143,9 +143,7 @@ def check_fused_prep(pack_dir, device):
         return torch.tensor(values, device=device, dtype=torch.int32)
 
     def launch(entry, m, y, args):
-        spec, _ = entry
-        driver.launch(entry, (m, y, 1), (spec["num_warps"] * 32, 1, 1),
-                      spec["shared_memory_bytes"], args, stream)
+        driver.launch_manifest(entry, (m, y, 1), args, stream)
 
     results = []
     for case, (mode, lengths) in enumerate(PREP_LENGTHS):
@@ -325,7 +323,7 @@ def run_gpu(device: int, cubin_path: Path) -> dict:
 
     # Wave Q31 split-selector parity & timing suite (back-to-back on shared global_hist!).
     split_results = []
-    for case_idx, case in enumerate(SPLIT_CASES):
+    for case in SPLIT_CASES:
         m = case["m"]
         vis = case["visible"]
         splits = case["splits"]

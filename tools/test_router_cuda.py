@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 import random
 import sys
@@ -24,16 +23,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools import _cuda_pack as pack
 from tools._cuda_test_common import (
-    Driver, bf16_max_ulp, parse_ptxas_v, time_batched_us, verify_ptxas,
+    Driver, bf16_max_ulp, time_batched_us, verify_ptxas,
 )
 
 from tools.router_cuda import (
     ALIGN_FAST3072_32_KERNEL,
     ALIGN_FAST_KERNELS,
-    BF16_PP_BLOCK_ELEMS,
-    BF16_PP_PACK_KERNEL,
-    BF16_PP_UNPACK_KERNEL,
     CUBIN_NAME,
     FUSED_ROUTER_ALIGN8_KERNEL,
     FUSED_ROUTER_ALIGN8_M64_V2_KERNEL,
@@ -102,35 +99,6 @@ def align_fast_inputs(tokens: int) -> dict[str, list[int]]:
     }
 
 
-def reference_router_top10_python(logits_row: list[float]) -> tuple[list[int], list[float]]:
-    """Exact pure-Python reference matching Triton router_top10_kernel semantics."""
-    assert len(logits_row) == EXPERTS
-    max_val = max(logits_row)
-    exps = [math.exp(v - max_val) for v in logits_row]
-    total = sum(exps)
-    if not math.isfinite(total) or not (total > 0.0):
-        return list(range(TOPK)), [float("nan")] * TOPK
-    probs = [e / total for e in exps]
-    selected = [False] * EXPERTS
-    ids: list[int] = []
-    picked: list[float] = []
-    for _ in range(TOPK):
-        best_val = -1.0
-        best_idx = EXPERTS
-        for idx, p in enumerate(probs):
-            if not selected[idx] and p > best_val:
-                best_val = p
-                best_idx = idx
-        selected[best_idx] = True
-        ids.append(best_idx)
-        picked.append(best_val)
-    picked_sum = sum(picked)
-    if not math.isfinite(picked_sum) or not (picked_sum > 0.0):
-        return list(range(TOPK)), [float("nan")] * TOPK
-    weights = [p / picked_sum for p in picked]
-    return ids, weights
-
-
 def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
     return {
         "mode": "dry-run",
@@ -180,7 +148,6 @@ def dry_run_plan(kernels_dir: Path | None) -> dict[str, Any]:
         ],
         "ptxas_spill_check": True,
         "weight_tolerance": WEIGHT_TOL,
-        "bf16_pp_exhaustive_patterns": 65536,
         "ple_short_conv_prefill_cases": ["single_t17_with_state", "multiseq_t37_in_place_alias"],
     }
 
@@ -189,41 +156,22 @@ def check_ptxas_zero_spills(nvcc: str | None = None) -> dict[str, dict[str, int]
     """Compile router_top10.cu with ptxas -v and assert 0 B stack/spills for v2 kernels."""
     import os
     import shutil
-    import subprocess
     import tempfile
 
     nvcc_bin = nvcc or os.environ.get("NVCC") or shutil.which("nvcc")
     if nvcc_bin is None:
         return {}
     with tempfile.TemporaryDirectory() as tmp:
-        out_cubin = Path(tmp) / CUBIN_NAME
-        proc = subprocess.run(
-            [
-                nvcc_bin,
-                "-std=c++17",
-                "-O3",
-                "-arch=sm_80",
-                "-cubin",
-                "--ptxas-options=-v",
-                f"-I{SOURCE_FILE.parent}",
-                "-o",
-                str(out_cubin),
-                str(SOURCE_FILE),
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    stats = parse_ptxas_v(proc.stderr + "\n" + proc.stdout)
+        stats = pack.run_nvcc(pack.nvcc_command(
+            nvcc_bin, SOURCE_FILE, Path(tmp) / CUBIN_NAME,
+            "-cubin", "--ptxas-options=-v", f"-I{SOURCE_FILE.parent}", sm=80,
+        ))
     targets = (
         FUSED_ROUTER_ALIGN8_M8_V2_KERNEL,
         FUSED_ROUTER_ALIGN8_M64_V2_KERNEL,
         MOE_REDUCE_SHARED_GATE_V2_KERNEL,
         ALIGN_FAST3072_32_KERNEL,
         PLE_SHORT_CONV_PREFILL_KERNEL,
-        BF16_PP_PACK_KERNEL,
-        BF16_PP_UNPACK_KERNEL,
         "silu_and_mul_strided_bf16_v2",
         "moe_reduce_shared_gate_strided_bf16_v4",
         "ple_gate_cuda",
@@ -283,9 +231,7 @@ def check_w3b_kernels(driver, functions, stream, gen, bench: bool) -> dict[str, 
         return torch.randn(shape, dtype=torch.bfloat16, device=device, generator=gen)
 
     def launch(name, grid, args):
-        entry = functions[name]
-        spec, _ = entry
-        driver.launch(entry, grid, (spec["num_warps"] * 32, 1, 1), 0, args, stream)
+        driver.launch_manifest(functions[name], grid, args, stream)
 
     def compare(label, got, want, candidate, reference, max_ulp=0):
         if max_ulp:
@@ -422,13 +368,9 @@ def execute_device_checks(
     def run_router_cuda(tensor: torch.Tensor, stride: int, m: int) -> tuple[torch.Tensor, torch.Tensor]:
         ids = torch.empty((m, TOPK), dtype=torch.int32, device=device)
         weights = torch.empty((m, TOPK), dtype=torch.float32, device=device)
-        driver.launch(
-            functions["router_top10_cuda"],
-            ((m + 3) // 4, 1, 1),
-            (128, 1, 1),
-            0,
-            [tensor, ids, weights, stride, m],
-            stream,
+        driver.launch_manifest(
+            functions["router_top10_cuda"], ((m + 3) // 4, 1, 1),
+            [tensor, ids, weights, stride, m], stream,
         )
         torch.cuda.synchronize(device)
         return ids, weights
@@ -505,13 +447,9 @@ def execute_device_checks(
         for stride in (1280, FUSED_MLP_STRIDE, ODD_STRIDE):
             offset = 0 if stride == 1280 else 512
             src_silu = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
-            driver.launch(
-                functions["silu_and_mul_strided_bf16"],
-                (m, 5, 1),
-                (128, 1, 1),
-                0,
-                [src_silu.data_ptr() + offset * 2, out_silu, stride, m],
-                stream,
+            driver.launch_manifest(
+                functions["silu_and_mul_strided_bf16"], (m, 5, 1),
+                [src_silu.data_ptr() + offset * 2, out_silu, stride, m], stream,
             )
             gate = src_silu[:, offset : offset + 640].float()
             up = src_silu[:, offset + 640 : offset + 1280].float()
@@ -530,13 +468,9 @@ def execute_device_checks(
         for stride in (1, FUSED_MLP_STRIDE, ODD_STRIDE):
             offset = 0 if stride == 1 else 1792
             gate_buf = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
-            driver.launch(
-                functions["moe_reduce_shared_gate_strided_bf16"],
-                (m, 10, 1),
-                (128, 1, 1),
-                0,
-                [partial, shared, gate_buf.data_ptr() + offset * 2, out_red, stride, m],
-                stream,
+            driver.launch_manifest(
+                functions["moe_reduce_shared_gate_strided_bf16"], (m, 10, 1),
+                [partial, shared, gate_buf.data_ptr() + offset * 2, out_red, stride, m], stream,
             )
             ref_red = (
                 ref_acc + shared.float() * torch.sigmoid(gate_buf[:, offset : offset + 1].float())
@@ -549,14 +483,7 @@ def execute_device_checks(
         ba = torch.randn((m, 96), dtype=torch.bfloat16, device=device, generator=gen)
         a_out = torch.empty((m, 48), dtype=torch.bfloat16, device=device)
         b_out = torch.empty((m, 48), dtype=torch.bfloat16, device=device)
-        driver.launch(
-            functions["split_ba_bf16"],
-            ((m + 3) // 4, 1, 1),
-            (128, 1, 1),
-            0,
-            [ba, a_out, b_out, m],
-            stream,
-        )
+        driver.launch_manifest(functions["split_ba_bf16"], ((m + 3) // 4, 1, 1), [ba, a_out, b_out, m], stream)
         torch.cuda.synchronize(device)
         assert torch.equal(a_out, ba[:, 48:96]), f"split_ba a M={m}"
         assert torch.equal(b_out, ba[:, 0:48]), f"split_ba b M={m}"
@@ -564,14 +491,7 @@ def execute_device_checks(
         down = torch.randn((m, 336), dtype=torch.bfloat16, device=device, generator=gen)
         lowrank = torch.empty((m, 320), dtype=torch.bfloat16, device=device)
         injection = torch.empty((m, 4), dtype=torch.bfloat16, device=device)
-        driver.launch(
-            functions["split_hc_down_bf16"],
-            (m, 1, 1),
-            (128, 1, 1),
-            0,
-            [down, lowrank, injection, m],
-            stream,
-        )
+        driver.launch_manifest(functions["split_hc_down_bf16"], (m, 1, 1), [down, lowrank, injection, m], stream)
         torch.cuda.synchronize(device)
         assert torch.equal(lowrank, down[:, :320]), f"split_hc_down lowrank M={m}"
         assert torch.equal(injection, down[:, 320:324]), f"split_hc_down injection M={m}"
@@ -594,13 +514,9 @@ def execute_device_checks(
                 sorted_ids = torch.full((max_padded,), -777, dtype=torch.int32, device=device)
                 expert_ids = torch.full((max_blocks,), -777, dtype=torch.int32, device=device)
                 total_buf = torch.full((1,), -777, dtype=torch.int32, device=device)
-                driver.launch(
-                    functions["marlin_moe_align8_chunk256"],
-                    (1, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    [topk_ids, sorted_ids, expert_ids, total_buf, m, max_padded, max_blocks],
-                    stream,
+                driver.launch_manifest(
+                    functions["marlin_moe_align8_chunk256"], (1, 1, 1),
+                    [topk_ids, sorted_ids, expert_ids, total_buf, m, max_padded, max_blocks], stream,
                 )
                 torch.cuda.synchronize(device)
                 got_total = int(total_buf.item())
@@ -642,7 +558,6 @@ def execute_device_checks(
                         continue
                     align_fast_tested_ms.add(m)
                     ref_sorted, ref_experts, ref_total = reference_marlin_align_python(ids, block_size)
-                    spec, _ = functions[name]
                     for exact in (True, False):
                         max_padded = ref_total if exact else len(ids) + EXPERTS * (block_size - 1)
                         max_blocks = len(ref_experts) if exact else max_padded // block_size + 1
@@ -651,13 +566,9 @@ def execute_device_checks(
                         sorted_buf = torch.full((head + max_padded + 1,), guard, dtype=torch.int32, device=device)
                         expert_ids = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
                         total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
-                        driver.launch(
-                            functions[name],
-                            (1, 1, 1),
-                            (spec["num_warps"] * 32, 1, 1),
-                            spec["shared_memory_bytes"],
-                            [topk_ids, sorted_buf[head:], expert_ids, total_buf, m, max_padded, max_blocks],
-                            stream,
+                        driver.launch_manifest(
+                            functions[name], (1, 1, 1),
+                            [topk_ids, sorted_buf[head:], expert_ids, total_buf, m, max_padded, max_blocks], stream,
                         )
                         torch.cuda.synchronize(device)
                         case = f"{name} M={m} {pattern} exact_capacity={exact}"
@@ -747,6 +658,14 @@ def execute_device_checks(
             assert int(experts[max_blocks].item()) == guard, f"{case} expert trailing guard"
         return 2, max_diff
 
+    def check_strides(check, label, logits):
+        m = logits.shape[0]
+        check(label, logits, EXPERTS, m)
+        for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
+            strided = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
+            strided[:, :EXPERTS] = logits
+            check(label, strided, stride, m)
+
     def random_align_cases(check, sizes):
         for m in sizes:
             if m == 0:
@@ -754,20 +673,11 @@ def execute_device_checks(
                 check("empty", empty, EXPERTS, 0)
                 continue
             logits = torch.randn((m, EXPERTS), dtype=torch.bfloat16, device=device, generator=gen) * 3.0
-            check("random", logits, EXPERTS, m)
-            for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
-                strided = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
-                strided[:, :EXPERTS] = logits
-                check("random", strided, stride, m)
+            check_strides(check, "random", logits)
 
     def edge_align_cases(check):
-        for label, logits in (("ties", tie_logits), ("non_finite", non_finite)):
-            m = logits.shape[0]
-            check(label, logits, EXPERTS, m)
-            for stride in (FUSED_MLP_STRIDE, ODD_STRIDE):
-                strided = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
-                strided[:, :EXPERTS] = logits
-                check(label, strided, stride, m)
+        check_strides(check, "ties", tie_logits)
+        check_strides(check, "non_finite", non_finite)
 
     fused_cases = 0
     fused_present = FUSED_ROUTER_ALIGN8_KERNEL in functions
@@ -871,7 +781,6 @@ def execute_device_checks(
     reduce_v2_cases = 0
     reduce_v2_present = MOE_REDUCE_SHARED_GATE_V2_KERNEL in functions
     if reduce_v2_present:
-        reduce_v2_spec, _ = functions[MOE_REDUCE_SHARED_GATE_V2_KERNEL]
         for m in MOE_REDUCE_V2_TEST_MS:
             partial = torch.randn((m, TOPK, 2560), dtype=torch.bfloat16, device=device, generator=gen)
             shared = torch.randn((m, 2560), dtype=torch.bfloat16, device=device, generator=gen)
@@ -880,21 +789,13 @@ def execute_device_checks(
             for stride in (1, FUSED_MLP_STRIDE, ODD_STRIDE):
                 offset = 0 if stride == 1 else 1792
                 gate_buf = torch.randn((m, stride), dtype=torch.bfloat16, device=device, generator=gen)
-                driver.launch(
-                    functions["moe_reduce_shared_gate_strided_bf16"],
-                    (m, 10, 1),
-                    (128, 1, 1),
-                    0,
-                    [partial, shared, gate_buf.data_ptr() + offset * 2, out_v1, stride, m],
-                    stream,
+                driver.launch_manifest(
+                    functions["moe_reduce_shared_gate_strided_bf16"], (m, 10, 1),
+                    [partial, shared, gate_buf.data_ptr() + offset * 2, out_v1, stride, m], stream,
                 )
-                driver.launch(
-                    functions[MOE_REDUCE_SHARED_GATE_V2_KERNEL],
-                    (m, 10, 1),
-                    (reduce_v2_spec["num_warps"] * 32, 1, 1),
-                    reduce_v2_spec["shared_memory_bytes"],
-                    [partial, shared, gate_buf.data_ptr() + offset * 2, out_v2, stride, m],
-                    stream,
+                driver.launch_manifest(
+                    functions[MOE_REDUCE_SHARED_GATE_V2_KERNEL], (m, 10, 1),
+                    [partial, shared, gate_buf.data_ptr() + offset * 2, out_v2, stride, m], stream,
                 )
                 torch.cuda.synchronize(device)
                 assert torch.equal(out_v2, out_v1), (
@@ -964,7 +865,6 @@ def execute_device_checks(
     # 5. Wave V3: marlin_moe_align32_fast3072_e512_k10 single-pass parity up to M=3072.
     align32_3072_cases = 0
     if ALIGN_FAST3072_32_KERNEL in functions:
-        a3072_spec, _ = functions[ALIGN_FAST3072_32_KERNEL]
         for m in (0, 1, 5, 256, 2048, 2049, 3071, 3072):
             for pattern, ids in align_fast_inputs(m).items():
                 topk_ids = torch.tensor(ids, dtype=torch.int32, device=device)
@@ -974,13 +874,9 @@ def execute_device_checks(
                 sorted_buf = torch.full((max_padded + 1,), guard, dtype=torch.int32, device=device)
                 expert_ids = torch.full((max_blocks + 1,), guard, dtype=torch.int32, device=device)
                 total_buf = torch.full((1,), guard, dtype=torch.int32, device=device)
-                driver.launch(
-                    functions[ALIGN_FAST3072_32_KERNEL],
-                    (1, 1, 1),
-                    (a3072_spec["num_warps"] * 32, 1, 1),
-                    0,
-                    [topk_ids, sorted_buf, expert_ids, total_buf, m, max_padded, max_blocks],
-                    stream,
+                driver.launch_manifest(
+                    functions[ALIGN_FAST3072_32_KERNEL], (1, 1, 1),
+                    [topk_ids, sorted_buf, expert_ids, total_buf, m, max_padded, max_blocks], stream,
                 )
                 torch.cuda.synchronize(device)
                 assert total_buf.item() == ref_total, f"{ALIGN_FAST3072_32_KERNEL} M={m} {pattern} total mismatch"
@@ -991,7 +887,6 @@ def execute_device_checks(
     # 6. Wave V3: ple_short_conv_prefill_cuda parity vs exact BF16 reference (including alias).
     ple_conv_cases = 0
     if PLE_SHORT_CONV_PREFILL_KERNEL in functions:
-        ple_spec, _ = functions[PLE_SHORT_CONV_PREFILL_KERNEL]
         for seq_lens in ([17], [1, 9, 10, 17]):
             total_t = sum(seq_lens)
             batch_n = len(seq_lens)
@@ -1009,7 +904,7 @@ def execute_device_checks(
             res = torch.randn((total_t, 10240), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
             outer = torch.randn((total_t, 10240), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
 
-            # Exact reference matching kernels/layer0/ple.py:136-185
+            # Exact reference matching _short_conv in kernels/layer0/ple.py
             ref_out = torch.empty_like(outer)
             for t_i in range(total_t):
                 r_i = tok_req[t_i]
@@ -1027,104 +922,15 @@ def execute_device_checks(
                 ref_out[t_i] = (outer[t_i].float() + ple_out.float()).to(torch.bfloat16)
 
             got_out = outer.clone()
-            driver.launch(
-                functions[PLE_SHORT_CONV_PREFILL_KERNEL],
-                ((total_t + 7) // 8, 20, 1),
-                (ple_spec["num_warps"] * 32, 1, 1),
-                0,
-                [x_in, state, w, res, got_out, got_out, state_indices, token_request, query_starts, total_t],
-                stream,
+            driver.launch_manifest(
+                functions[PLE_SHORT_CONV_PREFILL_KERNEL], ((total_t + 7) // 8, 20, 1),
+                [x_in, state, w, res, got_out, got_out, state_indices, token_request, query_starts, total_t], stream,
             )
             torch.cuda.synchronize(device)
             diff_u16 = (got_out.view(torch.uint16).int() - ref_out.view(torch.uint16).int()).abs()
             max_ulp = int(diff_u16.max().item())
             assert max_ulp <= 1, f"{PLE_SHORT_CONV_PREFILL_KERNEL} seq_lens={seq_lens} max_ulp={max_ulp}"
             ple_conv_cases += 1
-
-    # 7. Wave V3 (Astra A13): Exhaustive 65,536-BF16-pattern round-trip parity + M=3072 ratio/speed.
-    bf16_pp_stats: dict[str, Any] = {}
-    if BF16_PP_PACK_KERNEL in functions and BF16_PP_UNPACK_KERNEL in functions:
-        pack_spec, _ = functions[BF16_PP_PACK_KERNEL]
-        unpack_spec, _ = functions[BF16_PP_UNPACK_KERNEL]
-
-        def run_pp_roundtrip(src_u16: torch.Tensor) -> tuple[torch.Tensor, int, int]:
-            n_elems = src_u16.numel()
-            assert n_elems % BF16_PP_BLOCK_ELEMS == 0
-            num_blocks = n_elems // BF16_PP_BLOCK_ELEMS
-            raw_bytes = num_blocks * 256
-            data_base = 16 + ((num_blocks * 4 + 7) & ~7)
-            max_packed = data_base + num_blocks * 264
-            packed_buf = torch.empty((max_packed,), dtype=torch.uint8, device=device)
-            meta = torch.tensor([data_base, num_blocks, raw_bytes, data_base], dtype=torch.int32, device=device)
-            packed_buf[:16].copy_(meta.view(torch.uint8))
-            driver.launch(
-                functions[BF16_PP_PACK_KERNEL],
-                ((num_blocks + 3) // 4, 1, 1),
-                (pack_spec["num_warps"] * 32, 1, 1),
-                0,
-                [src_u16, packed_buf, num_blocks, max_packed],
-                stream,
-            )
-            dst_u16 = torch.empty_like(src_u16)
-            driver.launch(
-                functions[BF16_PP_UNPACK_KERNEL],
-                ((num_blocks + 3) // 4, 1, 1),
-                (unpack_spec["num_warps"] * 32, 1, 1),
-                0,
-                [packed_buf, dst_u16, num_blocks],
-                stream,
-            )
-            torch.cuda.synchronize(device)
-            packed_bytes = int(packed_buf[:4].view(torch.int32).item())
-            return dst_u16, packed_bytes, raw_bytes
-
-        # 7a. Exhaustive all 65,536 BF16 bit patterns (0x0000..=0xFFFF) in sequential + shuffled order.
-        all_65536 = torch.arange(65536, dtype=torch.int32, device=device).to(torch.uint16)
-        rt_seq, packed_seq, raw_seq = run_pp_roundtrip(all_65536)
-        assert torch.equal(rt_seq, all_65536), "bf16_pp sequential 65536 pattern mismatch"
-        perm = torch.randperm(65536, device=device, generator=gen)
-        shuffled_65536 = all_65536.view(torch.int16)[perm].view(torch.uint16).contiguous()
-        rt_shuf, packed_shuf, raw_shuf = run_pp_roundtrip(shuffled_65536)
-        assert torch.equal(rt_shuf, shuffled_65536), "bf16_pp shuffled 65536 pattern mismatch"
-
-        # 7b. Realistic LLM BF16 hidden-state distribution (M=3072 x 10240).
-        llm_act = (torch.randn((3072, 10240), dtype=torch.bfloat16, device=device, generator=gen) * 0.5).view(torch.uint16)
-        rt_llm, packed_llm, raw_llm = run_pp_roundtrip(llm_act)
-        assert torch.equal(rt_llm, llm_act), "bf16_pp M=3072 LLM activation mismatch"
-        bf16_pp_stats = {
-            "exhaustive_65536_seq_exact": True,
-            "exhaustive_65536_shuf_exact": True,
-            "m3072_raw_bytes": raw_llm,
-            "m3072_packed_bytes": packed_llm,
-            "m3072_ratio": round(packed_llm / raw_llm, 4),
-        }
-        if bench:
-            num_blocks = llm_act.numel() // BF16_PP_BLOCK_ELEMS
-            data_base = 16 + ((num_blocks * 4 + 7) & ~7)
-            max_packed = data_base + num_blocks * 264
-            packed_buf = torch.empty((max_packed,), dtype=torch.uint8, device=device)
-            meta = torch.tensor([data_base, num_blocks, num_blocks * 256, data_base], dtype=torch.int32, device=device)
-            dst_u16 = torch.empty_like(llm_act)
-            warmup_p, iters_p = 10, 50
-            for _ in range(warmup_p):
-                packed_buf[:16].copy_(meta.view(torch.uint8))
-                driver.launch(functions[BF16_PP_PACK_KERNEL], ((num_blocks + 3) // 4, 1, 1), (128, 1, 1), 0, [llm_act, packed_buf, num_blocks, max_packed], stream)
-                driver.launch(functions[BF16_PP_UNPACK_KERNEL], ((num_blocks + 3) // 4, 1, 1), (128, 1, 1), 0, [packed_buf, dst_u16, num_blocks], stream)
-            torch.cuda.synchronize(device)
-            s_ev, e_ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            s_ev.record()
-            for _ in range(iters_p):
-                packed_buf[:16].copy_(meta.view(torch.uint8))
-                driver.launch(functions[BF16_PP_PACK_KERNEL], ((num_blocks + 3) // 4, 1, 1), (128, 1, 1), 0, [llm_act, packed_buf, num_blocks, max_packed], stream)
-            e_ev.record()
-            torch.cuda.synchronize(device)
-            bf16_pp_stats["m3072_pack_ms"] = round(s_ev.elapsed_time(e_ev) / iters_p, 3)
-            s_ev.record()
-            for _ in range(iters_p):
-                driver.launch(functions[BF16_PP_UNPACK_KERNEL], ((num_blocks + 3) // 4, 1, 1), (128, 1, 1), 0, [packed_buf, dst_u16, num_blocks], stream)
-            e_ev.record()
-            torch.cuda.synchronize(device)
-            bf16_pp_stats["m3072_unpack_ms"] = round(s_ev.elapsed_time(e_ev) / iters_p, 3)
 
     w3b_stats = {}
     if "ple_gate_cuda" in functions:
@@ -1142,7 +948,6 @@ def execute_device_checks(
         "align_fast_cases": align_fast_cases,
         "align32_fast3072_cases": align32_3072_cases,
         "ple_short_conv_prefill_cases": ple_conv_cases,
-        "bf16_pp_stats": bf16_pp_stats,
         "fused_router_align8_m_values": list(FUSED_ROUTER_ALIGN8_TEST_MS) if fused_present else [],
         "fused_router_align8_cases": fused_cases,
         "router_align_v2_m_values": list(ROUTER_ALIGN_V2_TEST_MS) if v2_present else [],

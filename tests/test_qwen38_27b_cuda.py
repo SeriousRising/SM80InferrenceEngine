@@ -44,9 +44,9 @@ class TestQwen3827bCudaBuilder(unittest.TestCase):
             payload["cubins"],
             ["qwen38_gemm_fp8_nvfp4.cubin", "qwen38_gdn_attn.cubin"],
         )
-        self.assertEqual(len(qwen38_27b_cuda.GEMM_KERNELS), 13)
-        self.assertEqual(len(qwen38_27b_cuda.GDN_ATTN_KERNELS), 18)
-        self.assertEqual(payload["total_kernels"], 31)
+        self.assertEqual(len(qwen38_27b_cuda.GEMM_KERNELS), 11)
+        self.assertEqual(len(qwen38_27b_cuda.GDN_ATTN_KERNELS), 17)
+        self.assertEqual(payload["total_kernels"], 28)
 
     def test_validate_sm_rejects_invalid(self) -> None:
         self.assertEqual(qwen38_27b_cuda._validate_sm(80), 80)
@@ -105,7 +105,7 @@ class TestQwen3827bCudaBuilder(unittest.TestCase):
             self.assertEqual(loaded, manifest)
             self.assertEqual(loaded["format"], qwen38_27b_cuda.MANIFEST_FORMAT)
             self.assertEqual(loaded["arch"], "sm_80")
-            self.assertEqual(loaded["total_kernels"], 31)
+            self.assertEqual(loaded["total_kernels"], 28)
             self.assertEqual(
                 loaded["cubins"][qwen38_27b_cuda.GEMM_CUBIN]["sha256"],
                 hashlib.sha256(b"FAKE_GEMM_CUBIN").hexdigest(),

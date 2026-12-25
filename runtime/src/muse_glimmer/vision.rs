@@ -12,13 +12,14 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use image::imageops::FilterType;
-use sha2::{Digest, Sha256};
 
 use crate::cuda::{Blas, Context, DeviceBuffer, KernelArg, LaunchConfig, Stream};
+use crate::engine_util::{persistent_grid_16, upload};
 
 use super::config::{
     MuseVisionConfig, MuseVisionLayerKind, ShardedSafetensors,
 };
+use super::engine::{Nvfp4Matrix, launch_nvfp4_dequant};
 use super::kernels::MuseKernels;
 
 #[inline]
@@ -124,24 +125,14 @@ pub fn muse_target_size(
 }
 
 /// Preprocesses packed RGB8 image `[H * W * 3]` into Muse Glimmer 1.5 BF16 patches
-/// `[grid_h * grid_w, patch_temporal * 3 * patch_size * patch_size]`.
+/// `[grid_h * grid_w, patch_temporal * 3 * patch_size * patch_size]`. `content_hash` is the SHA-256
+/// of the raw compressed PNG/JPEG bytes, which avoids hashing the expanded BF16 patches.
 pub fn preprocess_muse_rgb(
     rgb: &[u8],
     src_h: usize,
     src_w: usize,
     cfg: &MuseVisionConfig,
-) -> Result<PreprocessedMuseImage, String> {
-    preprocess_muse_rgb_with_hash(rgb, src_h, src_w, cfg, None)
-}
-
-/// Same as `preprocess_muse_rgb`, but accepts an optional precomputed 256-bit content hash
-/// (e.g. SHA-256 of the raw compressed PNG/JPEG bytes) to avoid hashing the expanded BF16 patches.
-pub fn preprocess_muse_rgb_with_hash(
-    rgb: &[u8],
-    src_h: usize,
-    src_w: usize,
-    cfg: &MuseVisionConfig,
-    precomputed_hash: Option<[u8; 32]>,
+    content_hash: [u8; 32],
 ) -> Result<PreprocessedMuseImage, String> {
     if rgb.len() != src_h * src_w * 3 {
         return Err(format!(
@@ -200,8 +191,6 @@ pub fn preprocess_muse_rgb_with_hash(
         }
     }
 
-    let content_hash = precomputed_hash
-        .unwrap_or_else(|| fast_hash_patches(grid_h, grid_w, num_tokens, &patches_bf16));
     Ok(PreprocessedMuseImage {
         patches_bf16: Arc::new(patches_bf16),
         grid_h,
@@ -209,38 +198,6 @@ pub fn preprocess_muse_rgb_with_hash(
         num_tokens,
         content_hash,
     })
-}
-
-/// Fast zero-allocation 256-bit digest over BF16 patches (~1 ms on 21 MB) when raw compressed
-/// image bytes aren't hashed directly by the HTTP frontend.
-pub fn fast_hash_patches(grid_h: usize, grid_w: usize, num_tokens: usize, patches: &[u16]) -> [u8; 32] {
-    let mut s0: u64 = 0x9e37_79b9_7f4a_7c15 ^ (grid_h as u64);
-    let mut s1: u64 = 0xbf58_476d_1ce4_e5b9 ^ (grid_w as u64);
-    let mut s2: u64 = 0x94d0_49bb_1331_11eb ^ (num_tokens as u64);
-    let mut s3: u64 = 0xd6e8_feb8_6659_fd93 ^ (patches.len() as u64);
-    let mut chunks = patches.chunks_exact(16);
-    for ch in &mut chunks {
-        let w0 = (ch[0] as u64) | ((ch[1] as u64) << 16) | ((ch[2] as u64) << 32) | ((ch[3] as u64) << 48);
-        let w1 = (ch[4] as u64) | ((ch[5] as u64) << 16) | ((ch[6] as u64) << 32) | ((ch[7] as u64) << 48);
-        let w2 = (ch[8] as u64) | ((ch[9] as u64) << 16) | ((ch[10] as u64) << 32) | ((ch[11] as u64) << 48);
-        let w3 = (ch[12] as u64) | ((ch[13] as u64) << 16) | ((ch[14] as u64) << 32) | ((ch[15] as u64) << 48);
-        s0 = (s0 ^ w0).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
-        s1 = (s1 ^ w1).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31);
-        s2 = (s2 ^ w2).wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(29);
-        s3 = (s3 ^ w3).wrapping_mul(0xd6e8_feb8_6659_fd93).rotate_left(33);
-    }
-    for &w in chunks.remainder() {
-        s0 = (s0 ^ (w as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(19);
-    }
-    let mut h = Sha256::new();
-    h.update(s0.to_le_bytes());
-    h.update(s1.to_le_bytes());
-    h.update(s2.to_le_bytes());
-    h.update(s3.to_le_bytes());
-    let dig = h.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&dig);
-    out
 }
 
 /// Builds `32×32` patch window permutation (`window_order`, `inverse_order`, `cu_window_seqlens`, `max_win_len`).
@@ -320,42 +277,20 @@ pub fn build_vit_rope_2d(
     (cos_tbl, sin_tbl)
 }
 
-struct Mxfp8Linear<'ctx> {
-    weight: DeviceBuffer<'ctx, u8>,
-    scale_inv: DeviceBuffer<'ctx, u8>,
-    bias: DeviceBuffer<'ctx, u16>,
-    out_dim: usize,
-    in_dim: usize,
-}
-
-struct Nvfp4BiasedLinear<'ctx> {
-    weight: DeviceBuffer<'ctx, u8>,
-    scale: DeviceBuffer<'ctx, u8>,
-    global_scale: f32,
-    bias: DeviceBuffer<'ctx, u16>,
-    out_dim: usize,
-    in_dim: usize,
-}
-
-enum VitLinear<'ctx> {
-    CachedBf16 {
-        weight: DeviceBuffer<'ctx, u16>,
-        bias: DeviceBuffer<'ctx, u16>,
-        out_dim: usize,
-        in_dim: usize,
+enum VitWeight<'ctx> {
+    Bf16(DeviceBuffer<'ctx, u16>),
+    Mxfp8 {
+        weight: DeviceBuffer<'ctx, u8>,
+        scale_inv: DeviceBuffer<'ctx, u8>,
     },
-    Mxfp8(Mxfp8Linear<'ctx>),
-    Nvfp4(Nvfp4BiasedLinear<'ctx>),
+    Nvfp4(Nvfp4Matrix<'ctx>),
 }
 
-impl<'ctx> VitLinear<'ctx> {
-    fn bias(&self) -> &DeviceBuffer<'ctx, u16> {
-        match self {
-            Self::CachedBf16 { bias, .. } => bias,
-            Self::Mxfp8(m) => &m.bias,
-            Self::Nvfp4(n) => &n.bias,
-        }
-    }
+struct VitLinear<'ctx> {
+    weight: VitWeight<'ctx>,
+    bias: DeviceBuffer<'ctx, u16>,
+    out_dim: usize,
+    in_dim: usize,
 }
 
 struct VitLayer<'ctx> {
@@ -403,7 +338,6 @@ pub struct MuseVisionEncoder<'ctx> {
     pub text_hidden_size: usize,
     pub text_rms_norm_eps: f32,
     sm_count: u32,
-    pub bf16_cached: bool,
     patch_embedding: DeviceBuffer<'ctx, u16>,
     pos_emb_table: DeviceBuffer<'ctx, u16>,
     ln_pre_w: DeviceBuffer<'ctx, u16>,
@@ -420,42 +354,6 @@ pub struct MuseVisionEncoder<'ctx> {
     embed_cache: RefCell<Vec<([u8; 32], usize, DeviceBuffer<'ctx, u16>)>>,
 }
 
-fn load_bf16<'ctx>(
-    ctx: &'ctx Context,
-    stream: &Stream<'ctx>,
-    reader: &ShardedSafetensors,
-    name: &str,
-) -> Result<DeviceBuffer<'ctx, u16>, String> {
-    let (_, words) = reader.read_bf16_u16(name)?;
-    let buf = ctx
-        .allocate::<u16>(words.len())
-        .map_err(|e| format!("alloc {name}: {e}"))?;
-    stream
-        .copy_from_host_slice_at_async(&words, &buf, 0)
-        .map_err(|e| format!("upload {name}: {e}"))?;
-    Ok(buf)
-}
-
-fn load_u8<'ctx>(
-    ctx: &'ctx Context,
-    stream: &Stream<'ctx>,
-    reader: &ShardedSafetensors,
-    name: &str,
-) -> Result<DeviceBuffer<'ctx, u8>, String> {
-    let (_, raw) = reader.read_u8_or_fp8(name)?;
-    let buf = ctx
-        .allocate::<u8>(raw.len())
-        .map_err(|e| format!("alloc {name}: {e}"))?;
-    stream
-        .copy_from_host_slice_at_async(&raw, &buf, 0)
-        .map_err(|e| format!("upload {name}: {e}"))?;
-    Ok(buf)
-}
-
-fn load_f32_scalar(reader: &ShardedSafetensors, name: &str) -> Result<f32, String> {
-    reader.read_f32_scalar(name)
-}
-
 fn load_concat_mxfp8<'ctx>(
     ctx: &'ctx Context,
     stream: &Stream<'ctx>,
@@ -463,7 +361,7 @@ fn load_concat_mxfp8<'ctx>(
     bases: &[String],
     out_dim_each: usize,
     in_dim: usize,
-) -> Result<Mxfp8Linear<'ctx>, String> {
+) -> Result<VitLinear<'ctx>, String> {
     let total_out = out_dim_each * bases.len();
     let mut w_all = Vec::with_capacity(total_out * in_dim);
     let mut s_all = Vec::with_capacity(total_out * (in_dim / 32));
@@ -482,17 +380,42 @@ fn load_concat_mxfp8<'ctx>(
     stream.copy_from_host_slice_at_async(&w_all, &weight, 0).map_err(|e| e.to_string())?;
     stream.copy_from_host_slice_at_async(&s_all, &scale_inv, 0).map_err(|e| e.to_string())?;
     stream.copy_from_host_slice_at_async(&b_all, &bias, 0).map_err(|e| e.to_string())?;
-    Ok(Mxfp8Linear {
-        weight,
-        scale_inv,
+    Ok(VitLinear {
+        weight: VitWeight::Mxfp8 { weight, scale_inv },
         bias,
         out_dim: total_out,
         in_dim,
     })
 }
 
-fn hash_preprocessed_image(img: &PreprocessedMuseImage) -> [u8; 32] {
-    img.content_hash
+/// Expands MXFP8 or NVFP4 weights to BF16.
+fn launch_dequant<'ctx>(
+    stream: &Stream<'ctx>,
+    k: &MuseKernels<'ctx>,
+    lin: &VitLinear<'ctx>,
+    dst: &DeviceBuffer<'ctx, u16>,
+    sm_count: u32,
+) -> Result<(), String> {
+    match &lin.weight {
+        VitWeight::Bf16(_) => Ok(()),
+        VitWeight::Nvfp4(mat) => launch_nvfp4_dequant(stream, k, mat, dst, sm_count),
+        VitWeight::Mxfp8 { weight, scale_inv } => {
+            let g8 = (lin.out_dim * lin.in_dim) / 8;
+            stream
+                .launch(
+                    &k.mxfp8_dequant_bf16_2d,
+                    LaunchConfig::one_dimensional(persistent_grid_16(g8.div_ceil(256), sm_count), 256),
+                    &[
+                        weight.as_arg(),
+                        scale_inv.as_arg(),
+                        dst.as_arg(),
+                        KernelArg::from(lin.out_dim as i32),
+                        KernelArg::from(lin.in_dim as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 impl<'ctx> MuseVisionEncoder<'ctx> {
@@ -516,40 +439,26 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
             _ => total_b >= 60usize * 1024 * 1024 * 1024 && free_b >= 12usize * 1024 * 1024 * 1024,
         };
 
-        let patch_embedding = load_bf16(
-            ctx,
-            stream,
-            reader,
-            "model.vision_tower.patch_embedder.patch_embedding.weight",
-        )?;
-        let pos_emb_table = load_bf16(
-            ctx,
-            stream,
-            reader,
-            "model.vision_tower.patch_embedder.position_embedding_table.weight",
-        )?;
-        let ln_pre_w = load_bf16(ctx, stream, reader, "model.vision_tower.ln_pre.weight")?;
-        let ln_pre_b = load_bf16(ctx, stream, reader, "model.vision_tower.ln_pre.bias")?;
-        let ln_post_w = load_bf16(ctx, stream, reader, "model.vision_tower.ln_post.weight")?;
-        let ln_post_b = load_bf16(ctx, stream, reader, "model.vision_tower.ln_post.bias")?;
-        let adapter_fc1 = load_bf16(ctx, stream, reader, "model.vision_adapter.fc1.weight")?;
-        let adapter_fc2 = load_bf16(ctx, stream, reader, "model.vision_adapter.fc2.weight")?;
-        let vision_proj = load_bf16(ctx, stream, reader, "model.vision_projection.weight")?;
+        let load_bf16 = |name: &str| upload(ctx, stream, &reader.read_bf16_u16(name)?.1, name);
+        let load_u8 = |name: &str| upload(ctx, stream, &reader.read_u8_or_fp8(name)?.1, name);
 
-        let max_grid16 = sm_count.saturating_mul(16).max(1);
+        let patch_embedding = load_bf16("model.vision_tower.patch_embedder.patch_embedding.weight")?;
+        let pos_emb_table =
+            load_bf16("model.vision_tower.patch_embedder.position_embedding_table.weight")?;
+        let ln_pre_w = load_bf16("model.vision_tower.ln_pre.weight")?;
+        let ln_pre_b = load_bf16("model.vision_tower.ln_pre.bias")?;
+        let ln_post_w = load_bf16("model.vision_tower.ln_post.weight")?;
+        let ln_post_b = load_bf16("model.vision_tower.ln_post.bias")?;
+        let adapter_fc1 = load_bf16("model.vision_adapter.fc1.weight")?;
+        let adapter_fc2 = load_bf16("model.vision_adapter.fc2.weight")?;
+        let vision_proj = load_bf16("model.vision_projection.weight")?;
+
         // Keep temporary quantized buffers alive across asynchronous dequant launches and sync in
         // batches of 8 layers instead of syncing after every single matrix (~190 fewer sync stalls).
-        let mut pending_mxfp8: Vec<Mxfp8Linear<'ctx>> = Vec::new();
-        let mut pending_nvfp4: Vec<Nvfp4BiasedLinear<'ctx>> = Vec::new();
-
-        let finalize_mxfp8 =
-            |lin: Mxfp8Linear<'ctx>,
-             pending: &mut Vec<Mxfp8Linear<'ctx>>|
-             -> Result<VitLinear<'ctx>, String> {
-                if !bf16_cached {
-                    return Ok(VitLinear::Mxfp8(lin));
-                }
-                let out_w = ctx
+        let mut pending: Vec<VitWeight<'ctx>> = Vec::new();
+        let finalize = |mut lin: VitLinear<'ctx>, pending: &mut Vec<VitWeight<'ctx>>| -> Result<VitLinear<'ctx>, String> {
+            if bf16_cached {
+                let bf16 = ctx
                     .allocate::<u16>(lin.out_dim * lin.in_dim)
                     .map_err(|e| {
                         format!(
@@ -557,104 +466,22 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
                             lin.out_dim, lin.in_dim
                         )
                     })?;
-                let g8 = (lin.out_dim * lin.in_dim) / 8;
-                let grid = (g8.div_ceil(256) as u32).min(max_grid16).max(1);
-                stream
-                    .launch(
-                        &k.mxfp8_dequant_bf16_2d,
-                        LaunchConfig::one_dimensional(grid, 256),
-                        &[
-                            lin.weight.as_arg(),
-                            lin.scale_inv.as_arg(),
-                            out_w.as_arg(),
-                            KernelArg::from(lin.out_dim as i32),
-                            KernelArg::from(lin.in_dim as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                let bias = lin.bias;
-                let out_dim = lin.out_dim;
-                let in_dim = lin.in_dim;
-                let dummy_bias = ctx.allocate::<u16>(1).map_err(|e| e.to_string())?;
-                pending.push(Mxfp8Linear {
-                    weight: lin.weight,
-                    scale_inv: lin.scale_inv,
-                    bias: dummy_bias,
-                    out_dim,
-                    in_dim,
-                });
-                Ok(VitLinear::CachedBf16 {
-                    weight: out_w,
-                    bias,
-                    out_dim,
-                    in_dim,
-                })
-            };
-
-        let finalize_nvfp4 =
-            |lin: Nvfp4BiasedLinear<'ctx>,
-             pending: &mut Vec<Nvfp4BiasedLinear<'ctx>>|
-             -> Result<VitLinear<'ctx>, String> {
-                if !bf16_cached {
-                    return Ok(VitLinear::Nvfp4(lin));
-                }
-                let out_w = ctx
-                    .allocate::<u16>(lin.out_dim * lin.in_dim)
-                    .map_err(|e| {
-                        format!(
-                            "alloc vit bf16 cache [{}, {}]: {e}",
-                            lin.out_dim, lin.in_dim
-                        )
-                    })?;
-                let g8 = (lin.out_dim * lin.in_dim) / 8;
-                let grid = (g8.div_ceil(256) as u32).min(max_grid16).max(1);
-                stream
-                    .launch(
-                        &k.nvfp4_dequant_bf16_2d,
-                        LaunchConfig::one_dimensional(grid, 256),
-                        &[
-                            lin.weight.as_arg(),
-                            lin.scale.as_arg(),
-                            KernelArg::from(lin.global_scale),
-                            out_w.as_arg(),
-                            KernelArg::from(lin.out_dim as i32),
-                            KernelArg::from(lin.in_dim as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                let bias = lin.bias;
-                let out_dim = lin.out_dim;
-                let in_dim = lin.in_dim;
-                let dummy_bias = ctx.allocate::<u16>(1).map_err(|e| e.to_string())?;
-                pending.push(Nvfp4BiasedLinear {
-                    weight: lin.weight,
-                    scale: lin.scale,
-                    global_scale: lin.global_scale,
-                    bias: dummy_bias,
-                    out_dim,
-                    in_dim,
-                });
-                Ok(VitLinear::CachedBf16 {
-                    weight: out_w,
-                    bias,
-                    out_dim,
-                    in_dim,
-                })
-            };
-
-        let load_mxfp8 = |base: &str,
-                          out_dim: usize,
-                          in_dim: usize,
-                          pending: &mut Vec<Mxfp8Linear<'ctx>>|
-         -> Result<VitLinear<'ctx>, String> {
-            let lin = Mxfp8Linear {
-                weight: load_u8(ctx, stream, reader, &format!("{base}.weight"))?,
-                scale_inv: load_u8(ctx, stream, reader, &format!("{base}.weight_scale_inv"))?,
-                bias: load_bf16(ctx, stream, reader, &format!("{base}.bias"))?,
+                launch_dequant(stream, k, &lin, &bf16, sm_count)?;
+                pending.push(std::mem::replace(&mut lin.weight, VitWeight::Bf16(bf16)));
+            }
+            Ok(lin)
+        };
+        let load_mxfp8 = |base: &str, out_dim: usize, in_dim: usize, pending: &mut Vec<VitWeight<'ctx>>| {
+            let lin = VitLinear {
+                weight: VitWeight::Mxfp8 {
+                    weight: load_u8(&format!("{base}.weight"))?,
+                    scale_inv: load_u8(&format!("{base}.weight_scale_inv"))?,
+                },
+                bias: load_bf16(&format!("{base}.bias"))?,
                 out_dim,
                 in_dim,
             };
-            finalize_mxfp8(lin, pending)
+            finalize(lin, pending)
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -677,39 +504,41 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
                 d,
                 d,
             )?;
-            let qkv_proj = finalize_mxfp8(qkv_raw, &mut pending_mxfp8)?;
-            let fc1_raw = Nvfp4BiasedLinear {
-                weight: load_u8(ctx, stream, reader, &format!("{p}.mlp.fc1.weight"))?,
-                scale: load_u8(ctx, stream, reader, &format!("{p}.mlp.fc1.weight_scale"))?,
-                global_scale: load_f32_scalar(reader, &format!("{p}.mlp.fc1.weight_scale_2"))?,
-                bias: load_bf16(ctx, stream, reader, &format!("{p}.mlp.fc1.bias"))?,
+            let qkv_proj = finalize(qkv_raw, &mut pending)?;
+            let fc1_raw = VitLinear {
+                weight: VitWeight::Nvfp4(Nvfp4Matrix {
+                    weight: load_u8(&format!("{p}.mlp.fc1.weight"))?,
+                    scale: load_u8(&format!("{p}.mlp.fc1.weight_scale"))?,
+                    global_scale: reader.read_f32_scalar(&format!("{p}.mlp.fc1.weight_scale_2"))?,
+                    out_dim: inter,
+                    in_dim: d,
+                }),
+                bias: load_bf16(&format!("{p}.mlp.fc1.bias"))?,
                 out_dim: inter,
                 in_dim: d,
             };
-            let proj = load_mxfp8(&format!("{p}.attn.proj"), d, d, &mut pending_mxfp8)?;
-            let mlp_fc1 = finalize_nvfp4(fc1_raw, &mut pending_nvfp4)?;
-            let mlp_fc2 = load_mxfp8(&format!("{p}.mlp.fc2"), d, inter, &mut pending_mxfp8)?;
+            let proj = load_mxfp8(&format!("{p}.attn.proj"), d, d, &mut pending)?;
+            let mlp_fc1 = finalize(fc1_raw, &mut pending)?;
+            let mlp_fc2 = load_mxfp8(&format!("{p}.mlp.fc2"), d, inter, &mut pending)?;
             layers.push(VitLayer {
                 kind,
-                norm1_w: load_bf16(ctx, stream, reader, &format!("{p}.norm1.weight"))?,
-                norm1_b: load_bf16(ctx, stream, reader, &format!("{p}.norm1.bias"))?,
+                norm1_w: load_bf16(&format!("{p}.norm1.weight"))?,
+                norm1_b: load_bf16(&format!("{p}.norm1.bias"))?,
                 qkv_proj,
                 proj,
-                norm2_w: load_bf16(ctx, stream, reader, &format!("{p}.norm2.weight"))?,
-                norm2_b: load_bf16(ctx, stream, reader, &format!("{p}.norm2.bias"))?,
+                norm2_w: load_bf16(&format!("{p}.norm2.weight"))?,
+                norm2_b: load_bf16(&format!("{p}.norm2.bias"))?,
                 mlp_fc1,
                 mlp_fc2,
             });
             if bf16_cached && (i + 1) % 8 == 0 {
                 stream.synchronize().map_err(|e| e.to_string())?;
-                pending_mxfp8.clear();
-                pending_nvfp4.clear();
+                pending.clear();
             }
         }
-        if !pending_mxfp8.is_empty() || !pending_nvfp4.is_empty() {
+        if !pending.is_empty() {
             stream.synchronize().map_err(|e| e.to_string())?;
-            pending_mxfp8.clear();
-            pending_nvfp4.clear();
+            pending.clear();
         }
 
         let dequant_buf = if bf16_cached {
@@ -727,7 +556,6 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
             text_hidden_size,
             text_rms_norm_eps,
             sm_count,
-            bf16_cached,
             patch_embedding,
             pos_emb_table,
             ln_pre_w,
@@ -756,91 +584,28 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
         y: &DeviceBuffer<'ctx, u16>,
         n_tokens: usize,
     ) -> Result<(), String> {
-        let max_grid16 = self.sm_count.saturating_mul(16).max(1);
-        match lin {
-            VitLinear::CachedBf16 {
-                weight,
-                out_dim,
-                in_dim,
-                ..
-            } => blas
-                .gemm_bf16(
-                    stream,
-                    blas_ws,
-                    x,
-                    weight,
-                    y,
-                    n_tokens as u32,
-                    *out_dim as u32,
-                    *in_dim as u32,
-                )
-                .map_err(|e| e.to_string()),
-            VitLinear::Mxfp8(m) => {
+        let weight = match &lin.weight {
+            VitWeight::Bf16(w) => w,
+            _ => {
                 let dq = self
                     .dequant_buf
                     .as_ref()
                     .ok_or_else(|| "missing vit dequant_buf".to_owned())?;
-                let g8 = (m.out_dim * m.in_dim) / 8;
-                let grid = (g8.div_ceil(256) as u32).min(max_grid16).max(1);
-                stream
-                    .launch(
-                        &k.mxfp8_dequant_bf16_2d,
-                        LaunchConfig::one_dimensional(grid, 256),
-                        &[
-                            m.weight.as_arg(),
-                            m.scale_inv.as_arg(),
-                            dq.as_arg(),
-                            KernelArg::from(m.out_dim as i32),
-                            KernelArg::from(m.in_dim as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                blas.gemm_bf16(
-                    stream,
-                    blas_ws,
-                    x,
-                    dq,
-                    y,
-                    n_tokens as u32,
-                    m.out_dim as u32,
-                    m.in_dim as u32,
-                )
-                .map_err(|e| e.to_string())
+                launch_dequant(stream, k, lin, dq, self.sm_count)?;
+                dq
             }
-            VitLinear::Nvfp4(n) => {
-                let dq = self
-                    .dequant_buf
-                    .as_ref()
-                    .ok_or_else(|| "missing vit dequant_buf".to_owned())?;
-                let g8 = (n.out_dim * n.in_dim) / 8;
-                let grid = (g8.div_ceil(256) as u32).min(max_grid16).max(1);
-                stream
-                    .launch(
-                        &k.nvfp4_dequant_bf16_2d,
-                        LaunchConfig::one_dimensional(grid, 256),
-                        &[
-                            n.weight.as_arg(),
-                            n.scale.as_arg(),
-                            KernelArg::from(n.global_scale),
-                            dq.as_arg(),
-                            KernelArg::from(n.out_dim as i32),
-                            KernelArg::from(n.in_dim as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                blas.gemm_bf16(
-                    stream,
-                    blas_ws,
-                    x,
-                    dq,
-                    y,
-                    n_tokens as u32,
-                    n.out_dim as u32,
-                    n.in_dim as u32,
-                )
-                .map_err(|e| e.to_string())
-            }
-        }
+        };
+        blas.gemm_bf16(
+            stream,
+            blas_ws,
+            x,
+            weight,
+            y,
+            n_tokens as u32,
+            lin.out_dim as u32,
+            lin.in_dim as u32,
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn ensure_scratch(
@@ -917,7 +682,7 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
         blas_ws: &DeviceBuffer<'ctx, u8>,
         img: &PreprocessedMuseImage,
     ) -> Result<DeviceBuffer<'ctx, u16>, String> {
-        let key = hash_preprocessed_image(img);
+        let key = img.content_hash;
         let elems = img.num_tokens * self.text_hidden_size;
         {
             let mut cache = self.embed_cache.borrow_mut();
@@ -969,18 +734,75 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
         stream.copy_from_host_slice_at_async(&cos_tbl, &sc.d_cos, 0).map_err(|e| e.to_string())?;
         stream.copy_from_host_slice_at_async(&sin_tbl, &sc.d_sin, 0).map_err(|e| e.to_string())?;
 
+        let gemm = |x: &DeviceBuffer<'ctx, u16>,
+                    w: &DeviceBuffer<'ctx, u16>,
+                    y: &DeviceBuffer<'ctx, u16>,
+                    rows: usize,
+                    out_dim: usize,
+                    in_dim: usize| {
+            blas.gemm_bf16(stream, blas_ws, x, w, y, rows as u32, out_dim as u32, in_dim as u32)
+                .map_err(|e| e.to_string())
+        };
+        let layernorm = |x: &DeviceBuffer<'ctx, u16>,
+                         w: &DeviceBuffer<'ctx, u16>,
+                         b: &DeviceBuffer<'ctx, u16>| {
+            stream
+                .launch(
+                    &k.vit_layernorm_bf16,
+                    LaunchConfig::one_dimensional(n_patches as u32, 256),
+                    &[
+                        x.as_arg(),
+                        w.as_arg(),
+                        b.as_arg(),
+                        sc.d_norm.as_arg(),
+                        KernelArg::from(n_patches as i32),
+                        KernelArg::from(d as i32),
+                        KernelArg::from(self.cfg.layer_norm_eps),
+                    ],
+                )
+                .map_err(|e| e.to_string())
+        };
+        let bias_res_layernorm = |bias: &DeviceBuffer<'ctx, u16>,
+                                  w: &DeviceBuffer<'ctx, u16>,
+                                  b: &DeviceBuffer<'ctx, u16>| {
+            stream
+                .launch(
+                    &k.vit_bias_res_layernorm_bf16,
+                    LaunchConfig::one_dimensional(n_patches as u32, 256),
+                    &[
+                        sc.d_qkv.as_arg(),
+                        bias.as_arg(),
+                        sc.d_h.as_arg(),
+                        w.as_arg(),
+                        b.as_arg(),
+                        sc.d_norm.as_arg(),
+                        KernelArg::from(n_patches as i32),
+                        KernelArg::from(d as i32),
+                        KernelArg::from(self.cfg.layer_norm_eps),
+                    ],
+                )
+                .map_err(|e| e.to_string())
+        };
+        let permute = |src: &DeviceBuffer<'ctx, u16>,
+                       order: &DeviceBuffer<'ctx, i32>,
+                       dst: &DeviceBuffer<'ctx, u16>| {
+            stream
+                .launch(
+                    &k.vit_permute_gather,
+                    LaunchConfig::one_dimensional(n_patches as u32, 256),
+                    &[
+                        src.as_arg(),
+                        order.as_arg(),
+                        dst.as_arg(),
+                        KernelArg::from(n_patches as i32),
+                        KernelArg::from(d as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string())
+        };
+
         // 1. Patch embedding linear `[N, 1176] @ [1536, 1176]^T -> [N, 1536]`
-        blas.gemm_bf16(
-            stream,
-            blas_ws,
-            &sc.d_patches,
-            &self.patch_embedding,
-            &sc.d_h0,
-            n_patches as u32,
-            d as u32,
-            patch_dim as u32,
-        )
-        .map_err(|e| e.to_string())?;
+        gemm(&sc.d_patches, &self.patch_embedding, &sc.d_h0, n_patches, d, patch_dim)?;
 
         // 2. Add zero-padded bilinear position embedding (`use_ij_pos_encoding=true`)
         stream
@@ -1000,61 +822,19 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
             .map_err(|e| e.to_string())?;
 
         // 3. `ln_pre`
-        stream
-            .launch(
-                &k.vit_layernorm_bf16,
-                LaunchConfig::one_dimensional(n_patches as u32, 256),
-                &[
-                    sc.d_h0.as_arg(),
-                    self.ln_pre_w.as_arg(),
-                    self.ln_pre_b.as_arg(),
-                    sc.d_norm.as_arg(),
-                    KernelArg::from(n_patches as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.layer_norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        layernorm(&sc.d_h0, &self.ln_pre_w, &self.ln_pre_b)?;
 
         // 4. Permute once into 32x32 window order
-        stream
-            .launch(
-                &k.vit_permute_gather,
-                LaunchConfig::one_dimensional(n_patches as u32, 256),
-                &[
-                    sc.d_norm.as_arg(),
-                    sc.d_win_order.as_arg(),
-                    sc.d_h.as_arg(),
-                    KernelArg::from(n_patches as i32),
-                    KernelArg::from(d as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        permute(&sc.d_norm, &sc.d_win_order, &sc.d_h)?;
 
-        let max_grid16 = self.sm_count.saturating_mul(16).max(1);
-        let grid_nd = ((n_patches * d).div_ceil(256) as u32).min(max_grid16).max(1);
-        let grid_ni = ((n_patches * inter).div_ceil(256) as u32).min(max_grid16).max(1);
+        let grid_nd = persistent_grid_16((n_patches * d).div_ceil(256), self.sm_count);
+        let grid_ni = persistent_grid_16((n_patches * inter).div_ceil(256), self.sm_count);
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
         let num_wins = (cu_win.len() - 1) as i32;
 
         // 5. 50 ViT-G/14 layers (Layer 0 norm1 runs once; subsequent norm2 & next-layer norm1 are fused!)
-        stream
-            .launch(
-                &k.vit_layernorm_bf16,
-                LaunchConfig::one_dimensional(n_patches as u32, 256),
-                &[
-                    sc.d_h.as_arg(),
-                    self.layers[0].norm1_w.as_arg(),
-                    self.layers[0].norm1_b.as_arg(),
-                    sc.d_norm.as_arg(),
-                    KernelArg::from(n_patches as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.layer_norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        layernorm(&sc.d_h, &self.layers[0].norm1_w, &self.layers[0].norm1_b)?;
 
-        let gelu_blocks_y = (inter / 8).div_ceil(256) as u32;
         for (li, layer) in self.layers.iter().enumerate() {
             // Fused QKV GEMM (`[N, 4608]`) + fused QKV split/bias/2D NEOX RoPE!
             self.run_linear(stream, k, blas, blas_ws, &sc.d_norm, &layer.qkv_proj, &sc.d_qkv, n_patches)?;
@@ -1064,7 +844,7 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
                     LaunchConfig::new([n_patches as u32, n_heads as u32, 1], [64, 1, 1], 0),
                     &[
                         sc.d_qkv.as_arg(),
-                        layer.qkv_proj.bias().as_arg(),
+                        layer.qkv_proj.bias.as_arg(),
                         sc.d_cos.as_arg(),
                         sc.d_sin.as_arg(),
                         sc.d_q.as_arg(),
@@ -1108,75 +888,34 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
 
             // Output proj + FUSED bias + residual add + norm2!
             self.run_linear(stream, k, blas, blas_ws, &sc.d_attn, &layer.proj, &sc.d_qkv, n_patches)?;
-            stream
-                .launch(
-                    &k.vit_bias_res_layernorm_bf16,
-                    LaunchConfig::one_dimensional(n_patches as u32, 256),
-                    &[
-                        sc.d_qkv.as_arg(),
-                        layer.proj.bias().as_arg(),
-                        sc.d_h.as_arg(),
-                        layer.norm2_w.as_arg(),
-                        layer.norm2_b.as_arg(),
-                        sc.d_norm.as_arg(),
-                        KernelArg::from(n_patches as i32),
-                        KernelArg::from(d as i32),
-                        KernelArg::from(self.cfg.layer_norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+            bias_res_layernorm(&layer.proj.bias, &layer.norm2_w, &layer.norm2_b)?;
 
             // MLP fc1 + vectorized exact GELU (zero 64-bit modulo!)
             self.run_linear(stream, k, blas, blas_ws, &sc.d_norm, &layer.mlp_fc1, &sc.d_mlp, n_patches)?;
-            if inter.is_multiple_of(8) {
-                stream
-                    .launch(
-                        &k.vit_bias_gelu_exact_vec,
-                        LaunchConfig::new([n_patches as u32, gelu_blocks_y, 1], [256, 1, 1], 0),
-                        &[
-                            sc.d_mlp.as_arg(),
-                            layer.mlp_fc1.bias().as_arg(),
-                            KernelArg::from(n_patches as i32),
-                            KernelArg::from(inter as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+            let (gelu_fn, gelu_launch) = if inter.is_multiple_of(8) {
+                let blocks_y = (inter / 8).div_ceil(256) as u32;
+                (&k.vit_bias_gelu_exact_vec, LaunchConfig::new([n_patches as u32, blocks_y, 1], [256, 1, 1], 0))
             } else {
-                stream
-                    .launch(
-                        &k.vit_bias_gelu_exact,
-                        LaunchConfig::one_dimensional(grid_ni, 256),
-                        &[
-                            sc.d_mlp.as_arg(),
-                            layer.mlp_fc1.bias().as_arg(),
-                            KernelArg::from(n_patches as i32),
-                            KernelArg::from(inter as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
+                (&k.vit_bias_gelu_exact, LaunchConfig::one_dimensional(grid_ni, 256))
+            };
+            stream
+                .launch(
+                    gelu_fn,
+                    gelu_launch,
+                    &[
+                        sc.d_mlp.as_arg(),
+                        layer.mlp_fc1.bias.as_arg(),
+                        KernelArg::from(n_patches as i32),
+                        KernelArg::from(inter as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
 
             // MLP fc2 + FUSED bias + residual add + next layer norm1 (or bias+res on final layer)
             self.run_linear(stream, k, blas, blas_ws, &sc.d_mlp, &layer.mlp_fc2, &sc.d_qkv, n_patches)?;
             if li + 1 < self.layers.len() {
                 let next_l = &self.layers[li + 1];
-                stream
-                    .launch(
-                        &k.vit_bias_res_layernorm_bf16,
-                        LaunchConfig::one_dimensional(n_patches as u32, 256),
-                        &[
-                            sc.d_qkv.as_arg(),
-                            layer.mlp_fc2.bias().as_arg(),
-                            sc.d_h.as_arg(),
-                            next_l.norm1_w.as_arg(),
-                            next_l.norm1_b.as_arg(),
-                            sc.d_norm.as_arg(),
-                            KernelArg::from(n_patches as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(self.cfg.layer_norm_eps),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                bias_res_layernorm(&layer.mlp_fc2.bias, &next_l.norm1_w, &next_l.norm1_b)?;
             } else {
                 stream
                     .launch(
@@ -1184,7 +923,7 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
                         LaunchConfig::one_dimensional(grid_nd, 256),
                         &[
                             sc.d_qkv.as_arg(),
-                            layer.mlp_fc2.bias().as_arg(),
+                            layer.mlp_fc2.bias.as_arg(),
                             sc.d_h.as_arg(),
                             KernelArg::from(n_patches as i32),
                             KernelArg::from(d as i32),
@@ -1195,36 +934,10 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
         }
 
         // 6. Unpermute back to raster order
-        stream
-            .launch(
-                &k.vit_permute_gather,
-                LaunchConfig::one_dimensional(n_patches as u32, 256),
-                &[
-                    sc.d_h.as_arg(),
-                    sc.d_inv_order.as_arg(),
-                    sc.d_h0.as_arg(),
-                    KernelArg::from(n_patches as i32),
-                    KernelArg::from(d as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        permute(&sc.d_h, &sc.d_inv_order, &sc.d_h0)?;
 
         // 7. `ln_post`
-        stream
-            .launch(
-                &k.vit_layernorm_bf16,
-                LaunchConfig::one_dimensional(n_patches as u32, 256),
-                &[
-                    sc.d_h0.as_arg(),
-                    self.ln_post_w.as_arg(),
-                    self.ln_post_b.as_arg(),
-                    sc.d_norm.as_arg(),
-                    KernelArg::from(n_patches as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(self.cfg.layer_norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        layernorm(&sc.d_h0, &self.ln_post_w, &self.ln_post_b)?;
 
         // 8. Channel-major 2x2 pixel shuffle `[grid_h, grid_w, 1536] -> [num_tokens, 6144]`
         let d_out = ctx.allocate::<u16>(elems).map_err(|e| e.to_string())?;
@@ -1244,67 +957,30 @@ impl<'ctx> MuseVisionEncoder<'ctx> {
             .map_err(|e| e.to_string())?;
 
         // 9. `vision_adapter`: `gelu(fc2(gelu(fc1(merged))))` (no bias)
-        let grid_ad = ((n_merged * proj_h).div_ceil(256) as u32).min(max_grid16).max(1);
-        blas.gemm_bf16(
-            stream,
-            blas_ws,
-            &sc.d_merged,
-            &self.adapter_fc1,
-            &sc.d_ad1,
-            n_merged as u32,
-            proj_h as u32,
-            out_h as u32,
-        )
-        .map_err(|e| e.to_string())?;
-        stream
-            .launch(
-                &k.vit_bias_gelu_exact,
-                LaunchConfig::one_dimensional(grid_ad, 256),
-                &[
-                    sc.d_ad1.as_arg(),
-                    KernelArg::from(0u64),
-                    KernelArg::from(n_merged as i32),
-                    KernelArg::from(proj_h as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-
-        blas.gemm_bf16(
-            stream,
-            blas_ws,
-            &sc.d_ad1,
-            &self.adapter_fc2,
-            &sc.d_ad2,
-            n_merged as u32,
-            proj_h as u32,
-            proj_h as u32,
-        )
-        .map_err(|e| e.to_string())?;
-        stream
-            .launch(
-                &k.vit_bias_gelu_exact,
-                LaunchConfig::one_dimensional(grid_ad, 256),
-                &[
-                    sc.d_ad2.as_arg(),
-                    KernelArg::from(0u64),
-                    KernelArg::from(n_merged as i32),
-                    KernelArg::from(proj_h as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        let gelu = |x: &DeviceBuffer<'ctx, u16>| {
+            stream
+                .launch(
+                    &k.vit_bias_gelu_exact,
+                    LaunchConfig::one_dimensional(
+                        persistent_grid_16((n_merged * proj_h).div_ceil(256), self.sm_count),
+                        256,
+                    ),
+                    &[
+                        x.as_arg(),
+                        KernelArg::from(0u64),
+                        KernelArg::from(n_merged as i32),
+                        KernelArg::from(proj_h as i32),
+                    ],
+                )
+                .map_err(|e| e.to_string())
+        };
+        gemm(&sc.d_merged, &self.adapter_fc1, &sc.d_ad1, n_merged, proj_h, out_h)?;
+        gelu(&sc.d_ad1)?;
+        gemm(&sc.d_ad1, &self.adapter_fc2, &sc.d_ad2, n_merged, proj_h, proj_h)?;
+        gelu(&sc.d_ad2)?;
 
         // 10. `vision_projection`: `4096 -> 6656` (no bias)
-        blas.gemm_bf16(
-            stream,
-            blas_ws,
-            &sc.d_ad2,
-            &self.vision_proj,
-            &sc.d_proj_raw,
-            n_merged as u32,
-            self.text_hidden_size as u32,
-            proj_h as u32,
-        )
-        .map_err(|e| e.to_string())?;
+        gemm(&sc.d_ad2, &self.vision_proj, &sc.d_proj_raw, n_merged, self.text_hidden_size, proj_h)?;
 
         // 11. Weightless `perception_emb_norm` (RMSNorm eps=1e-5)
         stream

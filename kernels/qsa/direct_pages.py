@@ -5,32 +5,13 @@ import triton.language as tl
 
 
 @triton.jit
-def qsa_attention_direct_pages_kernel(
-    q_ptr,
-    qkv_ptr,
-    k_cache_ptr,
-    v_cache_ptr,
-    selection_ptr,
-    page_table_ptr,
-    page_table_stride,
-    token_request_ptr,
-    out_ptr,
-    partial_out_ptr,
-    partial_lse_ptr,
-    num_splits,
-    scale,
-    HEADS: tl.constexpr,
-    KV_HEADS: tl.constexpr,
-    D: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    SEL_STRIDE: tl.constexpr,
-    PAGE: tl.constexpr,
-    QKV_STRIDE: tl.constexpr,
-    DIRECT: tl.constexpr,
+def _attention_direct_pages(
+    q_ptr, qkv_ptr, k_cache_ptr, v_cache_ptr, selection_ptr, page_table_ptr, page_table_stride, token_request_ptr,
+    out_ptr, partial_out_ptr, partial_lse_ptr, num_splits, scale,
+    HEADS: tl.constexpr, KV_HEADS: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    SEL_STRIDE: tl.constexpr, PAGE: tl.constexpr, QKV_STRIDE: tl.constexpr, DIRECT: tl.constexpr,
 ):
-    """Replay direct attention for a validated contiguous page table."""
-    tl.static_assert(DIRECT)
+    """Attention over a contiguous page table: the gated output when DIRECT, else one split's output and LSE."""
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
     split = tl.program_id(2)
@@ -82,3 +63,37 @@ def qsa_attention_direct_pages_kernel(
         tl.store(partial_out_ptr + partial[:, None] * D + dims[None, :], output, mask=head_mask[:, None])
         lse = tl.where(has_values, maximum + tl.math.log2(tl.maximum(normalizer, 1.0e-20)), -float("inf"))
         tl.store(partial_lse_ptr + partial, lse, mask=head_mask)
+
+
+@triton.jit
+def qsa_attention_direct_pages_kernel(
+    q_ptr,
+    qkv_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    selection_ptr,
+    page_table_ptr,
+    page_table_stride,
+    token_request_ptr,
+    out_ptr,
+    partial_out_ptr,
+    partial_lse_ptr,
+    num_splits,
+    scale,
+    HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SEL_STRIDE: tl.constexpr,
+    PAGE: tl.constexpr,
+    QKV_STRIDE: tl.constexpr,
+    DIRECT: tl.constexpr,
+):
+    """Replay direct attention for a validated contiguous page table."""
+    tl.static_assert(DIRECT)
+    _attention_direct_pages(
+        q_ptr, qkv_ptr, k_cache_ptr, v_cache_ptr, selection_ptr, page_table_ptr, page_table_stride, token_request_ptr,
+        out_ptr, partial_out_ptr, partial_lse_ptr, num_splits, scale, HEADS, KV_HEADS, D, BLOCK_M, BLOCK_N,
+        SEL_STRIDE, PAGE, QKV_STRIDE, DIRECT,
+    )

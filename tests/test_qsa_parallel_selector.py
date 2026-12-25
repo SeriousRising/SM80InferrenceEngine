@@ -2,15 +2,13 @@
 
 import argparse
 import importlib.util
-import os
 from pathlib import Path
-import subprocess
 import sys
 import unittest
 
 import numpy as np
 
-from test_qsa_kernels import Buffer
+from _triton_fixtures import Buffer, run_script
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,18 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(importlib.util.find_spec("triton"), "Triton is not installed")
 class ParallelSelectorInterpreterTest(unittest.TestCase):
     def test_packed_rows(self):
-        result = subprocess.run(
-            [sys.executable, __file__],
-            env={**os.environ, "TRITON_INTERPRET": "1"},
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-
-class KeyBuffer(Buffer):
-    NAMES = {**Buffer.NAMES, np.dtype(np.int64): "int64"}
+        run_script(__file__, timeout=600)
 
 
 def independent_packed(scores, positions):
@@ -82,13 +69,13 @@ def run_checks(replay_tools=None):
         padded = np.full((rows, MAX_SCORES), 0x7fffffff, dtype=np.uint32)
         for row, width in enumerate(widths):
             padded[row, :width] = scores[row, :width].view(np.uint32)
-        data = KeyBuffer(padded.view(np.float32))
-        scratch = tuple(KeyBuffer(np.full(shape, (1 << 56) + 7, dtype=np.int64))
+        data = Buffer(padded.view(np.float32))
+        scratch = tuple(Buffer(np.full(shape, (1 << 56) + 7, dtype=np.int64))
                         for shape in plan.scratch_shapes(rows))
         result = np.full((rows * 2052 + 2,), -2, dtype=np.int32)
-        output = KeyBuffer(result[1:-1].reshape(rows, 2052))
+        output = Buffer(result[1:-1].reshape(rows, 2052))
         expected = independent_packed(scores, positions)
-        plan.launch(data, MAX_SCORES, KeyBuffer(positions), output, scratch, rows)
+        plan.launch(data, MAX_SCORES, Buffer(positions), output, scratch, rows)
         np.testing.assert_array_equal(output.array, expected, err_msg=name)
         np.testing.assert_array_equal(result[[0, -1]], [-2, -2], err_msg=f"{name}: output guards")
         print(f"{name} matches the independent packed oracle", flush=True)
@@ -97,7 +84,7 @@ def run_checks(replay_tools=None):
             # Reuse the deepest workspace with changed row widths and live subtrees.
             shorter = np.array([2050, 4 * 4097, 4 * 2048 - 1, 0], dtype=np.int32)
             output.array.fill(-2)
-            plan.launch(data, MAX_SCORES, KeyBuffer(shorter), output, scratch, rows)
+            plan.launch(data, MAX_SCORES, Buffer(shorter), output, scratch, rows)
             np.testing.assert_array_equal(output.array, independent_packed(scores, shorter),
                                           err_msg="shorter replay in the same bucket")
 

@@ -14,7 +14,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools._cuda_test_common import Driver
+from tools._cuda_test_common import Driver, time_batched_us
 
 E, TOPK, K, N = 512, 10, 2560, 640
 MAX_PAIRS = 800
@@ -46,7 +46,7 @@ def repack(driver, functions, weight, scales, global_scale, size_n, size_k, sms,
            [scales, scales_out, max_scaled, size_k // 16, size_n], stream)
     launch(driver, functions, "marlin_nvfp4_process_global_scales", (2, 1, 1), 256, 0,
            [global_scale, global_out, max_scaled, experts, global_scale.shape[1]], stream)
-    return weight_out, scales_out, global_out, max_scaled
+    return weight_out, scales_out, global_out
 
 
 def check_preprocessing(driver, functions, sms, stream, device):
@@ -79,7 +79,7 @@ def check_preprocessing(driver, functions, sms, stream, device):
         w2, s2.view(torch.float8_e4m3fn), g2, True,
     )
     torch.cuda.synchronize()
-    for index, (actual, reference) in enumerate(zip((*ours13[:3], *ours2[:3]), expected, strict=True)):
+    for index, (actual, reference) in enumerate(zip((*ours13, *ours2), expected, strict=True)):
         if index % 3 == 0:
             actual = actual.view(torch.int32)
         elif index % 3 == 1:
@@ -120,7 +120,7 @@ def choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared):
                 best_count = allow
                 best = (name, shared)
     assert best is not None
-    driver.check(driver.lib.cuFuncSetAttribute(functions[best[0]][1], 8, max_shared))
+    driver.set_max_dynamic_shared(functions[best[0]][1], max_shared)
     return best[0], sms * best_count, best[1]
 
 
@@ -151,22 +151,18 @@ def align_reference(ids, tokens):
     return sorted_ids, expert_ids, total
 
 
+def spread_ids(tokens, modulus):
+    """Expert ids that tokens share for a small modulus. 37 is odd, so a token's 10 ids stay distinct."""
+    return [(pair * 37 + pair // 10 * 11) % modulus for pair in range(tokens * TOPK)]
+
+
 def check_align(driver, functions, stream, device, kernel="marlin_moe_align8"):
     poison = -777
     cases = []
-    for tokens in range(1, 6):
-        pairs = tokens * TOPK
-        cases.append((f"M={tokens} spread", tokens,
-                      [(pair * 37 + pair // 10 * 11) % E for pair in range(pairs)]))
-        cases.append((f"M={tokens} shared", tokens,
-                      [(pair * 37 + pair // 10 * 11) % 64 for pair in range(pairs)]))
-    # More pairs than the 256-thread block: exercises multi-round pair loops and ranks.
-    for tokens in (25, 26, 40, 51, 52, 79, 80):
-        pairs = tokens * TOPK
-        cases.append((f"M={tokens} spread", tokens,
-                      [(pair * 37 + pair // 10 * 11) % E for pair in range(pairs)]))
-        cases.append((f"M={tokens} shared", tokens,
-                      [(pair * 37 + pair // 10 * 11) % 16 for pair in range(pairs)]))
+    # The second group goes past the 256 pairs of one block: exercises multi-round pair loops and ranks.
+    for tokens, modulus in [(t, 64) for t in range(1, 6)] + [(t, 16) for t in (25, 26, 40, 51, 52, 79, 80)]:
+        cases.append((f"M={tokens} spread", tokens, spread_ids(tokens, E)))
+        cases.append((f"M={tokens} shared", tokens, spread_ids(tokens, modulus)))
     cases.append(("all one expert", 80, [511] * 800))
     cases.append(("adjacent packed experts", 80, [p % 2 for p in range(800)]))
     cases.append(("one expert per warp", 80, [p // 32 for p in range(800)]))
@@ -201,24 +197,17 @@ def check_align(driver, functions, stream, device, kernel="marlin_moe_align8"):
         print(f"PASS {kernel} {label}: total={total} bit-identical to the serial kernel", flush=True)
 
     tokens = 5
-    ids = torch.tensor([(pair * 37 + pair // 10 * 11) % E for pair in range(tokens * TOPK)],
-                       dtype=torch.int32, device=device)
+    ids = torch.tensor(spread_ids(tokens, E), dtype=torch.int32, device=device)
     sorted_ids = torch.empty(MAX_PADDED, dtype=torch.int32, device=device)
     expert_ids = torch.empty(MAX_BLOCKS, dtype=torch.int32, device=device)
     padded = torch.zeros(1, dtype=torch.int32, device=device)
-    for _ in range(20):
-        launch(driver, functions, kernel, (1, 1, 1), 256, 0,
-               [ids, sorted_ids, expert_ids, padded, tokens, MAX_PADDED, MAX_BLOCKS], stream)
-    torch.cuda.synchronize()
-    start, end = torch.cuda.Event(True), torch.cuda.Event(True)
     repetitions = 200
-    start.record()
-    for _ in range(repetitions):
-        launch(driver, functions, kernel, (1, 1, 1), 256, 0,
-               [ids, sorted_ids, expert_ids, padded, tokens, MAX_PADDED, MAX_BLOCKS], stream)
-    end.record()
-    torch.cuda.synchronize()
-    print(f"INFO {kernel} timing: {start.elapsed_time(end) / repetitions * 1000:.1f} us/launch "
+    elapsed_us = time_batched_us(
+        lambda: launch(driver, functions, kernel, (1, 1, 1), 256, 0,
+                       [ids, sorted_ids, expert_ids, padded, tokens, MAX_PADDED, MAX_BLOCKS], stream),
+        20, repetitions,
+    )
+    print(f"INFO {kernel} timing: {elapsed_us:.1f} us/launch "
           f"(mean of {repetitions}, launch overhead included)",
           flush=True)
 
@@ -248,12 +237,20 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
     dummy_blocks = torch.zeros(1, dtype=torch.int32, device=device)
     dummy_count = torch.zeros(1, dtype=torch.int32, device=device)
 
-    # Last case shares experts across tokens (37 is odd, so a token's 10 ids stay distinct mod 64).
+    def gemm(source, packed, target, weights, prob_m, prob_n, prob_k, top_k, mul_topk):
+        name, grid, shared = choose(driver, functions, prob_m, prob_n, prob_k, top_k, sms, max_shared)
+        weight, scales, global_scale = packed
+        launch(driver, functions, name, (grid, 1, 1),
+               functions[name][0]["num_warps"] * 32, shared,
+               [source, weight, target, c_tmp, weight, global_scale, scales,
+                global_scale, weight, sorted_ids, expert_ids, padded, weights,
+                top_k, mul_topk, prob_m, prob_n, prob_k, locks, 0, 0, 1], stream)
+
+    # The last two cases share 64 experts across tokens.
     for tokens, modulus in [(t, E) for t in (*range(1, 6), 40, 80)] + [(5, 64), (80, 64)]:
         pairs = tokens * TOPK
         x = (torch.rand(tokens, K, dtype=torch.float32, device=device) * 0.5 - 0.25).to(torch.bfloat16)
-        ids = ((torch.arange(pairs, dtype=torch.int64, device=device) * 37
-                + torch.arange(pairs, dtype=torch.int64, device=device) // 10 * 11) % modulus).to(torch.int32)
+        ids = torch.tensor(spread_ids(tokens, modulus), dtype=torch.int32, device=device)
         weights = torch.rand(pairs, dtype=torch.float32, device=device) * 0.9 + 0.05
         reference_act = torch.empty(pairs, N, dtype=torch.bfloat16, device=device)
         reference_out = torch.empty(pairs, K, dtype=torch.bfloat16, device=device)
@@ -276,25 +273,14 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
         gate_up = torch.empty(pairs, 2 * N, dtype=torch.bfloat16, device=device)
         act = torch.empty(pairs, N, dtype=torch.bfloat16, device=device)
         out = torch.empty(pairs, K, dtype=torch.bfloat16, device=device)
-        name, grid, shared = choose(driver, functions, tokens, 2 * N, K, TOPK, sms, max_shared)
-        launch(driver, functions, name, (grid, 1, 1),
-               functions[name][0]["num_warps"] * 32, shared,
-               [x, marlin13[0], gate_up, c_tmp, marlin13[0], marlin13[2], marlin13[1],
-                marlin13[2], marlin13[0], sorted_ids, expert_ids, padded, weights,
-                TOPK, 0, tokens, 2 * N, K, locks, 0, 0, 1], stream)
-        moe.silu_and_mul_kernel[(pairs,)](gate_up, act, N=N, BLOCK_N=1024,
-                                          num_warps=4, num_stages=2)
-        name, grid, shared = choose(driver, functions, pairs, K, N, 1, sms, max_shared)
+        gemm(x, marlin13, gate_up, weights, tokens, 2 * N, K, TOPK, 0)
+        moe.silu_and_mul_kernel[(pairs,)](gate_up, act, N=N, BLOCK_N=1024, num_warps=4, num_stages=2)
         chained = torch.empty_like(out)
         # Gate down on the reference activation so each projection is checked on its own;
         # the chained output (Marlin act -> Marlin down) is reported, since act rounding
         # differences amplify where the 640-term sums cancel.
         for source, target in ((reference_act, out), (act, chained)):
-            launch(driver, functions, name, (grid, 1, 1),
-                   functions[name][0]["num_warps"] * 32, shared,
-                   [source, marlin2[0], target, c_tmp, marlin2[0], marlin2[2], marlin2[1],
-                    marlin2[2], marlin2[0], sorted_ids, expert_ids, padded, weights,
-                    1, 1, pairs, K, N, locks, 0, 0, 1], stream)
+            gemm(source, marlin2, target, weights, pairs, K, N, 1, 1)
         torch.cuda.synchronize()
         for label, value in (("reference act", reference_act), ("reference out", reference_out),
                              ("gate_up", gate_up), ("act", act), ("out", out), ("chained", chained)):
@@ -303,20 +289,11 @@ def check_moe(driver, functions, sms, max_shared, stream, device):
         baseline = [value.clone() for value in (gate_up, act, chained)]
         launch(driver, functions, "marlin_moe_align8_warp", (1, 1, 1), 256, 0,
                [ids, sorted_ids, expert_ids, padded, tokens, MAX_PADDED, MAX_BLOCKS], stream)
-        name13, grid13, shared13 = choose(driver, functions, tokens, 2 * N, K, TOPK, sms, max_shared)
         for value in (gate_up, act, chained):
             value.fill_(float("nan"))
-        launch(driver, functions, name13, (grid13, 1, 1),
-               functions[name13][0]["num_warps"] * 32, shared13,
-               [x, marlin13[0], gate_up, c_tmp, marlin13[0], marlin13[2], marlin13[1],
-                marlin13[2], marlin13[0], sorted_ids, expert_ids, padded, weights,
-                TOPK, 0, tokens, 2 * N, K, locks, 0, 0, 1], stream)
+        gemm(x, marlin13, gate_up, weights, tokens, 2 * N, K, TOPK, 0)
         moe.silu_and_mul_kernel[(pairs,)](gate_up, act, N=N, BLOCK_N=1024, num_warps=4, num_stages=2)
-        launch(driver, functions, name, (grid, 1, 1),
-               functions[name][0]["num_warps"] * 32, shared,
-               [act, marlin2[0], chained, c_tmp, marlin2[0], marlin2[2], marlin2[1],
-                marlin2[2], marlin2[0], sorted_ids, expert_ids, padded, weights,
-                1, 1, pairs, K, N, locks, 0, 0, 1], stream)
+        gemm(act, marlin2, chained, weights, pairs, K, N, 1, 1)
         torch.cuda.synchronize()
         for label, actual, expected in zip(("gate_up", "act", "chained"), (gate_up, act, chained), baseline):
             assert bool(torch.isfinite(actual).all()), f"M={tokens} warp {label}: non-finite"
@@ -349,8 +326,7 @@ def main():
     torch.cuda.init()
     assert torch.cuda.get_device_capability(args.device) == (8, 0)
     driver = Driver()
-    _, functions = driver.load_modules(args.kernels, expected_format=None)
-    _ = [spec for spec, _ in functions.values()]
+    functions = driver.load_pack(args.kernels, expected_format=None)
     sms = driver.device_attribute(args.device, 16)
     max_shared = driver.device_attribute(args.device, 97)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)

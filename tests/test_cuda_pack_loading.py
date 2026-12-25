@@ -18,19 +18,15 @@ class PinnedPackTest(unittest.TestCase):
                              "sha256": hashlib.sha256(image).hexdigest()}],
             }).encode()
             (directory / "manifest.json").write_bytes(manifest)
-            return hashlib.sha256(manifest).hexdigest()
 
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            expected = write_pack(directory, b"first fixture")
+            write_pack(directory, b"first fixture")
             driver = Mock(spec=Driver)
-            Driver.load_modules(driver, directory, manifest_sha256=expected)
+            Driver.load_modules(driver, directory)
             driver.load_cubin.assert_called_once_with(b"first fixture")
             driver.reset_mock()
             (directory / "kernel.cubin").write_bytes(b"second fixture")
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
-                Driver.load_modules(driver, directory, manifest_sha256=expected)
-            write_pack(directory, b"second fixture")
-            with self.assertRaisesRegex(RuntimeError, "manifest SHA-256 mismatch"):
-                Driver.load_modules(driver, directory, manifest_sha256=expected)
+                Driver.load_modules(driver, directory)
             driver.load_cubin.assert_not_called()

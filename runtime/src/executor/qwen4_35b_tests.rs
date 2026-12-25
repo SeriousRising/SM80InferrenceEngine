@@ -1,275 +1,70 @@
 //! Unit & mock E2E tests for `QwenModelSpec::QWEN4_35B_A3B` and single-GPU
-//! full-model serving (`SingleRankGenerator`, `SingleRankMtpBackend`,
-//! `SingleRankNativeEngine`, and `BatchedScheduler` integration).
+//! full-model serving (`SingleRankGenerator` and `SingleRankNativeEngine`).
 
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::cuda_pack_test::{TempDir, edit_manifest, kernel};
 use super::generate::SingleRankGenerator;
+use super::tests::{
+    EMBEDDING_FILE, PLE_TABLE_FILE, QSA_MANIFEST, REAL_MANIFEST, add_ple, all_states,
+    build_model_package, dims, dtype, head_tensors, host_tensor, layer_specs, layer_tensors,
+    layout, load_with, marlin_kernels, mock_kernel_pack, open_host_tensors, ple_table,
+};
 use super::*;
 use crate::cuda::ffi::mock;
 use crate::execution_package::{DType, ExecutionPackage, Layout, sha256};
-use crate::serve::engine::{
-    Engine, EngineConfig, LoadedSingleRankEngine, SingleRankNativeEngine,
-};
+use crate::serve::engine::{Engine, EngineConfig, SingleRankNativeEngine};
 
-static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
-
-const REAL_MANIFEST: &str = include_str!("../../../docs/kernels-layer0.manifest.json");
-const QSA_MANIFEST: &str = include_str!("../../../docs/kernels-qsa.manifest.json");
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let seq = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "sm80-qwen4-35b-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+/// Replaces every numeric constexpr of `entry` by `patch(name, value)`.
+fn patch_constexprs(entry: &mut Value, patch: impl Fn(&str, u64) -> u64) {
+    for (name, value) in entry["constexprs"].as_object_mut().into_iter().flatten() {
+        if let Some(number) = value.as_u64() {
+            *value = json!(patch(name, number));
+        }
     }
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+/// Replaces the grid of `entry`, when it has one, by `patch(grid)`.
+fn patch_grid(entry: &mut Value, patch: impl Fn(&str) -> String) {
+    if let Some(grid) = entry["grid"].as_str() {
+        entry["grid"] = json!(patch(grid));
     }
-}
-
-fn dtype_str(dt: DType) -> &'static str {
-    match dt {
-        DType::U8 => "u8",
-        DType::I8 => "i8",
-        DType::I32 => "i32",
-        DType::I64 => "i64",
-        DType::Bf16 => "bf16",
-        DType::F16 => "f16",
-        DType::F32 => "f32",
-        DType::Fp8E4m3 => "fp8e4m3",
-    }
-}
-
-fn layout_str(l: Layout) -> &'static str {
-    match l {
-        Layout::RowMajor => "row-major",
-        Layout::DimMajor => "dim-major",
-        Layout::HeadValueKey => "head-value-key",
-        Layout::HcDownInjectV1 => "hc-down-inject-v1",
-        Layout::GdnConvV1 => "gdn-conv-v1",
-        Layout::ModeloptNvfp4WeightV1 => "modelopt-nvfp4-weight-v1",
-        Layout::ModeloptNvfp4BlockScaleV1 => "modelopt-nvfp4-block-scale-v1",
-        Layout::ModeloptNvfp4GlobalScaleV1 => "modelopt-nvfp4-global-scale-v1",
-        Layout::Mxfp8E4m3WeightV1 => "mxfp8-e4m3-weight-v1",
-        Layout::Mxfp8Ue8m0ScaleV1 => "mxfp8-ue8m0-scale-v1",
-        Layout::W8a16Sm80V1 => "w8a16-sm80-v1",
-        Layout::W8a16Sm80ScaleV1 => "w8a16-sm80-scale-v1",
-        Layout::QsaPagedV1 => "qsa-paged-v1",
-    }
-}
-
-fn digest_hex(digest: &[u8; 32]) -> String {
-    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn mock_qsa_kernel_pack_q4() -> TempDir {
-    let dir = TempDir::new("qsa_kernels_q4");
-    let mut manifest: Value = serde_json::from_str(QSA_MANIFEST).unwrap();
-    for entry in manifest["kernels"].as_array_mut().unwrap() {
-        let patch = |entry: &mut Value| {
-            if let Some(cs) = entry["constexprs"].as_object_mut() {
-                for (k, v) in cs.iter_mut() {
-                    match (k.as_str(), v.as_u64()) {
-                        ("QKV_STRIDE", Some(13952)) => *v = json!(9856),
-                        ("NUM_HEADS" | "HEADS" | "H_Q", Some(24)) => *v = json!(16),
-                        ("ATTN_WIDTH" | "OUT_WIDTH", Some(6144)) => *v = json!(4096),
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(grid) = entry["grid"].as_str() {
-                let updated = grid.replace("24", "16");
-                entry["grid"] = json!(updated);
-            }
-            let cubin = entry["cubin"].as_str().unwrap();
-            let image = format!("mock q4 qsa cubin for {cubin}");
-            std::fs::write(dir.0.join(cubin), &image).unwrap();
-            entry["sha256"] = json!(sha256(image.as_bytes()).hex());
-        };
-        patch(entry);
-        if let Some(variants) = entry.get_mut("variants").and_then(Value::as_array_mut) {
-            variants.iter_mut().for_each(patch);
-        }
-    }
-    std::fs::write(
-        dir.0.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-    dir
+    mock_kernel_pack(QSA_MANIFEST, "mock q4 qsa cubin", |entry| {
+        patch_constexprs(entry, |name, value| match (name, value) {
+            ("QKV_STRIDE", 13952) => 9856,
+            ("NUM_HEADS" | "HEADS" | "H_Q", 24) => 16,
+            ("ATTN_WIDTH" | "OUT_WIDTH", 6144) => 4096,
+            _ => value,
+        });
+        patch_grid(entry, |grid| grid.replace("24", "16"));
+    })
 }
 
 fn mock_layer_kernel_pack_q4() -> TempDir {
-    let dir = TempDir::new("layer_kernels_q4");
-    let mut manifest: Value = serde_json::from_str(REAL_MANIFEST).unwrap();
-    for entry in manifest["kernels"].as_array_mut().unwrap() {
-        let patch = |entry: &mut Value| {
-            if let Some(cs) = entry["constexprs"].as_object_mut() {
-                for (k, v) in cs.iter_mut() {
-                    match (k.as_str(), v.as_u64()) {
-                        ("H" | "HIDDEN" | "HIDDEN_SIZE" | "PLE_EMBED" | "K", Some(2560)) => {
-                            *v = json!(2048)
-                        }
-                        ("HC_WIDTH" | "C" | "CONV_DIM" | "W" | "dim", Some(10240)) => {
-                            *v = json!(8192)
-                        }
-                        ("R" | "HC_R", Some(320)) => *v = json!(256),
-                        ("DOWN_N" | "HC_DOWN_N", Some(336)) => *v = json!(272),
-                        ("EXPERTS" | "E" | "NUM_EXPERTS", Some(512)) => *v = json!(256),
-                        ("TOPK" | "TOP_K", Some(10)) => *v = json!(8),
-                        ("INTER" | "N" | "MOE_INTER", Some(640)) => *v = json!(512),
-                        ("HV" | "NUM_V_HEADS" | "NUM_VALUE_HEADS", Some(48)) => *v = json!(32),
-                        ("VALUE_DIM", Some(6144)) => *v = json!(4096),
-                        ("QKVZ_WIDTH" | "QKVZ_STRIDE", Some(16384)) => *v = json!(12288),
-                        ("BA_STRIDE", Some(96)) => *v = json!(64),
-                        ("PLE_KV_WIDTH", Some(12800)) => *v = json!(10240),
-                        ("NSPLIT_H", Some(16)) => *v = json!(8),
-                        ("MOE_SPLITS", Some(5)) => *v = json!(4),
-                        ("stride_conv_state_seq", Some(71680)) => *v = json!(57344),
-                        ("stride_init_state_token" | "stride_final_state_token", Some(786432)) => {
-                            *v = json!(524288)
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let cubin = entry["cubin"].as_str().unwrap();
-            let image = format!("mock q4 cubin for {cubin}");
-            std::fs::write(dir.0.join(cubin), &image).unwrap();
-            entry["sha256"] = json!(sha256(image.as_bytes()).hex());
-        };
-        patch(entry);
-        if let Some(variants) = entry.get_mut("variants").and_then(Value::as_array_mut) {
-            variants.iter_mut().for_each(patch);
-        }
-    }
-    std::fs::write(
-        dir.0.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-    dir
-}
-
-/// Builds a QEP v2 package whose `model` header line is `model_name`, with custom
-/// tensors (inline or device-ref) and states matching `spec`.
-fn build_model_package(
-    model_name: &str,
-    spec: QwenModelSpec,
-    include_ple_states: bool,
-    include_qsa_states: bool,
-    tensors: &[(String, DType, Vec<u64>, Layout, Vec<u8>)],
-    extra: &[String],
-) -> Vec<u8> {
-    let widths: Vec<usize> = tensors.iter().map(|t| t.4.len()).collect();
-    let digests: Vec<String> = tensors
-        .iter()
-        .map(|t| digest_hex(sha256(&t.4).as_bytes()))
-        .collect();
-    let mut offsets = vec![0usize; tensors.len()];
-    let mut file_bytes = 0usize;
-    let core_states = state_specs_for(spec);
-    let ple_states = if include_ple_states {
-        ple_state_specs_for(spec)
-    } else {
-        Vec::new()
-    };
-    let qsa_states = if include_qsa_states {
-        qsa_state_specs_for(spec)
-    } else {
-        Vec::new()
-    };
-    for _ in 0..8 {
-        let mut lines = vec![
-            "sm80-exec/v2".to_owned(),
-            format!("model {model_name}"),
-            format!("config_sha256 {}", "00".repeat(32)),
-            format!("checkpoint synthetic-shard {}", "00".repeat(32)),
-            format!("kernel synthetic revision {}", "00".repeat(32)),
-            "exporter synthetic revision".to_owned(),
-            extra[0].clone(),
-            "alignment 256".to_owned(),
-            format!("file_bytes {file_bytes}"),
-        ];
-        for state in core_states
-            .iter()
-            .chain(&ple_states)
-            .chain(&qsa_states)
-        {
-            let shape = state
-                .shape
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            lines.push(format!(
-                "state {} {} {shape} {}",
-                state.name,
-                dtype_str(state.dtype),
-                layout_str(state.layout)
-            ));
-        }
-        for name in [
-            "layer_output",
-            "gdn_recurrent",
-            "gdn_conv",
-            "qsa_attention",
-            "hc_pending",
-            "logits",
-        ] {
-            lines.push(format!("tolerance {name} 0.02 0.02"));
-        }
-        lines.push(format!("tensor_count {}", tensors.len()));
-        for (index, (name, dt, shape, lay, _)) in tensors.iter().enumerate() {
-            let shape_s = shape
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            lines.push(format!(
-                "tensor {name} {} {shape_s} {} {} {} {}",
-                dtype_str(*dt),
-                layout_str(*lay),
-                offsets[index],
-                widths[index],
-                digests[index]
-            ));
-            lines.push(format!("provenance {name} copy synthetic.source.{index}"));
-        }
-        lines.extend(extra[1..].iter().cloned());
-        lines.push("end".to_owned());
-        let header = lines.join("\n") + "\n";
-        let mut next = header.len().div_ceil(256) * 256;
-        for (index, width) in widths.iter().enumerate() {
-            offsets[index] = next;
-            next += width;
-            next = next.div_ceil(256) * 256;
-        }
-        let mut bytes = header.into_bytes();
-        if !offsets.is_empty() {
-            bytes.resize(offsets[0], 0);
-        }
-        for (index, (_, _, _, _, payload)) in tensors.iter().enumerate() {
-            bytes.resize(offsets[index], 0);
-            bytes.extend_from_slice(payload);
-        }
-        if file_bytes == bytes.len() {
-            return bytes;
-        }
-        file_bytes = bytes.len();
-    }
-    panic!("package layout did not converge");
+    mock_kernel_pack(REAL_MANIFEST, "mock q4 cubin", |entry| {
+        patch_constexprs(entry, |name, value| match (name, value) {
+            ("H" | "HIDDEN" | "HIDDEN_SIZE" | "PLE_EMBED" | "K", 2560) => 2048,
+            ("HC_WIDTH" | "C" | "CONV_DIM" | "dim", 10240) => 8192,
+            ("R" | "HC_R", 320) => 256,
+            ("DOWN_N" | "HC_DOWN_N", 336) => 272,
+            ("EXPERTS" | "E" | "NUM_EXPERTS", 512) => 256,
+            ("TOPK" | "TOP_K", 10) => 8,
+            ("INTER" | "N" | "MOE_INTER", 640) => 512,
+            ("HV" | "NUM_V_HEADS" | "NUM_VALUE_HEADS", 48) => 32,
+            ("VALUE_DIM", 6144) => 4096,
+            ("QKVZ_WIDTH" | "QKVZ_STRIDE", 16384) => 12288,
+            ("BA_STRIDE", 96) => 64,
+            ("PLE_KV_WIDTH", 12800) => 10240,
+            ("NSPLIT_H", 16) => 8,
+            ("MOE_SPLITS", 5) => 4,
+            ("stride_conv_state_seq", 71680) => 57344,
+            ("stride_init_state_token" | "stride_final_state_token", 786432) => 524288,
+            _ => value,
+        });
+    })
 }
 
 fn is_qsa_layer(layer: u32) -> bool {
@@ -289,66 +84,40 @@ fn build_strict_qwen4_35b_manifest_package(
     mutate_tensor: impl Fn(&str, &mut DType, &mut Vec<u64>, &mut Layout),
 ) -> (Vec<u8>, TempDir) {
     let spec = QwenModelSpec::QWEN4_35B_A3B;
-    let layer_specs = tensor_specs_for(spec);
-    let qsa_specs = qsa_tensor_specs_for(spec);
-    let ple_specs = ple_tensor_specs_for(spec);
-    let head_specs = head_tensor_specs_for(spec);
-
     let host_dir = TempDir::new("strict_q4_host");
     let eight_bytes = [0u8; 8];
     std::fs::write(host_dir.0.join("mock.safetensors"), &eight_bytes).unwrap();
-    let hash_for = |n: usize| digest_hex(sha256(&eight_bytes[..n]).as_bytes());
 
     let mut device_lines = Vec::new();
-
     let mut push_dev = |name: String, mut dt: DType, mut shape: Vec<u64>, mut lay: Layout| {
         mutate_tensor(&name, &mut dt, &mut shape, &mut lay);
-        let elems: u64 = shape.iter().product();
         let unit = dt.byte_width() as u64;
-        let bytes = elems * unit;
-        let shape_s = shape
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
+        let bytes = shape.iter().product::<u64>() * unit;
         device_lines.push(format!(
-            "device_tensor {name} {} {shape_s} {} 1 {}",
-            dtype_str(dt),
-            layout_str(lay),
+            "device_tensor {name} {} {} {} 1 {}",
+            dtype(dt),
+            dims(&shape),
+            layout(lay),
             bytes.saturating_sub(unit),
         ));
         device_lines.push(format!(
             "device_range {name} mock.safetensors 0 {unit} {}",
-            hash_for(unit as usize),
+            sha256(&eight_bytes[..unit as usize]).hex(),
         ));
         device_lines.push(format!("provenance {name} copy synthetic"));
     };
 
     for &layer in layers {
-        let qsa = is_qsa_layer(layer);
-        for ts in &layer_specs {
-            if qsa && ts.name.starts_with("linear_attn.") {
-                continue;
-            }
+        for ts in layer_specs(spec, is_qsa_layer(layer)) {
             push_dev(
                 format!("layers.{layer}.{}", ts.name),
                 ts.dtype,
-                ts.shape.clone(),
+                ts.shape,
                 ts.layout,
             );
         }
-        if qsa {
-            for ts in &qsa_specs {
-                push_dev(
-                    format!("layers.{layer}.{}", ts.name),
-                    ts.dtype,
-                    ts.shape.clone(),
-                    ts.layout,
-                );
-            }
-        }
         if ple_layer == Some(layer) {
-            for ts in &ple_specs {
+            for ts in ple_tensor_specs_for(spec) {
                 let dt = if ts.name == "ple_embedding.ngram_embedding.weight_scale" && f32_ple_scale
                 {
                     DType::F32
@@ -358,20 +127,15 @@ fn build_strict_qwen4_35b_manifest_package(
                 push_dev(
                     format!("layers.{layer}.ple.{}", ts.name),
                     dt,
-                    ts.shape.clone(),
+                    ts.shape,
                     ts.layout,
                 );
             }
         }
     }
     if with_head {
-        for ts in &head_specs {
-            push_dev(
-                ts.name.to_owned(),
-                ts.dtype,
-                ts.shape.clone(),
-                ts.layout,
-            );
+        for ts in head_tensor_specs_for(spec) {
+            push_dev(ts.name.to_owned(), ts.dtype, ts.shape, ts.layout);
         }
     }
     if with_mtp_tensors {
@@ -410,160 +174,71 @@ fn build_strict_qwen4_35b_manifest_package(
     };
     let mut extra = vec![format!("shape {shape_kind} {layer_span} 1 16 4")];
     extra.extend(device_lines);
-    let bytes = build_model_package(model_name, spec, ple_layer.is_some(), has_qsa, &[], &extra);
+    let mut states = state_specs_for(spec);
+    if ple_layer.is_some() {
+        states.extend(ple_state_specs_for(spec));
+    }
+    if has_qsa {
+        states.extend(qsa_state_specs_for(spec));
+    }
+    let bytes = build_model_package(model_name, &states, &[], &extra);
     (bytes, host_dir)
 }
 
-const PLE_FILE: &str = "ple-table-q4.bin";
-const EMBED_FILE: &str = "embed-q4.bin";
-const MTP_NORM_EMBED_FILE: &str = "mtp-norm-embed-q4.bin";
-const MTP_NORM_HIDDEN_FILE: &str = "mtp-norm-hidden-q4.bin";
-
-/// Small synthetic `Qwen4-35B-A3B` host directory (16 vocab tokens x H=2048,
-/// 16 PLE heads x 128 FP8 bytes = 2048 PLE_EMBED, MTP glue norms H=2048 & HC_WIDTH=8192).
-fn synthetic_qwen4_host_dir() -> (TempDir, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+/// A lightweight `Qwen4-35B-A3B` full-model package (40 layers 0..=39) that loads on the mock
+/// SM80 driver, and its host directory: tiny inline payloads, real PLE hash metadata with an
+/// `F32` or `BF16` `[1]` table scale, `embed_tokens.weight [16, 2048]`, and final `lm_head`.
+fn synthetic_qwen4_full_model_package(model_name: &str, f32_ple_scale: bool) -> (Vec<u8>, TempDir) {
     let spec = QwenModelSpec::QWEN4_35B_A3B;
-    let dir = TempDir::new("host");
-    let embed_bytes = vec![0u8; 16 * spec.hidden_size * 2];
-    let ple_table: Vec<u8> = (0..16 * (spec.ple_embed / 16))
-        .map(|i| (i % 0x7e) as u8)
-        .collect();
-    let mtp_norm_embed = vec![0u8; spec.hidden_size * 2];
-    let mtp_norm_hidden = vec![0u8; spec.hc_width() * 2];
-    std::fs::write(dir.0.join(EMBED_FILE), &embed_bytes).unwrap();
-    std::fs::write(dir.0.join(PLE_FILE), &ple_table).unwrap();
-    std::fs::write(dir.0.join(MTP_NORM_EMBED_FILE), &mtp_norm_embed).unwrap();
-    std::fs::write(dir.0.join(MTP_NORM_HIDDEN_FILE), &mtp_norm_hidden).unwrap();
-    (dir, embed_bytes, ple_table, mtp_norm_embed, mtp_norm_hidden)
+    let embedding = vec![0; 16 * spec.hidden_size * 2];
+    let host_dir = TempDir::new("host");
+    std::fs::write(host_dir.0.join(EMBEDDING_FILE), &embedding).unwrap();
+    std::fs::write(host_dir.0.join(PLE_TABLE_FILE), ple_table(spec)).unwrap();
+
+    let mut tensors = layer_tensors(spec, 0..spec.num_layers, true);
+    tensors.extend(head_tensors(spec));
+    let mut extra = vec![format!("shape hybrid_decode 0-{} 1 16 4", spec.last_layer)];
+    extra.extend(host_tensor(
+        EMBEDDING,
+        DType::Bf16,
+        &[16, spec.hidden_size as u64],
+        EMBEDDING_FILE,
+        &embedding,
+    ));
+    // 0.375 in both types.
+    let scale: (DType, &[u8]) = if f32_ple_scale {
+        (DType::F32, &0.375_f32.to_le_bytes())
+    } else {
+        (DType::Bf16, &0x3ec0_u16.to_le_bytes())
+    };
+    add_ple(spec, scale, &mut tensors, &mut extra);
+    let bytes = build_model_package(model_name, &all_states(spec), &tensors, &extra);
+    (bytes, host_dir)
 }
 
-/// Builds a lightweight synthetic `Qwen4-35B-A3B` full-model (40 layers 0..=39) package
-/// loadable on the mock SM80 driver: tiny inline payloads with `model qwen4_moe`,
-/// real PLE hash metadata + `F32` `[1]` `weight_scale`, `embed_tokens.weight [16, 2048]`,
-/// and final `lm_head`.
-fn synthetic_qwen4_full_model_package(
-    embed_bytes: &[u8],
-    ple_table: &[u8],
-    f32_ple_scale: bool,
-) -> Vec<u8> {
-    let spec = QwenModelSpec::QWEN4_35B_A3B;
-    let layer_specs = tensor_specs_for(spec);
-    let qsa_specs = qsa_tensor_specs_for(spec);
-    let head_specs = head_tensor_specs_for(spec);
-    let mut tensors: Vec<(String, DType, Vec<u64>, Layout, Vec<u8>)> = Vec::new();
-    for layer in 0..spec.num_layers {
-        let qsa = is_qsa_layer(layer);
-        for ts in &layer_specs {
-            if qsa && ts.name.starts_with("linear_attn.") {
-                continue;
-            }
-            let width = ts.dtype.byte_width() as usize;
-            tensors.push((
-                format!("layers.{layer}.{}", ts.name),
-                ts.dtype,
-                vec![1],
-                ts.layout,
-                vec![0u8; width],
-            ));
-        }
-        if qsa {
-            for ts in &qsa_specs {
-                let width = ts.dtype.byte_width() as usize;
-                tensors.push((
-                    format!("layers.{layer}.{}", ts.name),
-                    ts.dtype,
-                    vec![1],
-                    ts.layout,
-                    vec![0u8; width],
-                ));
-            }
-        }
-        if layer == 1 {
-            let i64s = |vals: &[i64]| -> Vec<u8> {
-                vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-            };
-            for (name, dt, shape, payload) in [
-                ("kv_proj.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                ("norm_key.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                ("norm_query.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                ("norm_conv.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                ("conv1d.weight", DType::Bf16, vec![1], vec![0u8; 2]),
-                (
-                    "ple_embedding.layer_multipliers",
-                    DType::I64,
-                    vec![3],
-                    i64s(&[1, 3, 5]),
-                ),
-                (
-                    "ple_embedding.ngram_heads_vocab_sizes",
-                    DType::I64,
-                    vec![16],
-                    i64s(&[1; 16]),
-                ),
-                (
-                    "ple_embedding.ngram_heads_offsets",
-                    DType::I64,
-                    vec![16],
-                    i64s(&(0..16).collect::<Vec<_>>()),
-                ),
-                ("ple_embedding.eos_token_id", DType::I64, vec![1], i64s(&[0])),
-                if f32_ple_scale {
-                    (
-                        "ple_embedding.ngram_embedding.weight_scale",
-                        DType::F32,
-                        vec![1],
-                        0.375f32.to_le_bytes().to_vec(),
-                    )
-                } else {
-                    (
-                        "ple_embedding.ngram_embedding.weight_scale",
-                        DType::Bf16,
-                        vec![1],
-                        0x3ec0u16.to_le_bytes().to_vec(),
-                    )
-                },
-            ] {
-                tensors.push((
-                    format!("layers.1.ple.{name}"),
-                    dt,
-                    shape,
-                    Layout::RowMajor,
-                    payload,
-                ));
-            }
-        }
-    }
-    for ts in &head_specs {
-        let width = ts.dtype.byte_width() as usize;
-        tensors.push((
-            ts.name.to_owned(),
-            ts.dtype,
-            vec![1],
-            ts.layout,
-            vec![0u8; width],
-        ));
-    }
-    let extra = vec![
-        format!("shape hybrid_decode 0-{} 1 16 4", spec.last_layer),
-        format!(
-            "host_tensor embed_tokens.weight bf16 16,{} row-major {EMBED_FILE} 0 {} {}",
-            spec.hidden_size,
-            embed_bytes.len(),
-            digest_hex(sha256(embed_bytes).as_bytes())
-        ),
-        "provenance embed_tokens.weight host-copy synthetic".to_owned(),
-        format!(
-            "host_tensor layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight fp8e4m3 16,{} row-major {PLE_FILE} 0 {} {}",
-            spec.ple_embed / 16,
-            ple_table.len(),
-            digest_hex(sha256(ple_table).as_bytes())
-        ),
-        "provenance layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight host-copy synthetic"
-            .to_owned(),
-    ];
-    build_model_package("synthetic", spec, true, true, &tensors, &extra)
+/// The full synthetic model loaded on the mock driver, with the directories it came from.
+pub(crate) fn synthetic_qwen4_executor<'ctx>(
+    ctx: &'ctx Context,
+    model_name: &str,
+    slots: usize,
+    cuda_graph: bool,
+) -> (Layer0Executor<'ctx>, [TempDir; 3]) {
+    let kernels = mock_layer_kernel_pack_q4();
+    let qsa = mock_qsa_kernel_pack_q4();
+    let (package, host_dir) = synthetic_qwen4_full_model_package(model_name, true);
+    let options = ExecutorOptions {
+        final_head: true,
+        layers: Some((0, 39)),
+        slots: Some(slots),
+        cuda_graph,
+        host_dir: Some(host_dir.0.clone()),
+        qsa_kernels: Some(qsa.0.clone()),
+        ..ExecutorOptions::default()
+    };
+    let (options, _) = open_host_tensors(&package, &options).unwrap();
+    let executor = load_with(ctx, &package, &kernels, &options).unwrap();
+    (executor, [kernels, qsa, host_dir])
 }
-
 
 #[test]
 fn qwen4_35b_model_spec_geometry_and_auto_detection() {
@@ -642,9 +317,7 @@ fn qwen4_35b_model_spec_geometry_and_auto_detection() {
     // 4. model qwen4_moe with mismatched Qwen3.8 state shapes (H=2560) -> error.
     let bad = build_model_package(
         "qwen4_moe",
-        QwenModelSpec::QWEN38_FLASH_NEXT,
-        false,
-        false,
+        &state_specs_for(QwenModelSpec::QWEN38_FLASH_NEXT),
         &[],
         &["shape gdn_decode 0 1 16 4".to_owned()],
     );
@@ -760,9 +433,8 @@ fn qwen4_35b_full_40_layer_and_mtp_40_strict_package_validation() {
 
 #[test]
 fn qwen4_35b_ple_host_accepts_f32_and_bf16_weight_scale() {
-    let (host_dir, embed_bytes, ple_table, _, _) = synthetic_qwen4_host_dir();
     for (f32_scale, expected) in [(true, 0.375f32), (false, 0.375f32)] {
-        let pkg_bytes = synthetic_qwen4_full_model_package(&embed_bytes, &ple_table, f32_scale);
+        let (pkg_bytes, host_dir) = synthetic_qwen4_full_model_package("synthetic", f32_scale);
         let validated = ExecutionPackage::parse(&pkg_bytes)
             .unwrap()
             .validate()
@@ -773,21 +445,24 @@ fn qwen4_35b_ple_host_accepts_f32_and_bf16_weight_scale() {
         };
         let (options, _) = open_host_tensors(&pkg_bytes, &options).unwrap();
         let host = options.host_tensors.unwrap();
-        let ple = crate::ple::PleHost::from_package(&validated, host, 1)
-            .unwrap()
-            .expect("layer 1 PLE host");
-        assert!(
-            (ple.scale - expected).abs() < 1e-6,
-            "f32_scale={f32_scale}: got {}, expected {expected}",
-            ple.scale
+        let ple = crate::ple::PleHost::from_tensor_lookup(
+            |name, host| Ok(validated.tensor_with_host(name, Some(host))),
+            host,
+            1,
+        )
+        .unwrap()
+        .expect("layer 1 PLE host");
+        // FP8 0x38 is 1.0, so its table entry is the scale itself.
+        assert_eq!(
+            crate::reference::decode_bf16(ple.bf16_lut()[0x38]),
+            expected,
+            "f32_scale={f32_scale}"
         );
     }
 }
 
 #[test]
 fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
-    use super::cuda_pack_test::edit_manifest;
-
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
     let q4 = QwenModelSpec::QWEN4_35B_A3B;
@@ -798,37 +473,20 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
     gdn_cuda::write_mock_pack_with_delta_replay(&gdn_dir.0);
     edit_manifest(&gdn_dir.0, |m| {
         for k in m["kernels"].as_array_mut().unwrap() {
-            if let Some(cs) = k["constexprs"].as_object_mut() {
-                if cs.contains_key("HV") {
-                    cs.insert("HV".into(), json!(32));
-                }
-                if cs.contains_key("CONV_DIM") {
-                    cs.insert("CONV_DIM".into(), json!(8192));
-                }
-                if cs.contains_key("VALUE_DIM") {
-                    cs.insert("VALUE_DIM".into(), json!(4096));
-                }
-                if cs.contains_key("BA_STRIDE") {
-                    cs.insert("BA_STRIDE".into(), json!(64));
-                }
-                if cs.contains_key("STRIDE_CONV_STATE_SEQ") {
-                    cs.insert("STRIDE_CONV_STATE_SEQ".into(), json!(57344));
-                }
-                if cs.contains_key("CONV_CHUNKS") {
-                    cs.insert("CONV_CHUNKS".into(), json!(64));
-                }
-                if cs.contains_key("C") {
-                    cs.insert("C".into(), json!(8192));
-                }
-            }
-            if let Some(grid) = k["grid"].as_str() {
-                let updated = grid
-                    .replace("48", "32")
+            patch_constexprs(k, |name, value| match name {
+                "HV" => 32,
+                "CONV_DIM" => 8192,
+                "VALUE_DIM" => 4096,
+                "BA_STRIDE" | "CONV_CHUNKS" => 64,
+                "STRIDE_CONV_STATE_SEQ" => 57344,
+                _ => value,
+            });
+            patch_grid(k, |grid| {
+                grid.replace("48", "32")
                     .replace("80", "64")
                     .replace(", 12,", ", 8,")
-                    .replace("(20, 1, 1)", "(16, 1, 1)");
-                k["grid"] = json!(updated);
-            }
+                    .replace("(20, 1, 1)", "(16, 1, 1)")
+            });
         }
     });
     gdn_cuda::GdnCudaBackend::load_with_spec(&ctx, &gdn_dir.0, true, true, true, q4).unwrap();
@@ -839,24 +497,14 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
     gdn_chunk_cuda::write_mock_pack_v2(&gdn_chunk_dir.0);
     edit_manifest(&gdn_chunk_dir.0, |m| {
         for k in m["kernels"].as_array_mut().unwrap() {
-            if let Some(cs) = k["constexprs"].as_object_mut() {
-                if cs.contains_key("HV") {
-                    cs.insert("HV".into(), json!(32));
-                }
-                if cs.contains_key("CONV_DIM") {
-                    cs.insert("CONV_DIM".into(), json!(8192));
-                }
-                if cs.contains_key("BA_STRIDE") {
-                    cs.insert("BA_STRIDE".into(), json!(64));
-                }
-                if cs.contains_key("STRIDE_CONV_STATE_SEQ") {
-                    cs.insert("STRIDE_CONV_STATE_SEQ".into(), json!(57344));
-                }
-            }
-            if let Some(grid) = k["grid"].as_str() {
-                let updated = grid.replace("48", "32").replace("80", "64");
-                k["grid"] = json!(updated);
-            }
+            patch_constexprs(k, |name, value| match name {
+                "HV" => 32,
+                "CONV_DIM" => 8192,
+                "BA_STRIDE" => 64,
+                "STRIDE_CONV_STATE_SEQ" => 57344,
+                _ => value,
+            });
+            patch_grid(k, |grid| grid.replace("48", "32").replace("80", "64"));
         }
     });
     gdn_chunk_cuda::GdnChunkCudaBackend::load_with_spec(&ctx, &gdn_chunk_dir.0, false, q4).unwrap();
@@ -872,52 +520,27 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
     edit_manifest(&hc_dir.0, |m| {
         for k in m["kernels"].as_array_mut().unwrap() {
             let name = k["name"].as_str().unwrap().to_owned();
-            if let Some(cs) = k["constexprs"].as_object_mut() {
-                if cs.contains_key("HC_H") {
-                    cs.insert("HC_H".into(), json!(2048));
-                }
-                if cs.contains_key("HC_R") {
-                    cs.insert("HC_R".into(), json!(256));
-                }
-                if cs.contains_key("HC_DOWN_MAX_N") {
-                    cs.insert("HC_DOWN_MAX_N".into(), json!(272));
-                }
-                if cs.contains_key("SPLIT_K") {
-                    cs.insert("SPLIT_K".into(), json!(4));
-                }
-                if cs.contains_key("CHUNKS") {
-                    cs.insert("CHUNKS".into(), json!(4));
-                }
-            }
+            patch_constexprs(k, |name, value| match name {
+                "HC_H" => 2048,
+                "HC_R" => 256,
+                "HC_DOWN_MAX_N" => 272,
+                "SPLIT_K" | "CHUNKS" => 4,
+                _ => value,
+            });
             if name == "hc_combine_norm_160_cuda" {
                 k["num_warps"] = json!(4);
             }
-            if let Some(grid) = k["grid"].as_str() {
-                let updated = grid
-                    .replace("2560", "2048")
+            patch_grid(k, |grid| {
+                grid.replace("2560", "2048")
                     .replace("40", "32")
                     .replace("10", "8")
                     .replace("70", "48")
                     .replace(", 5,", ", 4,")
-                    .replace(", 5)", ", 4)");
-                k["grid"] = json!(updated);
-            }
+                    .replace(", 5)", ", 4)")
+            });
         }
     });
-    hc_cuda::HcCudaBackend::load_with_spec(
-        &ctx,
-        &stream,
-        &hc_dir.0,
-        QwenHcCudaMode::W8a16,
-        true,
-        true,
-        true,
-        true,
-        16,
-        q4,
-    )
-    .unwrap();
-    assert!(
+    let load_hc = |spec| {
         hc_cuda::HcCudaBackend::load_with_spec(
             &ctx,
             &stream,
@@ -928,10 +551,11 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
             true,
             true,
             16,
-            q38
+            spec,
         )
-        .is_err()
-    );
+    };
+    load_hc(q4).unwrap();
+    assert!(load_hc(q38).is_err());
 
     // 4. router_cuda (EXPERTS=256, TOPK=8, H=2048, N=512, C=8192, grids "(M, 8, 1)" / "(M, 4, 1)" / "16")
     let router_dir = TempDir::new("router_cuda_q4");
@@ -939,24 +563,20 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
     edit_manifest(&router_dir.0, |m| {
         for k in m["kernels"].as_array_mut().unwrap() {
             let name = k["name"].as_str().unwrap().to_owned();
-            if let Some(cs) = k["constexprs"].as_object_mut() {
-                for (ck, cv) in cs.iter_mut() {
-                    match (ck.as_str(), cv.as_u64()) {
-                        ("EXPERTS" | "E", Some(512)) => *cv = json!(256),
-                        ("TOPK", Some(10)) => *cv = json!(8),
-                        ("H" | "HIDDEN" | "EMBED_DIM" | "PLE_DIM", Some(2560)) => *cv = json!(2048),
-                        ("N", Some(640)) => *cv = json!(512),
-                        ("C" | "CONV_DIM" | "HC_WIDTH", Some(10240)) => *cv = json!(8192),
-                        ("BA_WIDTH" | "BA_STRIDE", Some(96)) => *cv = json!(64),
-                        ("HALF_WIDTH" | "HV", Some(48)) => *cv = json!(32),
-                        ("QKVZ_WIDTH", Some(16384)) => *cv = json!(12288),
-                        ("DOWN_WIDTH", Some(336)) => *cv = json!(272),
-                        ("LOWRANK_WIDTH", Some(320)) => *cv = json!(256),
-                        ("VALUE_DIM", Some(6144)) => *cv = json!(4096),
-                        _ => {}
-                    }
-                }
-            }
+            patch_constexprs(k, |name, value| match (name, value) {
+                ("EXPERTS" | "E", 512) => 256,
+                ("TOPK", 10) => 8,
+                ("H" | "HIDDEN" | "EMBED_DIM" | "PLE_DIM", 2560) => 2048,
+                ("N", 640) => 512,
+                ("C" | "CONV_DIM" | "HC_WIDTH", 10240) => 8192,
+                ("BA_WIDTH" | "BA_STRIDE", 96) => 64,
+                ("HALF_WIDTH" | "HV", 48) => 32,
+                ("QKVZ_WIDTH", 16384) => 12288,
+                ("DOWN_WIDTH", 336) => 272,
+                ("LOWRANK_WIDTH", 320) => 256,
+                ("VALUE_DIM", 6144) => 4096,
+                _ => value,
+            });
             if matches!(
                 name.as_str(),
                 "silu_and_mul_strided_bf16_v2"
@@ -965,8 +585,8 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
             ) {
                 k["num_warps"] = json!(4);
             }
-            if let Some(grid) = k["grid"].as_str() {
-                let updated = if name.contains("ple_short_conv_prefill") {
+            patch_grid(k, |grid| {
+                if name.contains("ple_short_conv_prefill") {
                     "(cdiv(M, 8), 16, 1)".to_owned()
                 } else if name.contains("ple_short_conv_decode") {
                     grid.replace("(B, 20, 1)", "(B, 16, 1)")
@@ -979,9 +599,8 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
                 } else {
                     grid.replace("(M, 10, 1)", "(M, 8, 1)")
                         .replace("(M, 5, 1)", "(M, 4, 1)")
-                };
-                k["grid"] = json!(updated);
-            }
+                }
+            });
         }
     });
     router_cuda::RouterCudaBackend::load_with_spec(&ctx, &router_dir.0, true, true, q4).unwrap();
@@ -995,20 +614,15 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
     qsa_prefill_cuda::write_mock_pack(&qsa_pf_dir.0);
     edit_manifest(&qsa_pf_dir.0, |m| {
         for k in m["kernels"].as_array_mut().unwrap() {
-            if let Some(cs) = k["constexprs"].as_object_mut() {
-                if cs.contains_key("HEADS") {
-                    cs.insert("HEADS".into(), json!(16));
-                }
-                if cs.contains_key("QKV_STRIDE") {
-                    cs.insert("QKV_STRIDE".into(), json!(9856));
-                }
-            }
-            if let Some(grid) = k["grid"].as_str() {
-                let updated = grid
-                    .replace("(M, 6, 1)", "(M, 4, 1)")
-                    .replace("(M, 24, 1)", "(M, 16, 1)");
-                k["grid"] = json!(updated);
-            }
+            patch_constexprs(k, |name, value| match name {
+                "HEADS" => 16,
+                "QKV_STRIDE" => 9856,
+                _ => value,
+            });
+            patch_grid(k, |grid| {
+                grid.replace("(M, 6, 1)", "(M, 4, 1)")
+                    .replace("(M, 24, 1)", "(M, 16, 1)")
+            });
         }
     });
     qsa_prefill_cuda::QsaPrefillCudaBackend::load_with_spec(&ctx, &qsa_pf_dir.0, q4).unwrap();
@@ -1021,90 +635,45 @@ fn qwen4_35b_cuda_backend_abi_validation_accepts_q4_and_rejects_q38() {
     qsa_cuda::write_mock_pack(&qsa_dir.0);
     edit_manifest(&qsa_dir.0, |m| {
         for k in m["kernels"].as_array_mut().unwrap() {
-            if let Some(cs) = k["constexprs"].as_object_mut() {
-                if cs.contains_key("HEADS") {
-                    cs.insert("HEADS".into(), json!(16));
-                }
-                if cs.contains_key("QKV_STRIDE") {
-                    cs.insert("QKV_STRIDE".into(), json!(9856));
-                }
-            }
-            if let Some(grid) = k["grid"].as_str() {
-                let updated = grid
-                    .replace("(M, 33, 1)", "(M, 25, 1)")
-                    .replace("(M, 28, 1)", "(M, 20, 1)");
-                k["grid"] = json!(updated);
-            }
+            patch_constexprs(k, |name, value| match name {
+                "HEADS" => 16,
+                "QKV_STRIDE" => 9856,
+                _ => value,
+            });
+            patch_grid(k, |grid| grid.replace("(M, 33, 1)", "(M, 25, 1)"));
         }
     });
     qsa_cuda::QsaCudaBackend::load_for_with_spec(&ctx, &qsa_dir.0, true, true, q4).unwrap();
     assert!(qsa_cuda::QsaCudaBackend::load_for_with_spec(&ctx, &qsa_dir.0, true, true, q38).is_err());
-
-    // 7. topk_cuda (HIDDEN_SIZE=2048 for mtp_chain_step_link_* kernels)
-    let topk_dir = TempDir::new("topk_cuda_q4");
-    topk_cuda::write_mock_pack_v8(&topk_dir.0);
-    edit_manifest(&topk_dir.0, |m| {
-        for k in m["kernels"].as_array_mut().unwrap() {
-            if let Some(cs) = k["constexprs"].as_object_mut() {
-                if cs.contains_key("HIDDEN_SIZE") {
-                    cs.insert("HIDDEN_SIZE".into(), json!(2048));
-                }
-                if cs.contains_key("HC_WIDTH") {
-                    cs.insert("HC_WIDTH".into(), json!(8192));
-                }
-            }
-        }
-    });
-    topk_cuda::TopkCudaBackend::load_with_spec(&ctx, &topk_dir.0, q4).unwrap();
-    assert!(topk_cuda::TopkCudaBackend::load_with_spec(&ctx, &topk_dir.0, q38).is_err());
 }
 
 #[test]
 fn single_rank_native_engine_qwen4_35b_serial_prefill_decode_and_eos() {
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
-    let kernels = mock_layer_kernel_pack_q4();
-    let qsa = mock_qsa_kernel_pack_q4();
-    let (host_dir, embed_bytes, ple_table, _, _) = synthetic_qwen4_host_dir();
-    let full_pkg = synthetic_qwen4_full_model_package(&embed_bytes, &ple_table, true);
-
-    let full_opts = ExecutorOptions {
-        final_head: true,
-        pipeline_payload: false,
-        layers: Some((0, 39)),
-        slots: Some(4),
-        host_dir: Some(host_dir.0.clone()),
-        qsa_kernels: Some(qsa.0.clone()),
-        ..ExecutorOptions::default()
-    };
-    let (full_opts, _) = open_host_tensors(&full_pkg, &full_opts).unwrap();
-    let (target_exec, _) = Layer0Executor::load_timed_impl(
-        &ctx,
-        ExecutionPackage::parse(&full_pkg).unwrap(),
-        &kernels.0,
-        false,
-        &full_opts,
-    )
-    .unwrap();
-    let loaded = LoadedSingleRankEngine {
-        generator: SingleRankGenerator::new(target_exec).unwrap(),
-    };
+    let (target_exec, _dirs) = synthetic_qwen4_executor(&ctx, "synthetic", 4, false);
+    let generator = SingleRankGenerator::new(target_exec).unwrap();
     let mut config = EngineConfig::default();
     config.prefill_chunk = 4;
-    let mut engine = SingleRankNativeEngine::new(loaded, &config);
+    let mut engine = SingleRankNativeEngine::new(generator, &config);
     let mut emitted = Vec::new();
     let outcome = engine
-        .generate(&[1, 2, 3, 4, 5], 4, &[15], &mut |tokens| {
-            emitted.extend_from_slice(tokens);
-            true
-        })
+        .generate(
+            &[1, 2, 3, 4, 5],
+            4,
+            &[15],
+            &mut |tokens| {
+                emitted.extend_from_slice(tokens);
+                true
+            },
+            &mut || false,
+        )
         .unwrap();
     assert_eq!(
         outcome,
         crate::serve::engine::GenerateOutcome::Finished { stop: false }
     );
     assert_eq!(emitted.len(), 4);
-    assert!(mock::peer_copies().is_empty());
 }
 
 #[test]
@@ -1131,7 +700,7 @@ def dump(name, m):
     open(os.path.join(d, "manifest.json"), "w").write(json.dumps(m))
 dump("gdn_cuda", gdn_cuda.manifest_for_digest(sha, arch="qwen4_35b"))
 dump("gdn_chunk_cuda", gdn_chunk_cuda.manifest_for_digest(sha, arch="qwen4_35b"))
-dump("qsa_cuda", qsa_cuda.manifest_for_digest(sha, tree_sha256_hex=sha, prep_sha256_hex=sha, arch="qwen4_35b"))
+dump("qsa_cuda", qsa_cuda.manifest_for_digest(sha, prep_sha256_hex=sha, arch="qwen4_35b"))
 dump("qsa_prefill_cuda", qsa_prefill_cuda.manifest_for_digest(sha, arch="qwen4_35b"))
 dump("hc_cuda", hc_cuda.manifest_for_digest(sha, arch="qwen4_35b"))
 dump("router_cuda", router_cuda.manifest_for_digest(sha, arch="qwen4_35b"))
@@ -1190,148 +759,22 @@ dump("topk_cuda", topk_cuda.manifest_for_digest(sha, arch="qwen4_35b"))
         q4,
     )
     .expect("marlin_moe Python manifest must pass Rust Q4 ABI");
-    topk_cuda::TopkCudaBackend::load_with_spec(&ctx, &dir.0.join("topk_cuda"), q4)
+    topk_cuda::TopkCudaBackend::load(&ctx, &dir.0.join("topk_cuda"))
         .expect("topk_cuda Python manifest must pass Rust Q4 ABI");
 }
 
-fn mock_marlin_pack_q4(dual_w13_global_scale: bool) -> TempDir {
-    let dir = TempDir::new("marlin_moe_q4");
-    let gemm_arguments = json!([
-        {"name":"A","type":"*bf16"}, {"name":"B","type":"*u8"},
-        {"name":"C","type":"*bf16"}, {"name":"C_tmp","type":"*fp32"},
-        {"name":"b_bias","type":"*bf16"}, {"name":"a_scales","type":"*fp32"},
-        {"name":"scales","type":"*u8"}, {"name":"global_scale","type":"*fp32"},
-        {"name":"zp","type":"*u8"}, {"name":"sorted_token_ids","type":"*i32"},
-        {"name":"expert_ids","type":"*i32"}, {"name":"num_tokens_past_padded","type":"*i32"},
-        {"name":"topk_weights","type":"*fp32"}, {"name":"top_k","type":"i32"},
-        {"name":"mul_topk_weights","type":"i32"}, {"name":"prob_m","type":"i32"},
-        {"name":"prob_n","type":"i32"}, {"name":"prob_k","type":"i32"},
-        {"name":"locks","type":"*i32"}, {"name":"has_bias","type":"i32"},
-        {"name":"use_atomic_add","type":"i32"}, {"name":"use_fp32_reduce","type":"i32"}
-    ]);
-    let mut entries = Vec::new();
-    let marlin_digest = digest_hex(sha256(b"marlin q4 mock cubin").as_bytes());
-    for (name, k, n, threads, shared) in [
-        ("marlin_nvfp4_m8_k128_n128_t256", 128, 128, 256, 57_600),
-        ("marlin_nvfp4_m8_k64_n128_t128", 64, 128, 128, 28_928),
-        ("marlin_nvfp4_m8_k128_n64_t128", 128, 64, 128, 37_120),
-    ] {
-        let mut constexprs = json!({
-            "MOE_BLOCK_SIZE": 8, "THREAD_K": k, "THREAD_N": n,
-            "THREADS": threads, "STAGES": 4, "GROUP_BLOCKS": 1
-        });
-        if dual_w13_global_scale {
-            constexprs["dual_w13_global_scale"] = json!(1);
-        }
-        entries.push(json!({
-            "name": name, "entry_symbol": name, "arguments": gemm_arguments.clone(),
-            "hidden_arguments": [], "constexprs": constexprs,
-            "num_warps": threads / 32, "num_stages": 4,
-            "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
-            "cubin": "marlin_moe.cubin", "sha256": marlin_digest.clone()
-        }));
-    }
-    let repack_digest = digest_hex(sha256(b"repack q4 mock cubin").as_bytes());
-    for (name, arguments, warps, shared, constexprs) in [
-        (
-            "marlin_repack_nvfp4",
-            json!([
-                {"name":"input","type":"*u8"}, {"name":"output","type":"*u8"},
-                {"name":"size_k","type":"i32"}, {"name":"size_n","type":"i32"},
-                {"name":"input_expert_stride","type":"i32"},
-                {"name":"output_expert_stride","type":"i32"}
-            ]),
-            8,
-            4096,
-            json!({}),
-        ),
-        (
-            "marlin_zero_i32",
-            json!([{"name":"values","type":"*i32"}, {"name":"count","type":"i32"}]),
-            4,
-            0,
-            json!({}),
-        ),
-        (
-            "marlin_nvfp4_scale_reduce",
-            json!([
-                {"name":"scales","type":"*u8"}, {"name":"max_scaled","type":"*u32"},
-                {"name":"count","type":"i32"}
-            ]),
-            4,
-            0,
-            json!({}),
-        ),
-        (
-            "marlin_nvfp4_process_scales",
-            json!([
-                {"name":"input","type":"*u8"}, {"name":"output","type":"*u8"},
-                {"name":"max_scaled","type":"*u32"}, {"name":"groups","type":"i32"},
-                {"name":"size_n","type":"i32"}
-            ]),
-            4,
-            0,
-            json!({}),
-        ),
-        (
-            "marlin_nvfp4_process_global_scales",
-            json!([
-                {"name":"input","type":"*fp32"}, {"name":"output","type":"*fp32"},
-                {"name":"max_scaled","type":"*u32"}, {"name":"experts","type":"i32"},
-                {"name":"input_stride","type":"i32"}
-            ]),
-            4,
-            0,
-            if dual_w13_global_scale {
-                json!({"dual_w13_global_scale": 1})
-            } else {
-                json!({})
-            },
-        ),
-        (
-            "marlin_moe_align8",
-            json!([
-                {"name":"topk_ids","type":"*i32"}, {"name":"sorted_token_ids","type":"*i32"},
-                {"name":"expert_ids","type":"*i32"}, {"name":"total_tokens_post_pad","type":"*i32"},
-                {"name":"tokens","type":"i32"}, {"name":"max_num_tokens_padded","type":"*i32"},
-                {"name":"max_num_m_blocks","type":"i32"}
-            ]),
-            8,
-            0,
-            json!({"EXPERTS": 256, "TOPK": 8}),
-        ),
-    ] {
-        // Fix max_num_tokens_padded type on align8:
-        let mut args_val = arguments;
-        if name == "marlin_moe_align8" {
-            args_val[5]["type"] = json!("i32");
-        }
-        entries.push(json!({
-            "name": name, "entry_symbol": name, "arguments": args_val,
-            "hidden_arguments": [], "constexprs": constexprs, "num_warps": warps,
-            "num_stages": 4, "shared_memory_bytes": shared, "grid": "(1, 1, 1)",
-            "cubin": "repack.cubin", "sha256": repack_digest.clone()
-        }));
-    }
-    std::fs::write(dir.0.join("marlin_moe.cubin"), b"marlin q4 mock cubin").unwrap();
-    std::fs::write(dir.0.join("repack.cubin"), b"repack q4 mock cubin").unwrap();
-    let manifest = json!({
-        "format": "sm80-cuda-kernels/v1",
-        "target": {"backend": "cuda", "architecture": 80, "warp_size": 32},
-        "kernels": entries
+fn mock_marlin_pack_q4() -> TempDir {
+    let dir = marlin_kernels();
+    edit_manifest(&dir.0, |manifest| {
+        kernel(manifest, "marlin_moe_align8")["constexprs"] = json!({"EXPERTS": 256, "TOPK": 8});
     });
-    std::fs::write(
-        dir.0.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
     dir
 }
 
 fn synthetic_qwen4_two_layer_marlin_package() -> Vec<u8> {
     let spec = QwenModelSpec::QWEN4_35B_A3B;
     let layer_specs = tensor_specs_for(spec);
-    let mut tensors: Vec<(String, DType, Vec<u64>, Layout, Vec<u8>)> = Vec::new();
+    let mut tensors = Vec::new();
     for layer in 0..2u32 {
         for ts in &layer_specs {
             let (shape, payload) = match ts.name {
@@ -1374,35 +817,20 @@ fn synthetic_qwen4_two_layer_marlin_package() -> Vec<u8> {
         }
     }
     let extra = vec!["shape gdn_decode 0-1 1 16 4".to_owned()];
-    build_model_package("qwen4_moe", spec, false, false, &tensors, &extra)
+    build_model_package("qwen4_moe", &state_specs_for(spec), &tensors, &extra)
 }
 
 #[test]
 fn moe_offload_rejects_triton_and_marlin_hybrid_backends() {
-    mock::reset();
-    let ctx = Context::with_driver(mock::driver(), 0).unwrap();
-    let kernels = mock_layer_kernel_pack_q4();
-    let marlin_dir = mock_marlin_pack_q4(true);
-    let pkg = synthetic_qwen4_two_layer_marlin_package();
-
     for bad_backend in [MoeBackend::Triton, MoeBackend::MarlinHybrid] {
-        let opts = ExecutorOptions {
-            moe_backend: bad_backend,
-            moe_gpu_layers: Some(1),
-            marlin_kernels: Some(marlin_dir.0.clone()),
-            ..ExecutorOptions::default()
-        };
-        let err = Layer0Executor::load_timed_impl(
-            &ctx,
-            ExecutionPackage::parse(&pkg).unwrap(),
-            &kernels.0,
-            false,
-            &opts,
-        )
-        .err()
-        .expect("non-Marlin backend with moe_gpu_layers must be rejected");
+        let mut config = EngineConfig::default();
+        config.options.moe_backend = bad_backend;
+        config.options.moe_gpu_layers = Some(1);
+        let err = config
+            .finish()
+            .expect_err("non-Marlin backend with moe_gpu_layers must be rejected");
         assert!(
-            err.to_string().contains("--moe-gpu-layers requires --moe-backend marlin"),
+            err.contains("--moe-gpu-layers requires --moe-backend marlin"),
             "unexpected error for {bad_backend:?}: {err}"
         );
     }
@@ -1413,7 +841,7 @@ fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_strea
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
     let kernels = mock_layer_kernel_pack_q4();
-    let marlin_dir = mock_marlin_pack_q4(true);
+    let marlin_dir = mock_marlin_pack_q4();
     let marlin_fast_dir = TempDir::new("marlin_fast_q4");
     marlin_fast::write_mock_qwen_swiglu_pack(&marlin_fast_dir.0);
     let pkg = synthetic_qwen4_two_layer_marlin_package();
@@ -1421,7 +849,6 @@ fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_strea
     // 1. `--moe-gpu-layers 1` with MarlinFast + FusedSwiGLU + SinglePass + requested CudaGraph:
     //    layer 0 stays GPU-resident, layer 1 is offloaded, and whole-step CUDA graph auto-disables.
     let opts_g1 = ExecutorOptions {
-        pipeline_payload: true,
         moe_backend: MoeBackend::Marlin,
         moe_gpu_layers: Some(1),
         marlin_kernels: Some(marlin_dir.0.clone()),
@@ -1434,17 +861,12 @@ fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_strea
         slots: Some(2),
         ..ExecutorOptions::default()
     };
-    let (mut exec_g1, _) = Layer0Executor::load_timed_impl(
-        &ctx,
-        ExecutionPackage::parse(&pkg).unwrap(),
-        &kernels.0,
-        false,
-        &opts_g1,
-    )
-    .unwrap();
-    assert_eq!(exec_g1.moe_offloaded_layers(), 1);
+    let mut exec_g1 = load_with(&ctx, &pkg, &kernels, &opts_g1).unwrap();
+    let offloaded =
+        |exec: &Layer0Executor<'_>| exec.moe_offload.as_ref().unwrap().offloaded_layer_count();
+    assert_eq!(offloaded(&exec_g1), 1);
     assert!(
-        !exec_g1.cuda_graph_enabled(),
+        !exec_g1.cuda_graph,
         "whole-step CUDA graph capture must auto-disable when layers are offloaded"
     );
     for suffix in moe_offload::EXPERT_TENSOR_SUFFIXES {
@@ -1473,16 +895,8 @@ fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_strea
             request: req,
             tokens_bf16: vec![0u16; batch * hidden_dim],
             token_ids: (0..batch as i64).collect(),
-            entry_pending: None,
-            layer_inputs: Vec::new(),
-            mtp_glue: None,
-            device_inputs: false,
         };
-        if batch <= MAX_TOKENS {
-            exec_g1.step(&[req_item]).unwrap();
-        } else {
-            exec_g1.step_generation_prefill_timed(&[req_item]).unwrap();
-        }
+        exec_g1.step_generation_timed(&[req_item]).unwrap();
         exec_g1.commit(req, batch - 1).unwrap();
         let launches = mock::launches();
         // Both GPU-resident layer 0 and offloaded layer 1 must dispatch Marlin GEMMs.
@@ -1516,7 +930,6 @@ fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_strea
 
     // 2. `--moe-gpu-layers 0`: all layers offloaded, zero routed experts retained in GPU tensors.
     let opts_g0 = ExecutorOptions {
-        pipeline_payload: true,
         moe_backend: MoeBackend::Marlin,
         moe_gpu_layers: Some(0),
         marlin_kernels: Some(marlin_dir.0.clone()),
@@ -1524,15 +937,8 @@ fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_strea
         slots: Some(2),
         ..ExecutorOptions::default()
     };
-    let (mut exec_g0, _) = Layer0Executor::load_timed_impl(
-        &ctx,
-        ExecutionPackage::parse(&pkg).unwrap(),
-        &kernels.0,
-        false,
-        &opts_g0,
-    )
-    .unwrap();
-    assert_eq!(exec_g0.moe_offloaded_layers(), 2);
+    let mut exec_g0 = load_with(&ctx, &pkg, &kernels, &opts_g0).unwrap();
+    assert_eq!(offloaded(&exec_g0), 2);
     for layer in 0..2u32 {
         for suffix in moe_offload::EXPERT_TENSOR_SUFFIXES {
             assert!(
@@ -1550,16 +956,8 @@ fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_strea
             request: req0,
             tokens_bf16: vec![0u16; batch * hidden_dim],
             token_ids: (0..batch as i64).collect(),
-            entry_pending: None,
-            layer_inputs: Vec::new(),
-            mtp_glue: None,
-            device_inputs: false,
         };
-        if batch <= MAX_TOKENS {
-            exec_g0.step(&[req_item]).unwrap();
-        } else {
-            exec_g0.step_generation_prefill_timed(&[req_item]).unwrap();
-        }
+        exec_g0.step_generation_timed(&[req_item]).unwrap();
         exec_g0.commit(req0, batch - 1).unwrap();
         let align_launches = mock::launches()
             .iter()
@@ -1581,17 +979,14 @@ fn moe_offload_gpu_layers_0_and_1_skip_bulk_upload_and_run_sparse_and_full_strea
     // Flip a byte inside the inline tensor payload near the end of the package (layer 1 experts).
     let last = corrupt.len() - 1;
     corrupt[last] ^= 0xff;
-    let corrupt_err = Layer0Executor::load_timed_impl(
-        &ctx,
-        ExecutionPackage::parse(&corrupt).unwrap(),
-        &kernels.0,
-        false,
-        &opts_g1,
-    )
-    .err()
-    .expect("SinglePass must reject corrupted offloaded inline expert tensor");
+    let corrupt_err = load_with(&ctx, &corrupt, &kernels, &opts_g1)
+        .err()
+        .expect("SinglePass must reject corrupted offloaded inline expert tensor");
     assert!(
-        matches!(corrupt_err, ExecutorError::Package(PackageError::HashMismatch(_))),
+        matches!(
+            corrupt_err,
+            ExecutorError::Package(PackageError::HashMismatch(_))
+        ),
         "expected HashMismatch, got {corrupt_err:?}"
     );
 }
@@ -1601,48 +996,44 @@ fn moe_expert_cache_hits_reduce_h2d_copies_and_rejects_invalid_slot_counts() {
     mock::reset();
     let ctx = Context::with_driver(mock::driver(), 0).unwrap();
     let kernels = mock_layer_kernel_pack_q4();
-    let marlin_dir = mock_marlin_pack_q4(true);
+    let marlin_dir = mock_marlin_pack_q4();
     let pkg = synthetic_qwen4_two_layer_marlin_package();
 
     // 1. Invalid `--moe-expert-cache-slots` configurations must be cleanly rejected.
-    let invalid_cases: &[(Option<usize>, Option<usize>, &str)] = &[
-        (None, Some(16), "--moe-expert-cache-slots requires --moe-gpu-layers"),
-        (Some(0), Some(0), "model.top_k"),
-        (Some(0), Some(7), "model.top_k"),
-        (Some(0), Some(256), "model.experts"),
-        (Some(0), Some(300), "model.experts"),
-    ];
-    for &(gpu_layers, cache_slots, expected_msg) in invalid_cases {
+    let mut config = EngineConfig::default();
+    config.options.moe_backend = MoeBackend::Marlin;
+    config.options.moe_expert_cache_slots = Some(16);
+    let err = config.finish().unwrap_err();
+    assert!(
+        err.contains("--moe-expert-cache-slots requires --moe-gpu-layers"),
+        "unexpected error: {err}"
+    );
+    for (cache_slots, expected_msg) in [
+        (0, "model.top_k"),
+        (7, "model.top_k"),
+        (256, "model.experts"),
+        (300, "model.experts"),
+    ] {
         let bad_opts = ExecutorOptions {
-            pipeline_payload: true,
             moe_backend: MoeBackend::Marlin,
-            moe_gpu_layers: gpu_layers,
-            moe_expert_cache_slots: cache_slots,
+            moe_gpu_layers: Some(0),
+            moe_expert_cache_slots: Some(cache_slots),
             marlin_kernels: Some(marlin_dir.0.clone()),
             gdn_kernels: GdnKernels::ChunkPrefill,
             slots: Some(2),
             ..ExecutorOptions::default()
         };
-        let err = Layer0Executor::load_timed_impl(
-            &ctx,
-            ExecutionPackage::parse(&pkg).unwrap(),
-            &kernels.0,
-            false,
-            &bad_opts,
-        )
-        .err()
-        .unwrap_or_else(|| {
-            panic!("expected error for gpu_layers={gpu_layers:?}, cache_slots={cache_slots:?}")
-        });
+        let err = load_with(&ctx, &pkg, &kernels, &bad_opts)
+            .err()
+            .unwrap_or_else(|| panic!("expected error for cache_slots={cache_slots}"));
         assert!(
             err.to_string().contains(expected_msg),
-            "unexpected error for ({gpu_layers:?}, {cache_slots:?}): {err}"
+            "unexpected error for {cache_slots}: {err}"
         );
     }
 
     // 2. Compare VRAM footprint between uncached (`None`) and cached (`Some(16)`).
     let opts_uncached = ExecutorOptions {
-        pipeline_payload: true,
         moe_backend: MoeBackend::Marlin,
         moe_gpu_layers: Some(0),
         moe_expert_cache_slots: None,
@@ -1651,29 +1042,22 @@ fn moe_expert_cache_hits_reduce_h2d_copies_and_rejects_invalid_slot_counts() {
         slots: Some(2),
         ..ExecutorOptions::default()
     };
-    let (exec_uncached, _) = Layer0Executor::load_timed_impl(
-        &ctx,
-        ExecutionPackage::parse(&pkg).unwrap(),
-        &kernels.0,
-        false,
-        &opts_uncached,
-    )
-    .unwrap();
+    let exec_uncached = load_with(&ctx, &pkg, &kernels, &opts_uncached).unwrap();
     assert_eq!(exec_uncached.moe_expert_cache_stats(), (0, 0));
 
     let opts_cached = ExecutorOptions {
         moe_expert_cache_slots: Some(16),
         ..opts_uncached
     };
-    let (mut exec_cached, _) = Layer0Executor::load_timed_impl(
-        &ctx,
-        ExecutionPackage::parse(&pkg).unwrap(),
-        &kernels.0,
-        false,
-        &opts_cached,
-    )
-    .unwrap();
-    assert_eq!(exec_cached.moe_offloaded_layers(), 2);
+    let mut exec_cached = load_with(&ctx, &pkg, &kernels, &opts_cached).unwrap();
+    assert_eq!(
+        exec_cached
+            .moe_offload
+            .as_ref()
+            .unwrap()
+            .offloaded_layer_count(),
+        2
+    );
     let expected_cache_bytes = 2
         * moe_offload::MarlinOffloadStaging::bytes_for_slots(
             QwenModelSpec::QWEN4_35B_A3B,
@@ -1681,7 +1065,7 @@ fn moe_expert_cache_hits_reduce_h2d_copies_and_rejects_invalid_slot_counts() {
             16,
         );
     assert_eq!(
-        exec_cached.footprint().weights - exec_uncached.footprint().weights,
+        exec_cached.footprint.weights - exec_uncached.footprint.weights,
         expected_cache_bytes,
         "VRAM footprint must include exact offloaded_layers * per_layer_cache_bytes"
     );
@@ -1695,14 +1079,10 @@ fn moe_expert_cache_hits_reduce_h2d_copies_and_rejects_invalid_slot_counts() {
         request: req,
         tokens_bf16: vec![0u16; batch * hidden_dim],
         token_ids: (0..batch as i64).collect(),
-        entry_pending: None,
-        layer_inputs: Vec::new(),
-        mtp_glue: None,
-        device_inputs: false,
     };
 
     mock::clear_uploads();
-    exec_cached.step(&[make_req(1)]).unwrap();
+    exec_cached.step_generation_timed(&[make_req(1)]).unwrap();
     exec_cached.commit(req, 0).unwrap();
     let step1_uploads = mock::uploads().len();
     let (hits1, misses1) = exec_cached.moe_expert_cache_stats();
@@ -1710,7 +1090,7 @@ fn moe_expert_cache_hits_reduce_h2d_copies_and_rejects_invalid_slot_counts() {
     assert_eq!(misses1, 2);
 
     mock::clear_uploads();
-    exec_cached.step(&[make_req(1)]).unwrap();
+    exec_cached.step_generation_timed(&[make_req(1)]).unwrap();
     exec_cached.commit(req, 0).unwrap();
     let step2_uploads = mock::uploads().len();
     let (hits2, misses2) = exec_cached.moe_expert_cache_stats();
@@ -1736,7 +1116,7 @@ fn moe_expert_cache_hits_reduce_h2d_copies_and_rejects_invalid_slot_counts() {
     assert_eq!(exec_cached.moe_expert_cache_stats(), (2, 2));
 
     mock::clear_uploads();
-    exec_cached.step(&[make_req(1)]).unwrap();
+    exec_cached.step_generation_timed(&[make_req(1)]).unwrap();
     exec_cached.commit(req, 0).unwrap();
     assert_eq!(exec_cached.moe_expert_cache_stats(), (4, 2));
     assert_eq!(mock::uploads().len(), step2_uploads);

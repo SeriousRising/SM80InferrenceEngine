@@ -5,7 +5,8 @@ use super::*;
 fn sampler_respects_greedy_nucleus_temperature_presence_and_seed() {
     let logits = [2.0, 1.0, 0.0];
     let ids = [7, 3, 5];
-    let draw = |options: &Sampling, pos| sample::sample(&logits, &ids, 9, options, pos, |_| 0);
+    let draw =
+        |options: &Sampling, pos| sample::verify(&logits, &ids, 9, options, pos, |_| 0, None);
     let warm = Sampling {
         temperature: 1.0,
         seed: 42,
@@ -26,7 +27,15 @@ fn sampler_respects_greedy_nucleus_temperature_presence_and_seed() {
         ..warm
     };
     assert_eq!(
-        sample::sample(&logits, &ids, 9, &penalized, 0, |id| u32::from(id == 7)),
+        sample::verify(
+            &logits,
+            &ids,
+            9,
+            &penalized,
+            0,
+            |id| u32::from(id == 7),
+            None
+        ),
         3
     );
 

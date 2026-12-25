@@ -26,8 +26,11 @@ use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use crate::cuda::{
-    Blas, CaptureMode, Context, CublasLtTuning, DeviceBuffer, GraphExec, KernelArg, LaunchConfig,
-    PinnedBuffer, Stream, SyncEvent,
+    Blas, Context, CublasLtTuning, DeviceBuffer, Element, Function, GraphExec,
+    KernelArg, LaunchConfig, PinnedBuffer, Stream, SyncEvent,
+};
+use crate::engine_util::{
+    argmax_splits, decode_tok_s, persistent_grid_8, persistent_grid_16, ptr_or_null, upload,
 };
 use crate::executor::marlin::MarlinNvfp4Repacker;
 use crate::executor::marlin_fast::MarlinFastBackend;
@@ -73,57 +76,16 @@ pub(crate) fn select_prefill_gemm_m(
     m_u32
 }
 
-/// Persistent 128-thread argmax/GEMV grid (`8` CTAs/SM): `592` on 74 SMs, `976` on 122 SMs, `1008` on 126 SMs.
-pub(crate) fn muse_argmax_parts(sm_count: u32) -> u32 {
-    sm_count.max(1).saturating_mul(8)
-}
-
-/// Persistent 256-thread dequant/elementwise grid (`16` CTAs/SM = 2 full SM80 waves): `1184` on 74 SMs, `1952` on 122 SMs, `2016` on 126 SMs.
-pub(crate) fn muse_persistent_grid_16(blocks: usize, sm_count: u32) -> u32 {
-    (blocks as u32)
-        .min(sm_count.max(1).saturating_mul(16))
-        .max(1)
-}
-
-/// Persistent 128-thread GEMV grid (`8` CTAs/SM).
-pub(crate) fn muse_persistent_grid_8(blocks: usize, sm_count: u32) -> u32 {
-    (blocks as u32)
-        .min(sm_count.max(1).saturating_mul(8))
-        .max(1)
-}
-
-/// Dynamic Split-KV count for `mg_gqa_gated_decode_tc` (grid `[hkv, splits, ceil(M/2)]`).
-/// Preserves exact CMP 170HX (`<= 80` SMs) splits (`8` at M=1, `4` at M=16) and scales
-/// cleanly to full wave utilization on 108/122/126-SM A100 GPUs without fractional tail waves.
-pub(crate) fn muse_gqa_decode_splits(
-    sm_count: u32,
-    hkv: u32,
-    m: usize,
-    is_local_swa: bool,
-) -> u32 {
-    let sms = sm_count.max(1);
-    let hkv = hkv.max(1);
-    if m <= 1 {
-        if sms <= 80 {
-            8
-        } else if is_local_swa {
-            // SWA-2048 has 64 BC=32 tiles; 16 splits = 4 tiles/split (32 CTAs).
-            16
-        } else {
-            // Full-attention long context: 1 exact full wave (`hkv * splits == sms` or `sms-1`).
-            (sms / hkv).clamp(8, MAX_GQA_SPLITS)
-        }
-    } else if sms <= 80 {
-        4
-    } else {
-        let base = hkv.saturating_mul(m.div_ceil(2) as u32).max(1);
-        if is_local_swa {
-            // Keep >= 4 tiles/split for SWA-2048 while avoiding wave-2 tail (`7 * 16 = 112` on 122/126 SMs).
-            (sms / base).clamp(4, 16).min(MAX_GQA_SPLITS)
-        } else {
-            // Full-attention M=16 verify: target 2 waves (`15 * 16 = 240` on 122/126 SMs, zero wave-3 tail).
-            ((sms.saturating_mul(2)) / base).clamp(4, MAX_GQA_SPLITS)
-        }
+/// Split-KV count of the gated decode attention (grid `[hkv, splits, ceil(M/2)]`): fixed up to 80 SMs.
+/// Above 80 SMs only the op profiler asks, for its SWA-2048 kernel; `launch_gqa_decode` has its own counts there.
+pub(crate) fn muse_gqa_decode_splits(sm_count: u32, hkv: u32, m: usize) -> u32 {
+    match (sm_count > 80, m <= 1) {
+        (false, true) => 8,
+        (false, false) => 4,
+        // SWA-2048 has 64 BC=32 tiles; 16 splits = 4 tiles/split (32 CTAs).
+        (true, true) => 16,
+        // Keep >= 4 tiles/split while avoiding a wave-2 tail (`7 * 16 = 112` on 122/126 SMs).
+        (true, false) => (sm_count / (hkv.max(1) * m.div_ceil(2) as u32)).clamp(4, 16),
     }
 }
 
@@ -183,7 +145,7 @@ pub struct GenerateRequest {
     pub use_cuda_graphs: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GenerateStats {
     pub prompt_tokens: usize,
     pub prefix_cache_hit_tokens: usize,
@@ -346,12 +308,12 @@ fn build_image_sigs_and_ranges(
     (sigs, ranges)
 }
 
-struct Nvfp4Matrix<'ctx> {
-    weight: DeviceBuffer<'ctx, u8>,
-    scale: DeviceBuffer<'ctx, u8>,
-    global_scale: f32,
-    out_dim: usize,
-    in_dim: usize,
+pub(super) struct Nvfp4Matrix<'ctx> {
+    pub weight: DeviceBuffer<'ctx, u8>,
+    pub scale: DeviceBuffer<'ctx, u8>,
+    pub global_scale: f32,
+    pub out_dim: usize,
+    pub in_dim: usize,
 }
 
 struct MarlinMatrix<'ctx> {
@@ -576,33 +538,85 @@ pub struct MuseEngine<'ctx> {
     scratch: Scratch<'ctx>,
     prefix: PrefixState,
     use_cuda_graphs: bool,
-    graph_m1_greedy: Option<GraphExec<'ctx>>,
-    graph_m1_top64: Option<GraphExec<'ctx>>,
-    graph_m16_verify_greedy: Option<GraphExec<'ctx>>,
-    graph_m16_verify_top64: Option<GraphExec<'ctx>>,
-    graph_m16_draft_greedy: Option<GraphExec<'ctx>>,
-    graph_dflash_commit_m8: Option<GraphExec<'ctx>>,
-    graph_dflash_commit_m16: Option<GraphExec<'ctx>>,
+    graph_m1: [Option<GraphExec<'ctx>>; 2],         // greedy argmax, top-64
+    graph_m16_verify: [Option<GraphExec<'ctx>>; 2], // greedy argmax, top-64
+    graph_m16_draft: Option<GraphExec<'ctx>>,
+    graph_dflash_commit: [Option<GraphExec<'ctx>>; 2], // M padded to 8, 16
     pub load_time_s: f64,
     pub measured_vram_gib: f64,
 }
 
-fn load_bf16<'ctx>(
-    ctx: &'ctx Context,
-    stream: &Stream<'ctx>,
-    reader: &ShardedSafetensors,
-    name: &str,
-) -> Result<DeviceBuffer<'ctx, u16>, String> {
-    let (_, words) = reader.read_bf16_u16(name)?;
-    let buf = ctx.allocate::<u16>(words.len()).map_err(|e| format!("alloc {name}: {e}"))?;
-    stream
-        .copy_from_host_slice_at_async(&words, &buf, 0)
-        .map_err(|e| format!("upload {name}: {e}"))?;
-    Ok(buf)
+/// One NVFP4 tensor in host memory, as the checkpoint stores it.
+struct Nvfp4Host {
+    weight: Vec<u8>,
+    scale: Vec<u8>,
+    global_scale: f32,
 }
 
-fn read_f32_scalar(reader: &ShardedSafetensors, name: &str) -> Result<f32, String> {
-    reader.read_f32_scalar(name)
+fn read_nvfp4(reader: &ShardedSafetensors, base: &str) -> Result<Nvfp4Host, String> {
+    let (_, weight) = reader.read_u8_or_fp8(&format!("{base}.weight"))?;
+    let (_, scale) = reader.read_u8_or_fp8(&format!("{base}.weight_scale"))?;
+    let global_scale = reader.read_f32_scalar(&format!("{base}.weight_scale_2"))?;
+    Ok(Nvfp4Host {
+        weight,
+        scale,
+        global_scale,
+    })
+}
+
+/// Reads tensors that run as one matrix and stacks their rows; `mismatch` opens the error for unequal global scales.
+fn read_concat_nvfp4(
+    reader: &ShardedSafetensors,
+    bases: &[String],
+    out_dims: &[usize],
+    in_dim: usize,
+    mismatch: &str,
+) -> Result<Nvfp4Host, String> {
+    let total_out: usize = out_dims.iter().sum();
+    let mut weight = Vec::with_capacity(total_out * (in_dim / 2));
+    let mut scale = Vec::with_capacity(total_out * (in_dim / 16));
+    let mut gs0: Option<f32> = None;
+    for (base, &od) in bases.iter().zip(out_dims.iter()) {
+        let part = read_nvfp4(reader, base)?;
+        if part.weight.len() != od * (in_dim / 2) || part.scale.len() != od * (in_dim / 16) {
+            return Err(format!("shape mismatch on concat member {base}"));
+        }
+        let gs = part.global_scale;
+        if let Some(prev) = gs0 {
+            if (prev - gs).abs() > 1e-12 {
+                return Err(format!("{mismatch} on {base}: {prev} vs {gs}"));
+            }
+        } else {
+            gs0 = Some(gs);
+        }
+        weight.extend_from_slice(&part.weight);
+        scale.extend_from_slice(&part.scale);
+    }
+    Ok(Nvfp4Host {
+        weight,
+        scale,
+        global_scale: gs0.unwrap_or(1.0),
+    })
+}
+
+fn upload_nvfp4<'ctx>(
+    ctx: &'ctx Context,
+    stream: &Stream<'ctx>,
+    host: &Nvfp4Host,
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<Nvfp4Matrix<'ctx>, String> {
+    let weight = ctx.allocate::<u8>(host.weight.len()).map_err(|e| e.to_string())?;
+    let scale = ctx.allocate::<u8>(host.scale.len()).map_err(|e| e.to_string())?;
+    stream.copy_from_host_slice_at_async(&host.weight, &weight, 0).map_err(|e| e.to_string())?;
+    stream.copy_from_host_slice_at_async(&host.scale, &scale, 0).map_err(|e| e.to_string())?;
+    Ok(Nvfp4Matrix {
+        weight,
+        scale,
+        global_scale: host.global_scale,
+        out_dim,
+        in_dim,
+    })
 }
 
 fn load_nvfp4_raw<'ctx>(
@@ -613,36 +627,24 @@ fn load_nvfp4_raw<'ctx>(
     out_dim: usize,
     in_dim: usize,
 ) -> Result<Nvfp4Matrix<'ctx>, String> {
-    let (_, w_bytes) = reader.read_u8_or_fp8(&format!("{base}.weight"))?;
-    let (_, s_bytes) = reader.read_u8_or_fp8(&format!("{base}.weight_scale"))?;
-    let gs = read_f32_scalar(reader, &format!("{base}.weight_scale_2"))?;
-    if w_bytes.len() != out_dim * (in_dim / 2) {
+    let host = read_nvfp4(reader, base)?;
+    if host.weight.len() != out_dim * (in_dim / 2) {
         return Err(format!(
             "{base}.weight len {} != {}*{}",
-            w_bytes.len(),
+            host.weight.len(),
             out_dim,
             in_dim / 2
         ));
     }
-    if s_bytes.len() != out_dim * (in_dim / 16) {
+    if host.scale.len() != out_dim * (in_dim / 16) {
         return Err(format!(
             "{base}.weight_scale len {} != {}*{}",
-            s_bytes.len(),
+            host.scale.len(),
             out_dim,
             in_dim / 16
         ));
     }
-    let weight = ctx.allocate::<u8>(w_bytes.len()).map_err(|e| e.to_string())?;
-    let scale = ctx.allocate::<u8>(s_bytes.len()).map_err(|e| e.to_string())?;
-    stream.copy_from_host_slice_at_async(&w_bytes, &weight, 0).map_err(|e| e.to_string())?;
-    stream.copy_from_host_slice_at_async(&s_bytes, &scale, 0).map_err(|e| e.to_string())?;
-    Ok(Nvfp4Matrix {
-        weight,
-        scale,
-        global_scale: gs,
-        out_dim,
-        in_dim,
-    })
+    upload_nvfp4(ctx, stream, &host, out_dim, in_dim)
 }
 
 fn load_concat_nvfp4_raw<'ctx>(
@@ -653,40 +655,34 @@ fn load_concat_nvfp4_raw<'ctx>(
     out_dims: &[usize],
     in_dim: usize,
 ) -> Result<Nvfp4Matrix<'ctx>, String> {
-    let total_out: usize = out_dims.iter().sum();
-    let mut w_all = Vec::with_capacity(total_out * (in_dim / 2));
-    let mut s_all = Vec::with_capacity(total_out * (in_dim / 16));
-    let mut gs0: Option<f32> = None;
-    for (base, &od) in bases.iter().zip(out_dims.iter()) {
-        let (_, w) = reader.read_u8_or_fp8(&format!("{base}.weight"))?;
-        let (_, s) = reader.read_u8_or_fp8(&format!("{base}.weight_scale"))?;
-        let gs = read_f32_scalar(reader, &format!("{base}.weight_scale_2"))?;
-        if w.len() != od * (in_dim / 2) || s.len() != od * (in_dim / 16) {
-            return Err(format!("shape mismatch on concat member {base}"));
-        }
-        if let Some(prev) = gs0 {
-            if (prev - gs).abs() > 1e-12 {
-                return Err(format!(
-                    "weight_scale_2 mismatch across fused group on {base}: {prev} vs {gs}"
-                ));
-            }
-        } else {
-            gs0 = Some(gs);
-        }
-        w_all.extend_from_slice(&w);
-        s_all.extend_from_slice(&s);
-    }
-    let weight = ctx.allocate::<u8>(w_all.len()).map_err(|e| e.to_string())?;
-    let scale = ctx.allocate::<u8>(s_all.len()).map_err(|e| e.to_string())?;
-    stream.copy_from_host_slice_at_async(&w_all, &weight, 0).map_err(|e| e.to_string())?;
-    stream.copy_from_host_slice_at_async(&s_all, &scale, 0).map_err(|e| e.to_string())?;
-    Ok(Nvfp4Matrix {
-        weight,
-        scale,
-        global_scale: gs0.unwrap_or(1.0),
-        out_dim: total_out,
-        in_dim,
-    })
+    let mismatch = "weight_scale_2 mismatch across fused group";
+    let host = read_concat_nvfp4(reader, bases, out_dims, in_dim, mismatch)?;
+    upload_nvfp4(ctx, stream, &host, out_dims.iter().sum(), in_dim)
+}
+
+/// Expands NVFP4 weights to BF16.
+pub(super) fn launch_nvfp4_dequant<'ctx>(
+    stream: &Stream<'ctx>,
+    k: &MuseKernels<'ctx>,
+    mat: &Nvfp4Matrix<'ctx>,
+    dst: &DeviceBuffer<'ctx, u16>,
+    sm_count: u32,
+) -> Result<(), String> {
+    let g8 = (mat.out_dim * mat.in_dim) / 8;
+    stream
+        .launch(
+            &k.nvfp4_dequant_bf16_2d,
+            LaunchConfig::one_dimensional(persistent_grid_16(g8.div_ceil(256), sm_count), 256),
+            &[
+                mat.weight.as_arg(),
+                mat.scale.as_arg(),
+                KernelArg::from(mat.global_scale),
+                dst.as_arg(),
+                KernelArg::from(mat.out_dim as i32),
+                KernelArg::from(mat.in_dim as i32),
+            ],
+        )
+        .map_err(|e| e.to_string())
 }
 
 fn repack_nvfp4<'ctx>(
@@ -710,6 +706,110 @@ fn repack_nvfp4<'ctx>(
         global_scale,
         out_dim: raw.out_dim,
         in_dim: raw.in_dim,
+    })
+}
+
+/// Repacks MLP gate and up into the interleaved matrix of the fused SwiGLU kernels; `what` names it in errors.
+fn repack_gate_up<'ctx>(
+    stream: &Stream<'ctx>,
+    repacker: &MarlinNvfp4Repacker<'ctx>,
+    marlin_fast: &MarlinFastBackend<'ctx>,
+    gate: &Nvfp4Matrix<'ctx>,
+    up: &Nvfp4Matrix<'ctx>,
+    what: &str,
+) -> Result<MarlinMatrix<'ctx>, String> {
+    let (weight, scales, global_scale) = repacker
+        .repack_gate_up_interleaved(
+            stream,
+            marlin_fast,
+            &gate.weight,
+            &gate.scale,
+            gate.global_scale,
+            &up.weight,
+            &up.scale,
+            up.global_scale,
+            gate.out_dim,
+            gate.in_dim,
+        )
+        .map_err(|e| format!("{what}: {e}"))?;
+    Ok(MarlinMatrix {
+        weight,
+        scales,
+        global_scale,
+        out_dim: gate.out_dim * 2,
+        in_dim: gate.in_dim,
+    })
+}
+
+/// KV ring length of layer `i` (0 on global layers, which keep every position) and the cache rows to allocate.
+fn kv_ring_and_slots(
+    cfg: &MuseGlimmerConfig,
+    i: usize,
+    max_prefill_chunk: usize,
+    max_context: usize,
+) -> (usize, usize) {
+    match cfg.layer_types[i] {
+        MuseLayerKind::SlidingAttention => {
+            let ring = cfg.sliding_window + max_prefill_chunk;
+            (ring, ring)
+        }
+        MuseLayerKind::FullAttention => (0, max_context),
+    }
+}
+
+/// Reads `count` layers on 2 to 4 `pread` threads and passes them to `load` in layer order.
+fn load_layers_in_order<T: Send>(
+    count: usize,
+    loader: &str,
+    read: impl Fn(usize) -> Result<T, String> + Sync,
+    mut load: impl FnMut(usize, T) -> Result<(), String>,
+) -> Result<(), String> {
+    let next_read = AtomicUsize::new(0);
+    let read_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(4);
+    // Strict credit-bounded pipeline: max 4 in-flight layers across readers + reorder map!
+    let (credit_tx, credit_rx) = mpsc::sync_channel::<()>(4);
+    for _ in 0..4 {
+        let _ = credit_tx.send(());
+    }
+    let credit_rx = Mutex::new(credit_rx);
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel::<Result<(usize, T), String>>(4);
+        for _ in 0..read_threads {
+            let tx = tx.clone();
+            let (next_read, credit_rx, read) = (&next_read, &credit_rx, &read);
+            scope.spawn(move || loop {
+                if credit_rx.lock().unwrap().recv().is_err() {
+                    break;
+                }
+                let i = next_read.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
+                if tx.send(read(i).map(|layer| (i, layer))).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+
+        let mut ready: BTreeMap<usize, T> = BTreeMap::new();
+        for expected in 0..count {
+            let layer = loop {
+                if let Some(layer) = ready.remove(&expected) {
+                    break layer;
+                }
+                let (i, layer) = rx
+                    .recv()
+                    .map_err(|_| format!("{loader} exited before layer {expected}"))??;
+                ready.insert(i, layer);
+            };
+            let _ = credit_tx.send(());
+            load(expected, layer)?;
+        }
+        drop(credit_tx);
+        Ok(())
     })
 }
 
@@ -839,6 +939,19 @@ impl<'ctx> MuseEngine<'ctx> {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim; // 256
         let v_size = cfg.vocab_size; // 202048
 
+        let sm_count = ctx.sm_count();
+        let load_vision = |reader: &ShardedSafetensors| {
+            MuseVisionEncoder::load(
+                ctx,
+                &stream,
+                &kernels,
+                reader,
+                cfg.vision.clone(),
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+            )
+        };
+
         let (marlin_fast, embed_tokens, final_norm, lm_head, layers, resident_bf16_all, vision, dflash) = if is_puli {
             if config.dflash2_dir.is_some() {
                 return Err("DFlash-2 assistant is not supported on Puli glimmer-ternary-v1 checkpoints".to_owned());
@@ -852,23 +965,9 @@ impl<'ctx> MuseEngine<'ctx> {
                 config.max_context,
                 max_prefill_chunk,
             )?;
-            let vision = if config.load_vision {
-                if let Some(ref vdir) = config.vision_dir {
-                    let vreader = ShardedSafetensors::open(vdir)?;
-                    Some(MuseVisionEncoder::load(
-                        ctx,
-                        &stream,
-                        &kernels,
-                        &vreader,
-                        cfg.vision.clone(),
-                        cfg.hidden_size,
-                        cfg.rms_norm_eps,
-                    )?)
-                } else {
-                    None
-                }
-            } else {
-                None
+            let vision = match config.vision_dir {
+                Some(ref vdir) if config.load_vision => Some(load_vision(&ShardedSafetensors::open(vdir)?)?),
+                _ => None,
             };
             (None, embed_tokens, final_norm, lm_head, layers, true, vision, None)
         } else {
@@ -888,56 +987,34 @@ impl<'ctx> MuseEngine<'ctx> {
             v_size,
             h,
         )?);
-        let final_norm = load_bf16(ctx, &stream, &reader, "model.language_model.norm.weight")?;
+        let norm_name = "model.language_model.norm.weight";
+        let final_norm = upload(ctx, &stream, &reader.read_bf16_u16(norm_name)?.1, norm_name)?;
 
         // Read & upload lm_head ONCE (padded to 202240 for Marlin NVFP4; saves 0.705 GiB VRAM & ~0.6s startup!).
         let lm_head_marlin = {
-            let (_, mut w_pad) = reader.read_u8_or_fp8("lm_head.weight")?;
-            let (_, mut s_pad) = reader.read_u8_or_fp8("lm_head.weight_scale")?;
-            let gs = read_f32_scalar(&reader, "lm_head.weight_scale_2")?;
-            if w_pad.len() != v_size * (h / 2) || s_pad.len() != v_size * (h / 16) {
+            let mut host = read_nvfp4(&reader, "lm_head")?;
+            if host.weight.len() != v_size * (h / 2) || host.scale.len() != v_size * (h / 16) {
                 return Err(format!(
                     "lm_head shape mismatch: w={} s={}",
-                    w_pad.len(),
-                    s_pad.len()
+                    host.weight.len(),
+                    host.scale.len()
                 ));
             }
-            w_pad.resize(LM_HEAD_MARLIN_N * (h / 2), 0u8);
-            s_pad.resize(LM_HEAD_MARLIN_N * (h / 16), 0u8);
-            let d_w = ctx.allocate::<u8>(w_pad.len()).map_err(|e| e.to_string())?;
-            let d_s = ctx.allocate::<u8>(s_pad.len()).map_err(|e| e.to_string())?;
-            stream.copy_from_host_slice_at_async(&w_pad, &d_w, 0).map_err(|e| e.to_string())?;
-            stream.copy_from_host_slice_at_async(&s_pad, &d_s, 0).map_err(|e| e.to_string())?;
-            let tmp = Nvfp4Matrix {
-                weight: d_w,
-                scale: d_s,
-                global_scale: gs,
-                out_dim: LM_HEAD_MARLIN_N,
-                in_dim: h,
-            };
-            let repacked = repack_nvfp4(&stream, &repacker, &tmp)?;
+            host.weight.resize(LM_HEAD_MARLIN_N * (h / 2), 0u8);
+            host.scale.resize(LM_HEAD_MARLIN_N * (h / 16), 0u8);
+            let raw = upload_nvfp4(ctx, &stream, &host, LM_HEAD_MARLIN_N, h)?;
+            let repacked = repack_nvfp4(&stream, &repacker, &raw)?;
             stream.synchronize().map_err(|e| e.to_string())?;
             repacked
         };
 
-        // Load 52 target layers using 4 parallel `pread` reader threads feeding GPU upload + Marlin repack.
+        // Load 52 target layers using parallel `pread` reader threads feeding GPU upload + Marlin repack.
         struct RawTargetLayerHost {
-            idx: usize,
-            qkvg_w: Vec<u8>,
-            qkvg_s: Vec<u8>,
-            qkvg_gs: f32,
-            o_w: Vec<u8>,
-            o_s: Vec<u8>,
-            o_gs: f32,
-            gate_w: Vec<u8>,
-            gate_s: Vec<u8>,
-            gate_gs: f32,
-            up_w: Vec<u8>,
-            up_s: Vec<u8>,
-            up_gs: f32,
-            down_w: Vec<u8>,
-            down_s: Vec<u8>,
-            down_gs: f32,
+            qkvg: Nvfp4Host,
+            o: Nvfp4Host,
+            gate: Nvfp4Host,
+            up: Nvfp4Host,
+            down: Nvfp4Host,
             input_ln: Vec<u16>,
             post_attn_ln: Vec<u16>,
             pre_ffn_ln: Vec<u16>,
@@ -946,67 +1023,32 @@ impl<'ctx> MuseEngine<'ctx> {
 
         let read_raw_layer = |i: usize| -> Result<RawTargetLayerHost, String> {
             let p = format!("model.language_model.layers.{i}");
-            let qkvg_bases = [
-                format!("{p}.self_attn.q_proj"),
-                format!("{p}.self_attn.k_proj"),
-                format!("{p}.self_attn.v_proj"),
-                format!("{p}.self_attn.gate_proj"),
-            ];
-            let qkvg_dims = [q_dim, kv_dim, kv_dim, q_dim];
-            let total_qkvg: usize = qkvg_dims.iter().sum();
-            let mut qkvg_w = Vec::with_capacity(total_qkvg * (h / 2));
-            let mut qkvg_s = Vec::with_capacity(total_qkvg * (h / 16));
-            let mut qkvg_gs: Option<f32> = None;
-            for (base, &od) in qkvg_bases.iter().zip(qkvg_dims.iter()) {
-                let (_, w) = reader.read_u8_or_fp8(&format!("{base}.weight"))?;
-                let (_, s) = reader.read_u8_or_fp8(&format!("{base}.weight_scale"))?;
-                let gs = read_f32_scalar(&reader, &format!("{base}.weight_scale_2"))?;
-                if w.len() != od * (h / 2) || s.len() != od * (h / 16) {
-                    return Err(format!("shape mismatch on concat member {base}"));
-                }
-                if let Some(prev) = qkvg_gs {
-                    if (prev - gs).abs() > 1e-12 {
-                        return Err(format!("weight_scale_2 mismatch on {base}: {prev} vs {gs}"));
-                    }
-                } else {
-                    qkvg_gs = Some(gs);
-                }
-                qkvg_w.extend_from_slice(&w);
-                qkvg_s.extend_from_slice(&s);
-            }
-            let (_, o_w) = reader.read_u8_or_fp8(&format!("{p}.self_attn.o_proj.weight"))?;
-            let (_, o_s) = reader.read_u8_or_fp8(&format!("{p}.self_attn.o_proj.weight_scale"))?;
-            let o_gs = read_f32_scalar(&reader, &format!("{p}.self_attn.o_proj.weight_scale_2"))?;
-            let (_, gate_w) = reader.read_u8_or_fp8(&format!("{p}.mlp.gate_proj.weight"))?;
-            let (_, gate_s) = reader.read_u8_or_fp8(&format!("{p}.mlp.gate_proj.weight_scale"))?;
-            let gate_gs = read_f32_scalar(&reader, &format!("{p}.mlp.gate_proj.weight_scale_2"))?;
-            let (_, up_w) = reader.read_u8_or_fp8(&format!("{p}.mlp.up_proj.weight"))?;
-            let (_, up_s) = reader.read_u8_or_fp8(&format!("{p}.mlp.up_proj.weight_scale"))?;
-            let up_gs = read_f32_scalar(&reader, &format!("{p}.mlp.up_proj.weight_scale_2"))?;
-            let (_, down_w) = reader.read_u8_or_fp8(&format!("{p}.mlp.down_proj.weight"))?;
-            let (_, down_s) = reader.read_u8_or_fp8(&format!("{p}.mlp.down_proj.weight_scale"))?;
-            let down_gs = read_f32_scalar(&reader, &format!("{p}.mlp.down_proj.weight_scale_2"))?;
+            let qkvg = read_concat_nvfp4(
+                &reader,
+                &[
+                    format!("{p}.self_attn.q_proj"),
+                    format!("{p}.self_attn.k_proj"),
+                    format!("{p}.self_attn.v_proj"),
+                    format!("{p}.self_attn.gate_proj"),
+                ],
+                &[q_dim, kv_dim, kv_dim, q_dim],
+                h,
+                "weight_scale_2 mismatch",
+            )?;
+            let o = read_nvfp4(&reader, &format!("{p}.self_attn.o_proj"))?;
+            let gate = read_nvfp4(&reader, &format!("{p}.mlp.gate_proj"))?;
+            let up = read_nvfp4(&reader, &format!("{p}.mlp.up_proj"))?;
+            let down = read_nvfp4(&reader, &format!("{p}.mlp.down_proj"))?;
             let (_, input_ln) = reader.read_bf16_u16(&format!("{p}.input_layernorm.weight"))?;
             let (_, post_attn_ln) = reader.read_bf16_u16(&format!("{p}.post_attention_layernorm.weight"))?;
             let (_, pre_ffn_ln) = reader.read_bf16_u16(&format!("{p}.pre_feedforward_layernorm.weight"))?;
             let (_, post_ffn_ln) = reader.read_bf16_u16(&format!("{p}.post_feedforward_layernorm.weight"))?;
             Ok(RawTargetLayerHost {
-                idx: i,
-                qkvg_w,
-                qkvg_s,
-                qkvg_gs: qkvg_gs.unwrap_or(1.0),
-                o_w,
-                o_s,
-                o_gs,
-                gate_w,
-                gate_s,
-                gate_gs,
-                up_w,
-                up_s,
-                up_gs,
-                down_w,
-                down_s,
-                down_gs,
+                qkvg,
+                o,
+                gate,
+                up,
+                down,
                 input_ln,
                 post_attn_ln,
                 pre_ffn_ln,
@@ -1014,26 +1056,12 @@ impl<'ctx> MuseEngine<'ctx> {
             })
         };
 
-        let upload_nvfp4 = |w: &[u8], s: &[u8], gs: f32, out_dim: usize, in_dim: usize| -> Result<Nvfp4Matrix<'ctx>, String> {
-            let weight = ctx.allocate::<u8>(w.len()).map_err(|e| e.to_string())?;
-            let scale = ctx.allocate::<u8>(s.len()).map_err(|e| e.to_string())?;
-            stream.copy_from_host_slice_at_async(w, &weight, 0).map_err(|e| e.to_string())?;
-            stream.copy_from_host_slice_at_async(s, &scale, 0).map_err(|e| e.to_string())?;
-            Ok(Nvfp4Matrix {
-                weight,
-                scale,
-                global_scale: gs,
-                out_dim,
-                in_dim,
-            })
-        };
         let upload_bf16 = |words: &[u16]| -> Result<DeviceBuffer<'ctx, u16>, String> {
             let buf = ctx.allocate::<u16>(words.len()).map_err(|e| e.to_string())?;
             stream.copy_from_host_slice_at_async(words, &buf, 0).map_err(|e| e.to_string())?;
             Ok(buf)
         };
 
-        let sm_count_load = ctx.sm_count();
         let resident_bf16_gateup = match std::env::var("MUSE_RESIDENT_BF16_GATEUP").ok().as_deref() {
             Some("0") | Some("false") => false,
             Some("1") | Some("true") => true,
@@ -1044,199 +1072,76 @@ impl<'ctx> MuseEngine<'ctx> {
             Some("1") | Some("true") => true,
             _ => is_80g && resident_bf16_gateup,
         };
-        let dequant_to_bf16 = |raw: &Nvfp4Matrix<'ctx>| -> Result<DeviceBuffer<'ctx, u16>, String> {
-            let out = ctx
-                .allocate::<u16>(raw.out_dim * raw.in_dim)
-                .map_err(|e| e.to_string())?;
-            let g8 = (raw.out_dim * raw.in_dim) / 8;
-            let grid = muse_persistent_grid_16(g8.div_ceil(256), sm_count_load);
-            stream
-                .launch(
-                    &kernels.nvfp4_dequant_bf16_2d,
-                    LaunchConfig::one_dimensional(grid, 256),
-                    &[
-                        raw.weight.as_arg(),
-                        raw.scale.as_arg(),
-                        KernelArg::from(raw.global_scale),
-                        out.as_arg(),
-                        KernelArg::from(raw.out_dim as i32),
-                        KernelArg::from(raw.in_dim as i32),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-            Ok(out)
-        };
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        let num_layers = cfg.num_hidden_layers;
-        let next_read = AtomicUsize::new(0);
-        let read_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
-            .unwrap_or(4);
         let mut pending_raw_drop: Vec<Nvfp4Matrix<'ctx>> = Vec::new();
-        // Strict credit-bounded pipeline: max 4 in-flight layers across readers + reorder map!
-        let (credit_tx, credit_rx) = mpsc::sync_channel::<()>(4);
-        for _ in 0..4 {
-            let _ = credit_tx.send(());
-        }
-        let credit_rx = Mutex::new(credit_rx);
-        std::thread::scope(|scope| -> Result<(), String> {
-            let (tx, rx) = mpsc::sync_channel::<Result<RawTargetLayerHost, String>>(4);
-            for _ in 0..read_threads {
-                let tx_t = tx.clone();
-                let next_ref = &next_read;
-                let credit_ref = &credit_rx;
-                let read_fn = &read_raw_layer;
-                scope.spawn(move || loop {
-                    if credit_ref.lock().unwrap().recv().is_err() {
-                        break;
-                    }
-                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if i >= num_layers {
-                        break;
-                    }
-                    let res = read_fn(i);
-                    if tx_t.send(res).is_err() {
-                        break;
-                    }
-                });
-            }
-            drop(tx);
-
-            let mut ready: BTreeMap<usize, RawTargetLayerHost> = BTreeMap::new();
-            for expected in 0..num_layers {
-                let raw_layer = loop {
-                    if let Some(rl) = ready.remove(&expected) {
-                        break rl;
-                    }
-                    let item = rx
-                        .recv()
-                        .map_err(|_| format!("parallel layer loader exited before layer {expected}"))??;
-                    if item.idx == expected {
-                        break item;
-                    }
-                    ready.insert(item.idx, item);
-                };
-                let _ = credit_tx.send(());
-
-                let i = raw_layer.idx;
-                let kind = cfg.layer_types[i];
-                let rope_theta = cfg.layer_rope_theta[i];
-                let kv_ring_len = match kind {
-                    MuseLayerKind::SlidingAttention => cfg.sliding_window + max_prefill_chunk,
-                    MuseLayerKind::FullAttention => 0,
-                };
-                let kv_slots = if kv_ring_len > 0 {
-                    kv_ring_len
-                } else {
-                    config.max_context
-                };
-
-                let qkvg_raw = upload_nvfp4(
-                    &raw_layer.qkvg_w,
-                    &raw_layer.qkvg_s,
-                    raw_layer.qkvg_gs,
-                    2 * q_dim + 2 * kv_dim,
-                    h,
-                )?;
-                let qkvg_marlin = repack_nvfp4(&stream, &repacker, &qkvg_raw)?;
-                let qkvg_pre = if resident_bf16_all {
-                    let b = dequant_to_bf16(&qkvg_raw)?;
-                    pending_raw_drop.push(qkvg_raw);
-                    PrefillWeight::ResidentBf16(b)
-                } else {
-                    PrefillWeight::Raw(qkvg_raw)
-                };
-
-                let o_raw = upload_nvfp4(&raw_layer.o_w, &raw_layer.o_s, raw_layer.o_gs, h, q_dim)?;
-                let o_marlin = repack_nvfp4(&stream, &repacker, &o_raw)?;
-                let o_proj_pre = if resident_bf16_all {
-                    let b = dequant_to_bf16(&o_raw)?;
-                    pending_raw_drop.push(o_raw);
-                    PrefillWeight::ResidentBf16(b)
-                } else {
-                    PrefillWeight::Raw(o_raw)
-                };
-
-                let gate_raw = upload_nvfp4(&raw_layer.gate_w, &raw_layer.gate_s, raw_layer.gate_gs, inter, h)?;
-                let up_raw = upload_nvfp4(&raw_layer.up_w, &raw_layer.up_s, raw_layer.up_gs, inter, h)?;
-                let (gu_w, gu_s, gu_gs) = repacker
-                    .repack_gate_up_interleaved(
-                        &stream,
-                        &marlin_fast,
-                        &gate_raw.weight,
-                        &gate_raw.scale,
-                        gate_raw.global_scale,
-                        &up_raw.weight,
-                        &up_raw.scale,
-                        up_raw.global_scale,
-                        inter,
-                        h,
-                    )
-                    .map_err(|e| format!("marlin repack w13 L{i}: {e}"))?;
-                let mlp_gate_up_marlin = MarlinMatrix {
-                    weight: gu_w,
-                    scales: gu_s,
-                    global_scale: gu_gs,
-                    out_dim: inter * 2,
-                    in_dim: h,
-                };
-
-                let (mlp_gate_pre, mlp_up_pre) = if resident_bf16_all || resident_bf16_gateup {
-                    let g_bf16 = dequant_to_bf16(&gate_raw)?;
-                    let u_bf16 = dequant_to_bf16(&up_raw)?;
-                    pending_raw_drop.push(gate_raw);
-                    pending_raw_drop.push(up_raw);
-                    (
-                        PrefillWeight::ResidentBf16(g_bf16),
-                        PrefillWeight::ResidentBf16(u_bf16),
-                    )
-                } else {
-                    (PrefillWeight::Raw(gate_raw), PrefillWeight::Raw(up_raw))
-                };
-
-                let down_raw = upload_nvfp4(&raw_layer.down_w, &raw_layer.down_s, raw_layer.down_gs, h, inter)?;
-                let down_marlin = repack_nvfp4(&stream, &repacker, &down_raw)?;
-                let mlp_down_pre = if resident_bf16_all {
-                    let b = dequant_to_bf16(&down_raw)?;
-                    pending_raw_drop.push(down_raw);
-                    PrefillWeight::ResidentBf16(b)
-                } else {
-                    PrefillWeight::Raw(down_raw)
-                };
-
-                if pending_raw_drop.len() >= 10 {
-                    stream.synchronize().map_err(|e| e.to_string())?;
-                    pending_raw_drop.clear();
+        load_layers_in_order(cfg.num_hidden_layers, "parallel layer loader", read_raw_layer, |i, host| {
+            let (kv_ring_len, kv_slots) =
+                kv_ring_and_slots(&cfg, i, max_prefill_chunk, config.max_context);
+            // Prefill reads either the NVFP4 upload or a BF16 copy that stays resident.
+            let mut prefill_weight = |raw: Nvfp4Matrix<'ctx>, resident: bool| -> Result<PrefillWeight<'ctx>, String> {
+                if !resident {
+                    return Ok(PrefillWeight::Raw(raw));
                 }
+                let bf16 = ctx
+                    .allocate::<u16>(raw.out_dim * raw.in_dim)
+                    .map_err(|e| e.to_string())?;
+                launch_nvfp4_dequant(&stream, &kernels, &raw, &bf16, sm_count)?;
+                pending_raw_drop.push(raw);
+                Ok(PrefillWeight::ResidentBf16(bf16))
+            };
 
-                let k_cache = ctx.allocate::<u16>(kv_slots * kv_dim).map_err(|e| e.to_string())?;
-                let v_cache = ctx.allocate::<u16>(kv_slots * kv_dim).map_err(|e| e.to_string())?;
+            let qkvg_raw = upload_nvfp4(ctx, &stream, &host.qkvg, 2 * q_dim + 2 * kv_dim, h)?;
+            let qkvg = repack_nvfp4(&stream, &repacker, &qkvg_raw)?;
+            let qkvg_pre = prefill_weight(qkvg_raw, resident_bf16_all)?;
 
-                layers.push(TargetLayer {
-                    kind,
-                    rope_theta,
-                    kv_ring_len,
-                    qkvg_out_dim: qkvg_marlin.out_dim,
-                    input_ln: upload_bf16(&raw_layer.input_ln)?,
-                    post_attn_ln: upload_bf16(&raw_layer.post_attn_ln)?,
-                    pre_ffn_ln: upload_bf16(&raw_layer.pre_ffn_ln)?,
-                    post_ffn_ln: upload_bf16(&raw_layer.post_ffn_ln)?,
-                    qkvg_pre,
-                    o_proj_pre,
-                    mlp_gate_pre,
-                    mlp_up_pre,
-                    mlp_down_pre,
-                    decode: TargetDecodeWeights::Marlin {
-                        qkvg: qkvg_marlin,
-                        o_proj: o_marlin,
-                        mlp_gate_up: mlp_gate_up_marlin,
-                        mlp_down: down_marlin,
-                    },
-                    k_cache,
-                    v_cache,
-                });
+            let o_raw = upload_nvfp4(ctx, &stream, &host.o, h, q_dim)?;
+            let o_proj = repack_nvfp4(&stream, &repacker, &o_raw)?;
+            let o_proj_pre = prefill_weight(o_raw, resident_bf16_all)?;
+
+            let gate_raw = upload_nvfp4(ctx, &stream, &host.gate, inter, h)?;
+            let up_raw = upload_nvfp4(ctx, &stream, &host.up, inter, h)?;
+            let what = format!("marlin repack w13 L{i}");
+            let mlp_gate_up =
+                repack_gate_up(&stream, &repacker, &marlin_fast, &gate_raw, &up_raw, &what)?;
+            let resident_gate_up = resident_bf16_all || resident_bf16_gateup;
+            let mlp_gate_pre = prefill_weight(gate_raw, resident_gate_up)?;
+            let mlp_up_pre = prefill_weight(up_raw, resident_gate_up)?;
+
+            let down_raw = upload_nvfp4(ctx, &stream, &host.down, h, inter)?;
+            let mlp_down = repack_nvfp4(&stream, &repacker, &down_raw)?;
+            let mlp_down_pre = prefill_weight(down_raw, resident_bf16_all)?;
+
+            if pending_raw_drop.len() >= 10 {
+                stream.synchronize().map_err(|e| e.to_string())?;
+                pending_raw_drop.clear();
             }
-            drop(credit_tx);
+
+            let k_cache = ctx.allocate::<u16>(kv_slots * kv_dim).map_err(|e| e.to_string())?;
+            let v_cache = ctx.allocate::<u16>(kv_slots * kv_dim).map_err(|e| e.to_string())?;
+
+            layers.push(TargetLayer {
+                kind: cfg.layer_types[i],
+                rope_theta: cfg.layer_rope_theta[i],
+                kv_ring_len,
+                qkvg_out_dim: qkvg.out_dim,
+                input_ln: upload_bf16(&host.input_ln)?,
+                post_attn_ln: upload_bf16(&host.post_attn_ln)?,
+                pre_ffn_ln: upload_bf16(&host.pre_ffn_ln)?,
+                post_ffn_ln: upload_bf16(&host.post_ffn_ln)?,
+                qkvg_pre,
+                o_proj_pre,
+                mlp_gate_pre,
+                mlp_up_pre,
+                mlp_down_pre,
+                decode: TargetDecodeWeights::Marlin {
+                    qkvg,
+                    o_proj,
+                    mlp_gate_up,
+                    mlp_down,
+                },
+                k_cache,
+                v_cache,
+            });
             Ok(())
         })?;
         if !pending_raw_drop.is_empty() {
@@ -1244,31 +1149,10 @@ impl<'ctx> MuseEngine<'ctx> {
             pending_raw_drop.clear();
         }
 
-        let vision = if config.load_vision {
-            if let Some(ref vdir) = config.vision_dir {
-                let vreader = ShardedSafetensors::open(vdir)?;
-                Some(MuseVisionEncoder::load(
-                    ctx,
-                    &stream,
-                    &kernels,
-                    &vreader,
-                    cfg.vision.clone(),
-                    cfg.hidden_size,
-                    cfg.rms_norm_eps,
-                )?)
-            } else {
-                Some(MuseVisionEncoder::load(
-                    ctx,
-                    &stream,
-                    &kernels,
-                    &reader,
-                    cfg.vision.clone(),
-                    cfg.hidden_size,
-                    cfg.rms_norm_eps,
-                )?)
-            }
-        } else {
-            None
+        let vision = match config.vision_dir {
+            _ if !config.load_vision => None,
+            Some(ref vdir) => Some(load_vision(&ShardedSafetensors::open(vdir)?)?),
+            None => Some(load_vision(&reader)?),
         };
 
         let dflash = if let Some(ref d_dir) = config.dflash2_dir {
@@ -1295,8 +1179,7 @@ impl<'ctx> MuseEngine<'ctx> {
         )
         };
 
-        let sm_count = ctx.sm_count();
-        let num_argmax_parts = muse_argmax_parts(sm_count);
+        let num_argmax_parts = argmax_splits(sm_count);
 
         let d_down_acc = ctx.allocate::<f32>(h).map_err(|e| e.to_string())?;
         let zero_down = vec![0.0f32; h];
@@ -1466,13 +1349,10 @@ impl<'ctx> MuseEngine<'ctx> {
             scratch,
             prefix: PrefixState::default(),
             use_cuda_graphs: config.use_cuda_graphs,
-            graph_m1_greedy: None,
-            graph_m1_top64: None,
-            graph_m16_verify_greedy: None,
-            graph_m16_verify_top64: None,
-            graph_m16_draft_greedy: None,
-            graph_dflash_commit_m8: None,
-            graph_dflash_commit_m16: None,
+            graph_m1: [None, None],
+            graph_m16_verify: [None, None],
+            graph_m16_draft: None,
+            graph_dflash_commit: [None, None],
             load_time_s,
             measured_vram_gib,
         };
@@ -1576,7 +1456,6 @@ impl<'ctx> MuseEngine<'ctx> {
             d: Vec<u16>,
         }
         struct RawPuliLayerHost {
-            idx: usize,
             q_proj: RawTernaryHost,
             k_proj: RawQuadHost,
             v_proj: RawQuadHost,
@@ -1612,7 +1491,6 @@ impl<'ctx> MuseEngine<'ctx> {
             let (_, pre_ffn_ln) = scales_reader.read_bf16_u16(&format!("{i}.pre_feedforward_layernorm.weight"))?;
             let (_, post_ffn_ln) = scales_reader.read_bf16_u16(&format!("{i}.post_feedforward_layernorm.weight"))?;
             Ok(RawPuliLayerHost {
-                idx: i,
                 q_proj: read_tern("self_attn.q_proj")?,
                 k_proj: read_quad("self_attn.k_proj")?,
                 v_proj: read_quad("self_attn.v_proj")?,
@@ -1630,204 +1508,147 @@ impl<'ctx> MuseEngine<'ctx> {
 
         let num_layers = cfg.num_hidden_layers;
         let mut layers = Vec::with_capacity(num_layers);
-        let next_read = AtomicUsize::new(0);
-        let read_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
-            .unwrap_or(4);
-        let (credit_tx, credit_rx) = mpsc::sync_channel::<()>(4);
-        for _ in 0..4 {
-            let _ = credit_tx.send(());
-        }
-        let credit_rx = Mutex::new(credit_rx);
-
         // Keep temporary GPU upload buffers alive until synced!
         let mut tmp_u8: Vec<DeviceBuffer<'ctx, u8>> = Vec::new();
         let mut tmp_u16: Vec<DeviceBuffer<'ctx, u16>> = Vec::new();
 
-        std::thread::scope(|scope| -> Result<(), String> {
-            let (tx, rx) = mpsc::sync_channel::<Result<RawPuliLayerHost, String>>(4);
-            for _ in 0..read_threads {
-                let tx_t = tx.clone();
-                let next_ref = &next_read;
-                let credit_ref = &credit_rx;
-                let read_fn = &read_puli_layer;
-                scope.spawn(move || loop {
-                    if credit_ref.lock().unwrap().recv().is_err() {
-                        break;
-                    }
-                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if i >= num_layers {
-                        break;
-                    }
-                    let res = read_fn(i);
-                    if tx_t.send(res).is_err() {
-                        break;
-                    }
-                });
+        load_layers_in_order(num_layers, "Puli parallel layer loader", read_puli_layer, |i, rl| {
+            let (kv_ring_len, kv_slots) = kv_ring_and_slots(cfg, i, max_prefill_chunk, max_context);
+
+            let mut repack_tern = |raw: &RawTernaryHost,
+                                   m_out: usize,
+                                   k_in: usize,
+                                   dst_bf16: &DeviceBuffer<'ctx, u16>,
+                                   dst_row_off: usize|
+             -> Result<PuliTernaryMatrix<'ctx>, String> {
+                let q_raw = upload_u8(&raw.q)?;
+                let s_raw = upload_u8(&raw.s)?;
+                let g_dev = upload_u8(&raw.g)?;
+                let r_raw = upload_u16(&raw.r)?;
+                let d_dev = upload_u16(&raw.d)?;
+                let q2 = ctx.allocate::<u32>(m_out * (k_in / 16)).map_err(|e| e.to_string())?;
+                let sc128 = ctx.allocate::<f32>(m_out * (k_in / 128)).map_err(|e| e.to_string())?;
+                let grid = (m_out * (k_in / 512)) as u32;
+                stream
+                    .launch(
+                        &kernels.puli_repack_ternary_and_dequant_bf16,
+                        LaunchConfig::one_dimensional(grid, 256),
+                        &[
+                            q_raw.as_arg(),
+                            s_raw.as_arg(),
+                            g_dev.as_arg(),
+                            r_raw.as_arg(),
+                            d_dev.as_arg(),
+                            q2.as_arg(),
+                            sc128.as_arg(),
+                            dst_bf16.as_arg(),
+                            KernelArg::from(m_out as i32),
+                            KernelArg::from(k_in as i32),
+                            KernelArg::from(dst_row_off as i32),
+                        ],
+                    )
+                    .map_err(|e| format!("puli repack [{m_out},{k_in}]: {e}"))?;
+                tmp_u8.push(q_raw);
+                tmp_u8.push(s_raw);
+                tmp_u16.push(r_raw);
+                Ok(PuliTernaryMatrix {
+                    q2,
+                    g: g_dev,
+                    sc128,
+                    d: d_dev,
+                    out_dim: m_out,
+                    in_dim: k_in,
+                })
+            };
+
+            let upload_and_dequant_quad = |raw: &RawQuadHost,
+                                           m_out: usize,
+                                           k_in: usize,
+                                           dst_bf16: &DeviceBuffer<'ctx, u16>,
+                                           dst_row_off: usize|
+             -> Result<PuliQuadMatrix<'ctx>, String> {
+                let q_dev = upload_u8(&raw.q)?;
+                let s_dev = upload_u16(&raw.s)?;
+                let d_dev = upload_u16(&raw.d)?;
+                let grid = (m_out * (k_in / 512)) as u32;
+                stream
+                    .launch(
+                        &kernels.puli_dequant_quad_bf16,
+                        LaunchConfig::one_dimensional(grid, 256),
+                        &[
+                            q_dev.as_arg(),
+                            s_dev.as_arg(),
+                            d_dev.as_arg(),
+                            dst_bf16.as_arg(),
+                            KernelArg::from(m_out as i32),
+                            KernelArg::from(k_in as i32),
+                            KernelArg::from(dst_row_off as i32),
+                        ],
+                    )
+                    .map_err(|e| format!("puli quad dequant [{m_out},{k_in}]: {e}"))?;
+                Ok(PuliQuadMatrix {
+                    q: q_dev,
+                    s: s_dev,
+                    d: d_dev,
+                    out_dim: m_out,
+                    in_dim: k_in,
+                })
+            };
+
+            let qkvg_bf16 = ctx.allocate::<u16>(qkvg_dim * h).map_err(|e| e.to_string())?;
+            let q_proj = repack_tern(&rl.q_proj, q_dim, h, &qkvg_bf16, 0)?;
+            let k_proj = upload_and_dequant_quad(&rl.k_proj, kv_dim, h, &qkvg_bf16, q_dim)?;
+            let v_proj = upload_and_dequant_quad(&rl.v_proj, kv_dim, h, &qkvg_bf16, q_dim + kv_dim)?;
+            let gate_proj = repack_tern(&rl.gate_proj, q_dim, h, &qkvg_bf16, q_dim + 2 * kv_dim)?;
+
+            let o_bf16 = ctx.allocate::<u16>(h * q_dim).map_err(|e| e.to_string())?;
+            let o_proj = repack_tern(&rl.o_proj, h, q_dim, &o_bf16, 0)?;
+
+            let mlp_gate_bf16 = ctx.allocate::<u16>(inter * h).map_err(|e| e.to_string())?;
+            let mlp_gate = repack_tern(&rl.mlp_gate, inter, h, &mlp_gate_bf16, 0)?;
+
+            let mlp_up_bf16 = ctx.allocate::<u16>(inter * h).map_err(|e| e.to_string())?;
+            let mlp_up = repack_tern(&rl.mlp_up, inter, h, &mlp_up_bf16, 0)?;
+
+            let mlp_down_bf16 = ctx.allocate::<u16>(h * inter).map_err(|e| e.to_string())?;
+            let mlp_down = repack_tern(&rl.mlp_down, h, inter, &mlp_down_bf16, 0)?;
+
+            if i % 4 == 3 || i + 1 == num_layers {
+                stream.synchronize().map_err(|e| e.to_string())?;
+                tmp_u8.clear();
+                tmp_u16.clear();
             }
-            drop(tx);
 
-            let mut ready: BTreeMap<usize, RawPuliLayerHost> = BTreeMap::new();
-            for expected in 0..num_layers {
-                let rl = loop {
-                    if let Some(item) = ready.remove(&expected) {
-                        break item;
-                    }
-                    let item = rx
-                        .recv()
-                        .map_err(|_| format!("Puli parallel layer loader exited before layer {expected}"))??;
-                    if item.idx == expected {
-                        break item;
-                    }
-                    ready.insert(item.idx, item);
-                };
-                let _ = credit_tx.send(());
+            let k_cache = ctx.allocate::<u16>(kv_slots * kv_dim).map_err(|e| e.to_string())?;
+            let v_cache = ctx.allocate::<u16>(kv_slots * kv_dim).map_err(|e| e.to_string())?;
 
-                let i = rl.idx;
-                let kind = cfg.layer_types[i];
-                let rope_theta = cfg.layer_rope_theta[i];
-                let kv_ring_len = match kind {
-                    MuseLayerKind::SlidingAttention => cfg.sliding_window + max_prefill_chunk,
-                    MuseLayerKind::FullAttention => 0,
-                };
-                let kv_slots = if kv_ring_len > 0 { kv_ring_len } else { max_context };
-
-                let mut repack_tern = |raw: &RawTernaryHost,
-                                       m_out: usize,
-                                       k_in: usize,
-                                       dst_bf16: &DeviceBuffer<'ctx, u16>,
-                                       dst_row_off: usize|
-                 -> Result<PuliTernaryMatrix<'ctx>, String> {
-                    let q_raw = upload_u8(&raw.q)?;
-                    let s_raw = upload_u8(&raw.s)?;
-                    let g_dev = upload_u8(&raw.g)?;
-                    let r_raw = upload_u16(&raw.r)?;
-                    let d_dev = upload_u16(&raw.d)?;
-                    let q2 = ctx.allocate::<u32>(m_out * (k_in / 16)).map_err(|e| e.to_string())?;
-                    let sc128 = ctx.allocate::<f32>(m_out * (k_in / 128)).map_err(|e| e.to_string())?;
-                    let grid = (m_out * (k_in / 512)) as u32;
-                    stream
-                        .launch(
-                            &kernels.puli_repack_ternary_and_dequant_bf16,
-                            LaunchConfig::one_dimensional(grid, 256),
-                            &[
-                                q_raw.as_arg(),
-                                s_raw.as_arg(),
-                                g_dev.as_arg(),
-                                r_raw.as_arg(),
-                                d_dev.as_arg(),
-                                q2.as_arg(),
-                                sc128.as_arg(),
-                                dst_bf16.as_arg(),
-                                KernelArg::from(m_out as i32),
-                                KernelArg::from(k_in as i32),
-                                KernelArg::from(dst_row_off as i32),
-                            ],
-                        )
-                        .map_err(|e| format!("puli repack [{m_out},{k_in}]: {e}"))?;
-                    tmp_u8.push(q_raw);
-                    tmp_u8.push(s_raw);
-                    tmp_u16.push(r_raw);
-                    Ok(PuliTernaryMatrix {
-                        q2,
-                        g: g_dev,
-                        sc128,
-                        d: d_dev,
-                        out_dim: m_out,
-                        in_dim: k_in,
-                    })
-                };
-
-                let upload_and_dequant_quad = |raw: &RawQuadHost,
-                                               m_out: usize,
-                                               k_in: usize,
-                                               dst_bf16: &DeviceBuffer<'ctx, u16>,
-                                               dst_row_off: usize|
-                 -> Result<PuliQuadMatrix<'ctx>, String> {
-                    let q_dev = upload_u8(&raw.q)?;
-                    let s_dev = upload_u16(&raw.s)?;
-                    let d_dev = upload_u16(&raw.d)?;
-                    let grid = (m_out * (k_in / 512)) as u32;
-                    stream
-                        .launch(
-                            &kernels.puli_dequant_quad_bf16,
-                            LaunchConfig::one_dimensional(grid, 256),
-                            &[
-                                q_dev.as_arg(),
-                                s_dev.as_arg(),
-                                d_dev.as_arg(),
-                                dst_bf16.as_arg(),
-                                KernelArg::from(m_out as i32),
-                                KernelArg::from(k_in as i32),
-                                KernelArg::from(dst_row_off as i32),
-                            ],
-                        )
-                        .map_err(|e| format!("puli quad dequant [{m_out},{k_in}]: {e}"))?;
-                    Ok(PuliQuadMatrix {
-                        q: q_dev,
-                        s: s_dev,
-                        d: d_dev,
-                        out_dim: m_out,
-                        in_dim: k_in,
-                    })
-                };
-
-                let qkvg_bf16 = ctx.allocate::<u16>(qkvg_dim * h).map_err(|e| e.to_string())?;
-                let q_proj = repack_tern(&rl.q_proj, q_dim, h, &qkvg_bf16, 0)?;
-                let k_proj = upload_and_dequant_quad(&rl.k_proj, kv_dim, h, &qkvg_bf16, q_dim)?;
-                let v_proj = upload_and_dequant_quad(&rl.v_proj, kv_dim, h, &qkvg_bf16, q_dim + kv_dim)?;
-                let gate_proj = repack_tern(&rl.gate_proj, q_dim, h, &qkvg_bf16, q_dim + 2 * kv_dim)?;
-
-                let o_bf16 = ctx.allocate::<u16>(h * q_dim).map_err(|e| e.to_string())?;
-                let o_proj = repack_tern(&rl.o_proj, h, q_dim, &o_bf16, 0)?;
-
-                let mlp_gate_bf16 = ctx.allocate::<u16>(inter * h).map_err(|e| e.to_string())?;
-                let mlp_gate = repack_tern(&rl.mlp_gate, inter, h, &mlp_gate_bf16, 0)?;
-
-                let mlp_up_bf16 = ctx.allocate::<u16>(inter * h).map_err(|e| e.to_string())?;
-                let mlp_up = repack_tern(&rl.mlp_up, inter, h, &mlp_up_bf16, 0)?;
-
-                let mlp_down_bf16 = ctx.allocate::<u16>(h * inter).map_err(|e| e.to_string())?;
-                let mlp_down = repack_tern(&rl.mlp_down, h, inter, &mlp_down_bf16, 0)?;
-
-                if i % 4 == 3 || i + 1 == num_layers {
-                    stream.synchronize().map_err(|e| e.to_string())?;
-                    tmp_u8.clear();
-                    tmp_u16.clear();
-                }
-
-                let k_cache = ctx.allocate::<u16>(kv_slots * kv_dim).map_err(|e| e.to_string())?;
-                let v_cache = ctx.allocate::<u16>(kv_slots * kv_dim).map_err(|e| e.to_string())?;
-
-                layers.push(TargetLayer {
-                    kind,
-                    rope_theta,
-                    kv_ring_len,
-                    qkvg_out_dim: qkvg_dim,
-                    input_ln: upload_u16(&rl.input_ln)?,
-                    post_attn_ln: upload_u16(&rl.post_attn_ln)?,
-                    pre_ffn_ln: upload_u16(&rl.pre_ffn_ln)?,
-                    post_ffn_ln: upload_u16(&rl.post_ffn_ln)?,
-                    qkvg_pre: PrefillWeight::ResidentBf16(qkvg_bf16),
-                    o_proj_pre: PrefillWeight::ResidentBf16(o_bf16),
-                    mlp_gate_pre: PrefillWeight::ResidentBf16(mlp_gate_bf16),
-                    mlp_up_pre: PrefillWeight::ResidentBf16(mlp_up_bf16),
-                    mlp_down_pre: PrefillWeight::ResidentBf16(mlp_down_bf16),
-                    decode: TargetDecodeWeights::Puli {
-                        q_proj,
-                        k_proj,
-                        v_proj,
-                        gate_proj,
-                        o_proj,
-                        mlp_gate,
-                        mlp_up,
-                        mlp_down,
-                    },
-                    k_cache,
-                    v_cache,
-                });
-            }
-            drop(credit_tx);
+            layers.push(TargetLayer {
+                kind: cfg.layer_types[i],
+                rope_theta: cfg.layer_rope_theta[i],
+                kv_ring_len,
+                qkvg_out_dim: qkvg_dim,
+                input_ln: upload_u16(&rl.input_ln)?,
+                post_attn_ln: upload_u16(&rl.post_attn_ln)?,
+                pre_ffn_ln: upload_u16(&rl.pre_ffn_ln)?,
+                post_ffn_ln: upload_u16(&rl.post_ffn_ln)?,
+                qkvg_pre: PrefillWeight::ResidentBf16(qkvg_bf16),
+                o_proj_pre: PrefillWeight::ResidentBf16(o_bf16),
+                mlp_gate_pre: PrefillWeight::ResidentBf16(mlp_gate_bf16),
+                mlp_up_pre: PrefillWeight::ResidentBf16(mlp_up_bf16),
+                mlp_down_pre: PrefillWeight::ResidentBf16(mlp_down_bf16),
+                decode: TargetDecodeWeights::Puli {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    gate_proj,
+                    o_proj,
+                    mlp_gate,
+                    mlp_up,
+                    mlp_down,
+                },
+                k_cache,
+                v_cache,
+            });
             Ok(())
         })?;
         stream.synchronize().map_err(|e| e.to_string())?;
@@ -1841,46 +1662,52 @@ impl<'ctx> MuseEngine<'ctx> {
         m: usize,
         apply_rms_norm: bool,
     ) -> Result<(), String> {
-        let h = self.cfg.hidden_size;
-        let apply = i32::from(apply_rms_norm);
-        match &self.embed_tokens {
-            EmbedWeights::Nvfp4(emb) => self
-                .stream
-                .launch(
-                    &self.kernels.nvfp4_embed_lookup,
-                    LaunchConfig::one_dimensional(m as u32, 256),
-                    &[
-                        ids_buf.as_arg(),
-                        emb.weight.as_arg(),
-                        emb.scale.as_arg(),
-                        KernelArg::from(emb.global_scale),
-                        out_buf.as_arg(),
-                        KernelArg::from(m as i32),
-                        KernelArg::from(h as i32),
-                        KernelArg::from(apply),
-                        KernelArg::from(self.cfg.rms_norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string()),
-            EmbedWeights::Puli3Bit(emb) => self
-                .stream
-                .launch(
-                    &self.kernels.puli_embed_lookup_bf16,
-                    LaunchConfig::one_dimensional(m as u32, 256),
-                    &[
-                        ids_buf.as_arg(),
-                        emb.q.as_arg(),
-                        emb.s.as_arg(),
-                        emb.d.as_arg(),
-                        out_buf.as_arg(),
-                        KernelArg::from(m as i32),
-                        KernelArg::from(h as i32),
-                        KernelArg::from(apply),
-                        KernelArg::from(self.cfg.rms_norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string()),
-        }
+        let (kernel, [w0, w1, w2]) = match &self.embed_tokens {
+            EmbedWeights::Nvfp4(emb) => (
+                &self.kernels.nvfp4_embed_lookup,
+                [emb.weight.as_arg(), emb.scale.as_arg(), KernelArg::from(emb.global_scale)],
+            ),
+            EmbedWeights::Puli3Bit(emb) => {
+                (&self.kernels.puli_embed_lookup_bf16, [emb.q.as_arg(), emb.s.as_arg(), emb.d.as_arg()])
+            }
+        };
+        self.stream
+            .launch(
+                kernel,
+                LaunchConfig::one_dimensional(m as u32, 256),
+                &[
+                    ids_buf.as_arg(),
+                    w0,
+                    w1,
+                    w2,
+                    out_buf.as_arg(),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(self.cfg.hidden_size as i32),
+                    KernelArg::from(i32::from(apply_rms_norm)),
+                    KernelArg::from(self.cfg.rms_norm_eps),
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Rotates `x` into `z_rot`, the input of the Puli GEMV kernels.
+    fn launch_puli_hadamard(
+        &self,
+        x: &DeviceBuffer<'ctx, u16>,
+        d: &DeviceBuffer<'ctx, u16>,
+        in_dim: usize,
+    ) -> crate::cuda::Result<()> {
+        self.stream.launch(
+            &self.kernels.puli_hadamard512_mul_d_bf16,
+            LaunchConfig::one_dimensional((in_dim / 512) as u32, 256),
+            &[
+                x.as_arg(),
+                d.as_arg(),
+                self.scratch.z_rot.as_arg(),
+                KernelArg::from(1i32),
+                KernelArg::from(in_dim as i32),
+            ],
+        )
     }
 
     fn launch_puli_ternary_m1(
@@ -1890,19 +1717,7 @@ impl<'ctx> MuseEngine<'ctx> {
         y: &DeviceBuffer<'ctx, u16>,
         y_offset: usize,
     ) -> Result<(), String> {
-        let nb = (mat.in_dim / 512) as u32;
-        self.stream
-            .launch(
-                &self.kernels.puli_hadamard512_mul_d_bf16,
-                LaunchConfig::one_dimensional(nb, 256),
-                &[
-                    x.as_arg(),
-                    mat.d.as_arg(),
-                    self.scratch.z_rot.as_arg(),
-                    KernelArg::from(1i32),
-                    KernelArg::from(mat.in_dim as i32),
-                ],
-            )
+        self.launch_puli_hadamard(x, &mat.d, mat.in_dim)
             .map_err(|e| format!("puli hadamard [{},{}]: {e}", mat.out_dim, mat.in_dim))?;
         let grid = mat.out_dim.div_ceil(4) as u32;
         self.stream
@@ -1930,19 +1745,7 @@ impl<'ctx> MuseEngine<'ctx> {
         y: &DeviceBuffer<'ctx, u16>,
         y_offset: usize,
     ) -> Result<(), String> {
-        let nb = (mat.in_dim / 512) as u32;
-        self.stream
-            .launch(
-                &self.kernels.puli_hadamard512_mul_d_bf16,
-                LaunchConfig::one_dimensional(nb, 256),
-                &[
-                    x.as_arg(),
-                    mat.d.as_arg(),
-                    self.scratch.z_rot.as_arg(),
-                    KernelArg::from(1i32),
-                    KernelArg::from(mat.in_dim as i32),
-                ],
-            )
+        self.launch_puli_hadamard(x, &mat.d, mat.in_dim)
             .map_err(|e| format!("puli quad hadamard [{},{}]: {e}", mat.out_dim, mat.in_dim))?;
         let (block, warps) = if mat.out_dim < 1024 { (32u32, 1usize) } else { (128u32, 4usize) };
         let grid = mat.out_dim.div_ceil(warps) as u32;
@@ -2051,6 +1854,14 @@ impl<'ctx> MuseEngine<'ctx> {
             return Ok(());
         };
         for &m in &[1usize, 16usize] {
+            let gemv = |x: &DeviceBuffer<'ctx, u16>, raw: &Nvfp4Matrix<'ctx>, y: &DeviceBuffer<'ctx, u16>, n: usize, k: usize| {
+                let grid = persistent_grid_8(n.div_ceil(4), self.sm_count);
+                self.stream.launch(&self.kernels.nvfp4_gemv_bf16, LaunchConfig::one_dimensional(grid, 128), &[
+                    x.as_arg(), raw.weight.as_arg(), raw.scale.as_arg(),
+                    KernelArg::from(raw.global_scale), y.as_arg(),
+                    KernelArg::from(m as i32), KernelArg::from(n as i32), KernelArg::from(k as i32),
+                ]).map_err(|e| e.to_string())
+            };
             eprintln!("=== OP PROFILE M={m} (pos=512) ===");
             let qkvg_b = 8704 * h * 9 / 16;
             let o_b = h * 4096 * 9 / 16;
@@ -2063,12 +1874,7 @@ impl<'ctx> MuseEngine<'ctx> {
             })?;
             if let PrefillWeight::Raw(ref raw) = l0.qkvg_pre {
                 time_op("gemv   QKVG (8704x6656)", qkvg_b, &mut || {
-                    let grid = muse_persistent_grid_8(8704usize.div_ceil(4), self.sm_count);
-                    self.stream.launch(&self.kernels.nvfp4_gemv_bf16, LaunchConfig::one_dimensional(grid, 128), &[
-                        self.scratch.norm_buf.as_arg(), raw.weight.as_arg(), raw.scale.as_arg(),
-                        KernelArg::from(raw.global_scale), self.scratch.qkvg.as_arg(),
-                        KernelArg::from(m as i32), KernelArg::from(8704i32), KernelArg::from(h as i32),
-                    ]).map_err(|e| e.to_string())
+                    gemv(&self.scratch.norm_buf, raw, &self.scratch.qkvg, 8704, h)
                 })?;
             }
             time_op("qk_norm_rope_kv_write", 0, &mut || {
@@ -2081,7 +1887,7 @@ impl<'ctx> MuseEngine<'ctx> {
                 ]).map_err(|e| e.to_string())
             })?;
             time_op("gqa_decode_split + merge", 0, &mut || {
-                let prof_splits = muse_gqa_decode_splits(self.sm_count, hkv as u32, m, true);
+                let prof_splits = muse_gqa_decode_splits(self.sm_count, hkv as u32, m);
                 self.stream.launch(&self.kernels.gqa_gated_decode_split, LaunchConfig::new([hkv as u32, prof_splits, m as u32], [256, 1, 1], 0), &[
                     self.scratch.q_buf.as_arg(), l0.k_cache.as_arg(), l0.v_cache.as_arg(),
                     self.scratch.partial_o.as_arg(), self.scratch.partial_m.as_arg(), self.scratch.partial_l.as_arg(),
@@ -2100,12 +1906,7 @@ impl<'ctx> MuseEngine<'ctx> {
             })?;
             if let PrefillWeight::Raw(ref raw) = l0.o_proj_pre {
                 time_op("gemv   O (6656x4096)", o_b, &mut || {
-                    let grid = muse_persistent_grid_8(h.div_ceil(4), self.sm_count);
-                    self.stream.launch(&self.kernels.nvfp4_gemv_bf16, LaunchConfig::one_dimensional(grid, 128), &[
-                        self.scratch.attn_out.as_arg(), raw.weight.as_arg(), raw.scale.as_arg(),
-                        KernelArg::from(raw.global_scale), self.scratch.sub_out.as_arg(),
-                        KernelArg::from(m as i32), KernelArg::from(h as i32), KernelArg::from(4096i32),
-                    ]).map_err(|e| e.to_string())
+                    gemv(&self.scratch.attn_out, raw, &self.scratch.sub_out, h, 4096)
                 })?;
             }
             time_op("sandwich_norm", 0, &mut || {
@@ -2123,12 +1924,7 @@ impl<'ctx> MuseEngine<'ctx> {
             })?;
             if let PrefillWeight::Raw(ref raw) = l0.mlp_down_pre {
                 time_op("gemv   Down (6656x19968)", dn_b, &mut || {
-                    let grid = muse_persistent_grid_8(h.div_ceil(4), self.sm_count);
-                    self.stream.launch(&self.kernels.nvfp4_gemv_bf16, LaunchConfig::one_dimensional(grid, 128), &[
-                        self.scratch.mlp_gate.as_arg(), raw.weight.as_arg(), raw.scale.as_arg(),
-                        KernelArg::from(raw.global_scale), self.scratch.sub_out.as_arg(),
-                        KernelArg::from(m as i32), KernelArg::from(h as i32), KernelArg::from(19968i32),
-                    ]).map_err(|e| e.to_string())
+                    gemv(&self.scratch.mlp_gate, raw, &self.scratch.sub_out, h, 19968)
                 })?;
             }
             time_op("marlin lm_head (202240x6656)", lm_b, &mut || {
@@ -2166,13 +1962,15 @@ impl<'ctx> MuseEngine<'ctx> {
         let dq = cfg.num_attention_heads * cfg.head_dim; // 4096
         let dkv = cfg.num_key_value_heads * cfg.head_dim; // 1024
 
+        let load_bf16 = |name: &str| upload(ctx, stream, &reader.read_bf16_u16(name)?.1, name);
+
         let fc_raw = load_nvfp4_raw(ctx, stream, &reader, "fc", h, DFLASH2_NUM_TAPS * h)?;
         let fc_marlin = repack_nvfp4(stream, repacker, &fc_raw)?;
-        let hidden_norm = load_bf16(ctx, stream, &reader, "hidden_norm.weight")?;
-        let final_norm = load_bf16(ctx, stream, &reader, "norm.weight")?;
-        let cand_hidden_proj = load_bf16(ctx, stream, &reader, "candidate_selector.hidden_projection.weight")?;
-        let cand_pred_cb = load_bf16(ctx, stream, &reader, "candidate_selector.predecessor_codebook")?;
-        let cand_succ_cb = load_bf16(ctx, stream, &reader, "candidate_selector.successor_codebook")?;
+        let hidden_norm = load_bf16("hidden_norm.weight")?;
+        let final_norm = load_bf16("norm.weight")?;
+        let cand_hidden_proj = load_bf16("candidate_selector.hidden_projection.weight")?;
+        let cand_pred_cb = load_bf16("candidate_selector.predecessor_codebook")?;
+        let cand_succ_cb = load_bf16("candidate_selector.successor_codebook")?;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
@@ -2208,48 +2006,29 @@ impl<'ctx> MuseEngine<'ctx> {
 
             let gate_raw = load_nvfp4_raw(ctx, stream, &reader, &format!("{p}.mlp.gate_proj"), inter, h)?;
             let up_raw = load_nvfp4_raw(ctx, stream, &reader, &format!("{p}.mlp.up_proj"), inter, h)?;
-            let (gu_w, gu_s, gu_gs) = repacker
-                .repack_gate_up_interleaved(
-                    stream,
-                    marlin_fast,
-                    &gate_raw.weight,
-                    &gate_raw.scale,
-                    gate_raw.global_scale,
-                    &up_raw.weight,
-                    &up_raw.scale,
-                    up_raw.global_scale,
-                    inter,
-                    h,
-                )
-                .map_err(|e| format!("dflash marlin w13 L{i}: {e}"))?;
-            let mlp_gate_up = MarlinMatrix {
-                weight: gu_w,
-                scales: gu_s,
-                global_scale: gu_gs,
-                out_dim: inter * 2,
-                in_dim: h,
-            };
+            let what = format!("dflash marlin w13 L{i}");
+            let mlp_gate_up = repack_gate_up(stream, repacker, marlin_fast, &gate_raw, &up_raw, &what)?;
 
             let down_raw = load_nvfp4_raw(ctx, stream, &reader, &format!("{p}.mlp.down_proj"), h, inter)?;
             let mlp_down = repack_nvfp4(stream, repacker, &down_raw)?;
 
             let attn_conv = DFlashConvWeights {
-                base_kernel: load_bf16(ctx, stream, &reader, &format!("{p}.attention_conv.base_kernel"))?,
-                kernel_projection: load_bf16(ctx, stream, &reader, &format!("{p}.attention_conv.kernel_projection.weight"))?,
+                base_kernel: load_bf16(&format!("{p}.attention_conv.base_kernel"))?,
+                kernel_projection: load_bf16(&format!("{p}.attention_conv.kernel_projection.weight"))?,
             };
             let mlp_conv = DFlashConvWeights {
-                base_kernel: load_bf16(ctx, stream, &reader, &format!("{p}.mlp_conv.base_kernel"))?,
-                kernel_projection: load_bf16(ctx, stream, &reader, &format!("{p}.mlp_conv.kernel_projection.weight"))?,
+                base_kernel: load_bf16(&format!("{p}.mlp_conv.base_kernel"))?,
+                kernel_projection: load_bf16(&format!("{p}.mlp_conv.kernel_projection.weight"))?,
             };
 
             let k_cache = ctx.allocate::<u16>(kv_ring_len * dkv).map_err(|e| e.to_string())?;
             let v_cache = ctx.allocate::<u16>(kv_ring_len * dkv).map_err(|e| e.to_string())?;
 
             layers.push(DFlashLayer {
-                input_ln: load_bf16(ctx, stream, &reader, &format!("{p}.input_layernorm.weight"))?,
-                post_attn_ln: load_bf16(ctx, stream, &reader, &format!("{p}.post_attention_layernorm.weight"))?,
-                q_norm: load_bf16(ctx, stream, &reader, &format!("{p}.self_attn.q_norm.weight"))?,
-                k_norm: load_bf16(ctx, stream, &reader, &format!("{p}.self_attn.k_norm.weight"))?,
+                input_ln: load_bf16(&format!("{p}.input_layernorm.weight"))?,
+                post_attn_ln: load_bf16(&format!("{p}.post_attention_layernorm.weight"))?,
+                q_norm: load_bf16(&format!("{p}.self_attn.q_norm.weight"))?,
+                k_norm: load_bf16(&format!("{p}.self_attn.k_norm.weight"))?,
                 attn_conv,
                 mlp_conv,
                 qkv_marlin,
@@ -2345,6 +2124,26 @@ impl<'ctx> MuseEngine<'ctx> {
         let sms = marlin_fast.sms();
         let n = mat.out_dim as u32;
         let k = mat.in_dim as u32;
+        let dense = |func: &Function<'ctx>, name: &str, grid: u32, block: u32, smem: u32| {
+            self.stream
+                .launch(
+                    func,
+                    LaunchConfig::new([grid, 1, 1], [block, 1, 1], smem),
+                    &[
+                        x.as_arg(),
+                        mat.weight.as_arg(),
+                        y.as_arg(),
+                        self.routing.c_tmp.as_arg(),
+                        mat.scales.as_arg(),
+                        mat.global_scale.as_arg(),
+                        KernelArg::from(m as i32),
+                        KernelArg::from(mat.out_dim as i32),
+                        KernelArg::from(mat.in_dim as i32),
+                        self.routing.locks.as_arg(),
+                    ],
+                )
+                .map_err(|e| format!("dense marlin launch {name}: {e}"))
+        };
 
         // Wave 1 (108/122/126-SM A100): Zero-Lock & Lock-Free 2-Stage L2 Split-K Dense NVFP4 Marlin!
         if sms > 80 && m <= 16 {
@@ -2368,22 +2167,7 @@ impl<'ctx> MuseEngine<'ctx> {
                         26_112u32,
                     )
                 };
-                let args = [
-                    x.as_arg(),
-                    mat.weight.as_arg(),
-                    y.as_arg(),
-                    self.routing.c_tmp.as_arg(),
-                    mat.scales.as_arg(),
-                    mat.global_scale.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(mat.out_dim as i32),
-                    KernelArg::from(mat.in_dim as i32),
-                    self.routing.locks.as_arg(),
-                ];
-                return self
-                    .stream
-                    .launch(func, LaunchConfig::new([n / 64, 1, 1], [128, 1, 1], smem), &args)
-                    .map_err(|e| format!("dense marlin launch {name}: {e}"));
+                return dense(func, name, n / 64, 128, smem);
             } else if !fuse_swiglu && n >= 100_000 && n.is_multiple_of(256) && k.is_multiple_of(64) {
                 let (func, name, grid, block, smem) = if m <= 8 {
                     (
@@ -2402,22 +2186,7 @@ impl<'ctx> MuseEngine<'ctx> {
                         33_808u32,
                     )
                 };
-                let args = [
-                    x.as_arg(),
-                    mat.weight.as_arg(),
-                    y.as_arg(),
-                    self.routing.c_tmp.as_arg(),
-                    mat.scales.as_arg(),
-                    mat.global_scale.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(mat.out_dim as i32),
-                    KernelArg::from(mat.in_dim as i32),
-                    self.routing.locks.as_arg(),
-                ];
-                return self
-                    .stream
-                    .launch(func, LaunchConfig::new([grid, 1, 1], [block, 1, 1], smem), &args)
-                    .map_err(|e| format!("dense marlin launch {name}: {e}"));
+                return dense(func, name, grid, block, smem);
             } else if !fuse_swiglu && n == 6_656 && k == 4_096 {
                 // O_proj (6656x4096): zero-lock n64_sk1 beats Stream-K (14.3 / 15.2 us vs 16.9 / 24.7 us)
                 let (func, name, smem) = if m <= 8 {
@@ -2425,25 +2194,9 @@ impl<'ctx> MuseEngine<'ctx> {
                 } else {
                     (&self.kernels.dense_nvfp4_n64_m16_sk1, "mg_dense_nvfp4_n64_m16_sk1", 26_112u32)
                 };
-                let args = [
-                    x.as_arg(),
-                    mat.weight.as_arg(),
-                    y.as_arg(),
-                    self.routing.c_tmp.as_arg(),
-                    mat.scales.as_arg(),
-                    mat.global_scale.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(mat.out_dim as i32),
-                    KernelArg::from(mat.in_dim as i32),
-                    self.routing.locks.as_arg(),
-                ];
-                return self
-                    .stream
-                    .launch(func, LaunchConfig::new([n / 64, 1, 1], [128, 1, 1], smem), &args)
-                    .map_err(|e| format!("dense marlin launch {name}: {e}"));
+                return dense(func, name, n / 64, 128, smem);
             } else if !fuse_swiglu && n <= 16_384 && n.is_multiple_of(64) && k.is_multiple_of(128) {
                 // Lock-free 2-stage L2 Split-K (`QKVG`, `Down`, `DFlash QKV/fc/kv_ctx`):
-                let n_tiles = n / 64;
                 let (func, name, sk, block, smem) = if m <= 8 {
                     if k >= 16_384 {
                         let sk = if k >= 32_768 { 5u32 } else { 3u32 };
@@ -2462,21 +2215,7 @@ impl<'ctx> MuseEngine<'ctx> {
                     };
                     (&self.kernels.dense_nvfp4_n64_k128_m16_part, "mg_dense_nvfp4_n64_k128_m16_part", sk, 128u32, 26_112u32)
                 };
-                self.stream
-                    .launch(
-                        func,
-                        LaunchConfig::new([n_tiles * sk, 1, 1], [block, 1, 1], smem),
-                        &[
-                            x.as_arg(),
-                            mat.weight.as_arg(),
-                            self.routing.c_tmp.as_arg(),
-                            mat.scales.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(mat.out_dim as i32),
-                            KernelArg::from(mat.in_dim as i32),
-                            KernelArg::from(sk as i32),
-                        ],
-                    )
+                self.launch_splitk_part(func, x, mat, m, sk, block, smem)
                     .map_err(|e| format!("dense splitk part launch {name}: {e}"))?;
                 let total = m * mat.out_dim;
                 let red_grid = (total / 4).div_ceil(256) as u32;
@@ -2518,22 +2257,7 @@ impl<'ctx> MuseEngine<'ctx> {
                     None
                 };
             if let Some((func, name, grid, smem)) = dense_choice {
-                let args = [
-                    x.as_arg(),
-                    mat.weight.as_arg(),
-                    y.as_arg(),
-                    self.routing.c_tmp.as_arg(),
-                    mat.scales.as_arg(),
-                    mat.global_scale.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(mat.out_dim as i32),
-                    KernelArg::from(mat.in_dim as i32),
-                    self.routing.locks.as_arg(),
-                ];
-                return self
-                    .stream
-                    .launch(func, LaunchConfig::new([grid, 1, 1], [128, 1, 1], smem), &args)
-                    .map_err(|e| format!("dense marlin launch {name}: {e}"));
+                return dense(func, name, grid, 128, smem);
             }
         }
 
@@ -2633,6 +2357,34 @@ impl<'ctx> MuseEngine<'ctx> {
             .map_err(|e| format!("marlin launch {}: {e}", selected.spec.name))
     }
 
+    /// First stage of a split-K product: `sk` CTAs per 64 output columns leave partial sums in `c_tmp`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_splitk_part(
+        &self,
+        func: &Function<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        mat: &MarlinMatrix<'ctx>,
+        m: usize,
+        sk: u32,
+        block: u32,
+        smem: u32,
+    ) -> crate::cuda::Result<()> {
+        self.stream.launch(
+            func,
+            LaunchConfig::new([(mat.out_dim as u32 / 64) * sk, 1, 1], [block, 1, 1], smem),
+            &[
+                x.as_arg(),
+                mat.weight.as_arg(),
+                self.routing.c_tmp.as_arg(),
+                mat.scales.as_arg(),
+                KernelArg::from(m as i32),
+                KernelArg::from(mat.out_dim as i32),
+                KernelArg::from(mat.in_dim as i32),
+                KernelArg::from(sk as i32),
+            ],
+        )
+    }
+
     /// Fused `Down` NVFP4 Marlin + L2 Split-K reduce + Gemma post-norm + residual add
     /// + optional DFlash tap capture + next layer pre-norm (2 launches total on >80-SM A100!).
     #[allow(clippy::too_many_arguments)]
@@ -2668,10 +2420,6 @@ impl<'ctx> MuseEngine<'ctx> {
                     ],
                 )
                 .map_err(|e| format!("down streamk m1 launch: {e}"))?;
-            let tap_arg = match tap_out {
-                Some(buf) => buf.as_arg(),
-                None => KernelArg::from(0u64),
-            };
             return self
                 .stream
                 .launch(
@@ -2684,7 +2432,7 @@ impl<'ctx> MuseEngine<'ctx> {
                         self.scratch.residual.as_arg(),
                         w_pre.as_arg(),
                         self.scratch.norm_buf.as_arg(),
-                        tap_arg,
+                        ptr_or_null(tap_out),
                         KernelArg::from(1i32),
                         KernelArg::from(h as i32),
                         KernelArg::from(self.cfg.post_norm_eps),
@@ -2702,26 +2450,8 @@ impl<'ctx> MuseEngine<'ctx> {
             } else {
                 (&self.kernels.dense_nvfp4_n64_k128_m16_part, "mg_dense_nvfp4_n64_k128_m16_part", 26_112u32)
             };
-            self.stream
-                .launch(
-                    func,
-                    LaunchConfig::new([(n / 64) * sk, 1, 1], [128, 1, 1], smem),
-                    &[
-                        x.as_arg(),
-                        mat.weight.as_arg(),
-                        self.routing.c_tmp.as_arg(),
-                        mat.scales.as_arg(),
-                        KernelArg::from(m as i32),
-                        KernelArg::from(mat.out_dim as i32),
-                        KernelArg::from(mat.in_dim as i32),
-                        KernelArg::from(sk as i32),
-                    ],
-                )
+            self.launch_splitk_part(func, x, mat, m, sk, 128, smem)
                 .map_err(|e| format!("down splitk part launch {name}: {e}"))?;
-            let tap_arg = match tap_out {
-                Some(buf) => buf.as_arg(),
-                None => KernelArg::from(0u64),
-            };
             let (norm_fn, norm_blk) = if h <= 8192 {
                 (&self.kernels.dense_reduce_splitk_post_norm_res_pre_norm_t1024, 1024u32)
             } else {
@@ -2739,7 +2469,7 @@ impl<'ctx> MuseEngine<'ctx> {
                         self.scratch.residual.as_arg(),
                         w_pre.as_arg(),
                         self.scratch.norm_buf.as_arg(),
-                        tap_arg,
+                        ptr_or_null(tap_out),
                         KernelArg::from(m as i32),
                         KernelArg::from(h as i32),
                         KernelArg::from(sk as i32),
@@ -2754,62 +2484,331 @@ impl<'ctx> MuseEngine<'ctx> {
         // Fallback for <=80-SM GPUs (CMP 170HX): standard Down Marlin + sandwich norm.
         self.launch_marlin(x, mat, &self.scratch.sub_out, m, false)?;
         if let Some(t_buf) = tap_out {
-            self.stream
-                .launch(
-                    &self.kernels.post_norm_residual_add,
-                    LaunchConfig::one_dimensional(m as u32, 256),
-                    &[
-                        self.scratch.sub_out.as_arg(),
-                        w_post.as_arg(),
-                        self.scratch.residual.as_arg(),
-                        KernelArg::from(m as i32),
-                        KernelArg::from(h as i32),
-                        KernelArg::from(self.cfg.post_norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+            self.launch_post_norm(w_post, m)?;
             self.stream
                 .copy_device_range(&self.scratch.residual, 0, t_buf, 0, m * h)
                 .map_err(|e| e.to_string())?;
-            let pre_fn = if pre_is_gemma != 0 {
-                &self.kernels.gemma_rmsnorm
-            } else {
-                &self.kernels.plain_rmsnorm
-            };
-            self.stream
-                .launch(
-                    pre_fn,
-                    LaunchConfig::one_dimensional(m as u32, 256),
-                    &[
-                        self.scratch.residual.as_arg(),
-                        w_pre.as_arg(),
-                        self.scratch.norm_buf.as_arg(),
-                        KernelArg::from(m as i32),
-                        KernelArg::from(h as i32),
-                        KernelArg::from(self.cfg.rms_norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string())
+            self.launch_pre_norm(w_pre, pre_is_gemma, m)
         } else {
+            self.launch_sandwich_norm(w_post, w_pre, pre_is_gemma, m)
+        }
+    }
+
+    fn gemm(
+        &self,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: usize,
+        k: usize,
+    ) -> Result<(), String> {
+        self.blas
+            .gemm_bf16(&self.stream, &self.scratch.blas_ws, x, w, y, m, n as u32, k as u32)
+            .map_err(|e| e.to_string())
+    }
+
+    /// RMSNorm over `m` rows; `gemma_rmsnorm` scales by `1 + w`, `plain_rmsnorm` by `w`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_rmsnorm(
+        &self,
+        kernel: &Function<'ctx>,
+        x: &DeviceBuffer<'ctx, u16>,
+        w: &DeviceBuffer<'ctx, u16>,
+        out: &DeviceBuffer<'ctx, u16>,
+        m: usize,
+        h: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        self.stream
+            .launch(
+                kernel,
+                LaunchConfig::one_dimensional(m as u32, 256),
+                &[
+                    x.as_arg(),
+                    w.as_arg(),
+                    out.as_arg(),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(h as i32),
+                    KernelArg::from(eps),
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Weight of the norm that follows layer `i`, and whether it is a Gemma norm (the final norm is not).
+    fn next_pre_norm(&self, i: usize) -> (&DeviceBuffer<'ctx, u16>, i32) {
+        match self.layers.get(i + 1) {
+            Some(next) => (&next.input_ln, 1),
+            None => (&self.final_norm, 0),
+        }
+    }
+
+    /// Norm in front of a block: `residual` into `norm_buf`.
+    fn launch_pre_norm(
+        &self,
+        w_pre: &DeviceBuffer<'ctx, u16>,
+        pre_is_gemma: i32,
+        m: usize,
+    ) -> Result<(), String> {
+        let kernel = if pre_is_gemma != 0 {
+            &self.kernels.gemma_rmsnorm
+        } else {
+            &self.kernels.plain_rmsnorm
+        };
+        let sc = &self.scratch;
+        let (h, eps) = (self.cfg.hidden_size, self.cfg.rms_norm_eps);
+        self.launch_rmsnorm(kernel, &sc.residual, w_pre, &sc.norm_buf, m, h, eps)
+    }
+
+    /// Norm behind a block: `sub_out`, normalised, is added to `residual`.
+    fn launch_post_norm(&self, w_post: &DeviceBuffer<'ctx, u16>, m: usize) -> Result<(), String> {
+        self.stream
+            .launch(
+                &self.kernels.post_norm_residual_add,
+                LaunchConfig::one_dimensional(m as u32, 256),
+                &[
+                    self.scratch.sub_out.as_arg(),
+                    w_post.as_arg(),
+                    self.scratch.residual.as_arg(),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(self.cfg.hidden_size as i32),
+                    KernelArg::from(self.cfg.post_norm_eps),
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// `launch_post_norm` and `launch_pre_norm` in one kernel.
+    fn launch_sandwich_norm(
+        &self,
+        w_post: &DeviceBuffer<'ctx, u16>,
+        w_pre: &DeviceBuffer<'ctx, u16>,
+        pre_is_gemma: i32,
+        m: usize,
+    ) -> Result<(), String> {
+        self.stream
+            .launch(
+                &self.kernels.post_norm_res_pre_norm,
+                LaunchConfig::one_dimensional(m as u32, 512),
+                &[
+                    self.scratch.sub_out.as_arg(),
+                    w_post.as_arg(),
+                    self.scratch.residual.as_arg(),
+                    w_pre.as_arg(),
+                    self.scratch.norm_buf.as_arg(),
+                    KernelArg::from(m as i32),
+                    KernelArg::from(self.cfg.hidden_size as i32),
+                    KernelArg::from(self.cfg.post_norm_eps),
+                    KernelArg::from(self.cfg.rms_norm_eps),
+                    KernelArg::from(pre_is_gemma),
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// `mlp_gate = silu(mlp_gate) * mlp_up` over `elems` values.
+    fn launch_swiglu(&self, elems: usize) -> Result<(), String> {
+        let grid = persistent_grid_16(elems.div_ceil(256), self.sm_count);
+        self.stream
+            .launch(
+                &self.kernels.swiglu_bf16,
+                LaunchConfig::one_dimensional(grid, 256),
+                &[
+                    self.scratch.mlp_gate.as_arg(),
+                    self.scratch.mlp_up.as_arg(),
+                    self.scratch.mlp_gate.as_arg(),
+                    KernelArg::from(elems as i32),
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Fills `rope_tbl` for `m` positions from `d_pos` with layer 0's theta.
+    fn launch_rope_table(&self, m: usize) -> crate::cuda::Result<()> {
+        let d = self.cfg.head_dim;
+        self.stream.launch(
+            &self.kernels.precompute_rope_cos_sin,
+            LaunchConfig::new([m as u32, 1, 1], [(d / 2) as u32, 1, 1], 0),
+            &[
+                self.scratch.rope_tbl.as_arg(),
+                self.scratch.d_pos.as_arg(),
+                KernelArg::from(m as i32),
+                KernelArg::from(d as i32),
+                KernelArg::from(self.layers[0].rope_theta),
+            ],
+        )
+    }
+
+    /// QK norm, RoPE and KV cache write. `use_tbl` kernels read `rope_tbl` instead of computing the rotation;
+    /// `splitk` kernels first reduce the QKVG product that its split-K stage left in `c_tmp`.
+    fn launch_qk_norm_rope_kv_write(
+        &self,
+        kernel: &Function<'ctx>,
+        layer: &TargetLayer<'ctx>,
+        m: usize,
+        grid_y: usize,
+        use_tbl: bool,
+        splitk: Option<(&MarlinMatrix<'ctx>, u32)>,
+    ) -> crate::cuda::Result<()> {
+        let mut args = match splitk {
+            Some((qkvg, _)) => vec![self.routing.c_tmp.as_arg(), qkvg.global_scale.as_arg()],
+            None => vec![self.scratch.qkvg.as_arg()],
+        };
+        args.extend([
+            self.scratch.q_buf.as_arg(),
+            self.scratch.gate_buf.as_arg(),
+            layer.k_cache.as_arg(),
+            layer.v_cache.as_arg(),
+            self.scratch.d_pos.as_arg(),
+        ]);
+        if use_tbl {
+            args.push(self.scratch.rope_tbl.as_arg());
+        }
+        args.extend([
+            KernelArg::from(m as i32),
+            KernelArg::from(self.cfg.num_attention_heads as i32),
+            KernelArg::from(self.cfg.num_key_value_heads as i32),
+            KernelArg::from(self.cfg.head_dim as i32),
+        ]);
+        if let Some((_, sk)) = splitk {
+            args.push(KernelArg::from(sk as i32));
+        }
+        args.push(KernelArg::from(i32::from(layer.kind == MuseLayerKind::SlidingAttention)));
+        if !use_tbl {
+            args.push(KernelArg::from(layer.rope_theta));
+        }
+        args.extend([
+            KernelArg::from(layer.kv_ring_len as i32),
+            KernelArg::from(self.cfg.rms_norm_eps),
+        ]);
+        let grid = [m as u32, grid_y as u32, 1];
+        self.stream.launch(kernel, LaunchConfig::new(grid, [128, 1, 1], 0), &args)
+    }
+
+    /// SM80 FA2-v3 BF16 Tensor-Core Split-KV GQA decode (cp.async.cg, zero sh_s/sh_p, 64 keys/split) + merge.
+    fn launch_gqa_decode(&self, layer: &TargetLayer<'ctx>, m: usize) -> Result<(), String> {
+        let hq = self.cfg.num_attention_heads;
+        let hkv = self.cfg.num_key_value_heads;
+        let d = self.cfg.head_dim;
+        let attn_scale = self.cfg.qk_scale_factor / (d as f32).sqrt();
+        let is_local = layer.kind == MuseLayerKind::SlidingAttention;
+        let sw = if is_local { self.cfg.sliding_window as i32 } else { 0i32 };
+        let sms = self.marlin_fast.as_ref().map_or(self.sm_count, |mf| mf.sms());
+        let (splits_env, wide_splits) = if m == 1 {
+            let full = (sms / hkv as u32).clamp(8, MAX_GQA_SPLITS);
+            ("MUSE_GQA_SPLITS_M1", if is_local { 32 } else { full })
+        } else {
+            // V3 M16 packs 4 tokens/CTA (2 * 4 = 8 base CTAs): 15 splits = 120 CTAs (SWA), 31 = 248 (Full)
+            ("MUSE_GQA_SPLITS_M16", if is_local { 15 } else { 31 })
+        };
+        let gqa_splits: u32 = std::env::var(splits_env)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(if sms > 80 {
+                wide_splits
+            } else {
+                muse_gqa_decode_splits(self.sm_count, hkv as u32, m)
+            })
+            .clamp(1, MAX_GQA_SPLITS);
+
+        let mut args = vec![
+            self.scratch.q_buf.as_arg(),
+            layer.k_cache.as_arg(),
+            layer.v_cache.as_arg(),
+            self.scratch.gate_buf.as_arg(),
+            self.scratch.attn_out.as_arg(),
+            self.scratch.partial_o.as_arg(),
+            self.scratch.partial_m.as_arg(),
+            self.scratch.partial_l.as_arg(),
+            self.scratch.d_pos.as_arg(),
+        ];
+        let (kernel, m_tiles) = if m == 1 {
+            (&self.kernels.gqa_gated_decode_tc_v3_m1, 1)
+        } else {
+            args.push(KernelArg::from(m as i32));
+            (&self.kernels.gqa_gated_decode_tc_v3_m16, m.div_ceil(4) as u32)
+        };
+        args.extend([
+            KernelArg::from(hq as i32),
+            KernelArg::from(hkv as i32),
+            KernelArg::from(d as i32),
+            KernelArg::from(gqa_splits as i32),
+            KernelArg::from(attn_scale),
+            KernelArg::from(sw),
+            KernelArg::from(layer.kv_ring_len as i32),
+        ]);
+        let grid = [hkv as u32, gqa_splits, m_tiles];
+        self.stream
+            .launch(kernel, LaunchConfig::new(grid, [128, 1, 1], 0), &args)
+            .map_err(|e| e.to_string())?;
+        if gqa_splits > 1 {
             self.stream
                 .launch(
-                    &self.kernels.post_norm_res_pre_norm,
-                    LaunchConfig::one_dimensional(m as u32, 512),
+                    &self.kernels.gqa_gated_decode_merge_v3,
+                    LaunchConfig::new([hq as u32, m as u32, 1], [128, 1, 1], 0),
                     &[
-                        self.scratch.sub_out.as_arg(),
-                        w_post.as_arg(),
-                        self.scratch.residual.as_arg(),
-                        w_pre.as_arg(),
-                        self.scratch.norm_buf.as_arg(),
+                        self.scratch.partial_o.as_arg(),
+                        self.scratch.partial_m.as_arg(),
+                        self.scratch.partial_l.as_arg(),
+                        self.scratch.gate_buf.as_arg(),
+                        self.scratch.attn_out.as_arg(),
+                        self.scratch.d_pos.as_arg(),
                         KernelArg::from(m as i32),
-                        KernelArg::from(h as i32),
-                        KernelArg::from(self.cfg.post_norm_eps),
-                        KernelArg::from(self.cfg.rms_norm_eps),
-                        KernelArg::from(pre_is_gemma),
+                        KernelArg::from(hq as i32),
+                        KernelArg::from(d as i32),
+                        KernelArg::from(gqa_splits as i32),
+                        KernelArg::from(sw),
+                        KernelArg::from(layer.kv_ring_len as i32),
                     ],
                 )
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
         }
+        Ok(())
+    }
+
+    /// DFlash-2 buffer that records layer `i`'s output, if it is a tap layer.
+    fn tap_buf(&self, i: usize) -> Option<&DeviceBuffer<'ctx, u16>> {
+        let df = self.dflash.as_ref()?;
+        let tap_shift: usize = std::env::var("MUSE_TAP_SHIFT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let tap_ids = &df.cfg.target_layer_ids;
+        let t_idx = tap_ids.iter().position(|&id| id.saturating_sub(tap_shift) == i)?;
+        Some(&df.tap_bufs[t_idx])
+    }
+
+    /// `(current, other)` dequant buffer of the overlapped prefill.
+    fn dequant_pair(&self, cur_is_a: bool) -> (&DeviceBuffer<'ctx, u16>, &DeviceBuffer<'ctx, u16>) {
+        let (a, b) = (&self.scratch.dequant_a, &self.scratch.dequant_b);
+        if cur_is_a { (a, b) } else { (b, a) }
+    }
+
+    /// One step of the overlapped prefill: multiplies by the weight in the current dequant buffer while
+    /// `deq_stream` expands `next` into the other one, then swaps the two.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_while_dequant(
+        &self,
+        x: &DeviceBuffer<'ctx, u16>,
+        y: &DeviceBuffer<'ctx, u16>,
+        m: u32,
+        n: usize,
+        k: usize,
+        next: Option<&Nvfp4Matrix<'ctx>>,
+        cur_is_a: &mut bool,
+    ) -> Result<(), String> {
+        self.stream.wait_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
+        self.deq_stream.wait_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
+        let (cur, other) = self.dequant_pair(*cur_is_a);
+        if let Some(raw) = next {
+            self.launch_dequant_on(&self.deq_stream, raw, other)?;
+            self.deq_stream.record_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
+        }
+        self.gemm(x, cur, y, m, n, k)?;
+        self.stream.record_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
+        *cur_is_a = !*cur_is_a;
+        Ok(())
     }
 
     fn launch_dequant_on(
@@ -2818,22 +2817,7 @@ impl<'ctx> MuseEngine<'ctx> {
         mat: &Nvfp4Matrix<'ctx>,
         dst: &DeviceBuffer<'ctx, u16>,
     ) -> Result<(), String> {
-        let g8 = (mat.out_dim * mat.in_dim) / 8;
-        let grid = muse_persistent_grid_16(g8.div_ceil(256), self.sm_count);
-        stream
-            .launch(
-                &self.kernels.nvfp4_dequant_bf16_2d,
-                LaunchConfig::one_dimensional(grid, 256),
-                &[
-                    mat.weight.as_arg(),
-                    mat.scale.as_arg(),
-                    KernelArg::from(mat.global_scale),
-                    dst.as_arg(),
-                    KernelArg::from(mat.out_dim as i32),
-                    KernelArg::from(mat.in_dim as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())
+        launch_nvfp4_dequant(stream, &self.kernels, mat, dst, self.sm_count)
     }
 
     fn dequant_gemm_prefill(
@@ -2844,18 +2828,7 @@ impl<'ctx> MuseEngine<'ctx> {
         m: usize,
     ) -> Result<(), String> {
         self.launch_dequant_on(&self.stream, mat, &self.scratch.dequant_a)?;
-        self.blas
-            .gemm_bf16(
-                &self.stream,
-                &self.scratch.blas_ws,
-                x,
-                &self.scratch.dequant_a,
-                y,
-                m as u32,
-                mat.out_dim as u32,
-                mat.in_dim as u32,
-            )
-            .map_err(|e| e.to_string())
+        self.gemm(x, &self.scratch.dequant_a, y, m as u32, mat.out_dim, mat.in_dim)
     }
 
     /// Runs target 52 layers for decode (`M=1` or `M=16`) using Marlin NVFP4 + super-fused norms.
@@ -2871,52 +2844,28 @@ impl<'ctx> MuseEngine<'ctx> {
         let hq = self.cfg.num_attention_heads;
         let hkv = self.cfg.num_key_value_heads;
         let d = self.cfg.head_dim;
-        let attn_scale = self.cfg.qk_scale_factor / (d as f32).sqrt();
+        let kv_dim = hkv * d;
 
         // 1. Token embedding lookup + weightless RMSNorm (eps=1e-5)
         self.launch_embed_lookup(ids_buf, &self.scratch.residual, m, true)?;
 
         // Layer 0 input_layernorm (Gemma +1)
-        self.stream
-            .launch(
-                &self.kernels.gemma_rmsnorm,
-                LaunchConfig::one_dimensional(m as u32, 256),
-                &[
-                    self.scratch.residual.as_arg(),
-                    self.layers[0].input_ln.as_arg(),
-                    self.scratch.norm_buf.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(h as i32),
-                    KernelArg::from(self.cfg.rms_norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        self.launch_pre_norm(&self.layers[0].input_ln, 1, m)?;
 
-        let tap_ids: &[usize] = self
-            .dflash
-            .as_ref()
-            .map_or(&[], |df| df.cfg.target_layer_ids.as_slice());
         let base_rope_theta = self.layers[0].rope_theta;
-        self.stream
-            .launch(
-                &self.kernels.precompute_rope_cos_sin,
-                LaunchConfig::new([m as u32, 1, 1], [(d / 2) as u32, 1, 1], 0),
-                &[
-                    self.scratch.rope_tbl.as_arg(),
-                    self.scratch.d_pos.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(base_rope_theta),
-                ],
-            )
+        self.launch_rope_table(m)
             .map_err(|e| format!("precompute_rope_cos_sin launch: {e}"))?;
 
-        let kv_dim = hkv * d;
-        let inter = self.cfg.intermediate_size;
         for (i, layer) in self.layers.iter().enumerate() {
-            let is_local = i32::from(layer.kind == MuseLayerKind::SlidingAttention);
-            let use_rope_tbl = is_local != 0 && (layer.rope_theta - base_rope_theta).abs() < 1e-3;
+            let use_rope_tbl = layer.kind == MuseLayerKind::SlidingAttention
+                && (layer.rope_theta - base_rope_theta).abs() < 1e-3;
+            let kv_write = if use_rope_tbl {
+                &self.kernels.qk_norm_rope_kv_write_tbl
+            } else {
+                &self.kernels.qk_norm_rope_kv_write
+            };
             let sms = self.marlin_fast.as_ref().map_or(self.sm_count, |mf| mf.sms());
+            let (next_pre_ln, pre_is_gemma) = self.next_pre_norm(i);
 
             if let TargetDecodeWeights::Puli {
                 ref q_proj,
@@ -2941,179 +2890,19 @@ impl<'ctx> MuseEngine<'ctx> {
                     &self.scratch.qkvg,
                     q_dim + 2 * kv_dim,
                 )?;
-
-                if use_rope_tbl {
-                    self.stream
-                        .launch(
-                            &self.kernels.qk_norm_rope_kv_write_tbl,
-                            LaunchConfig::new([1, (hq + hkv) as u32, 1], [128, 1, 1], 0),
-                            &[
-                                self.scratch.qkvg.as_arg(),
-                                self.scratch.q_buf.as_arg(),
-                                self.scratch.gate_buf.as_arg(),
-                                layer.k_cache.as_arg(),
-                                layer.v_cache.as_arg(),
-                                self.scratch.d_pos.as_arg(),
-                                self.scratch.rope_tbl.as_arg(),
-                                KernelArg::from(1i32),
-                                KernelArg::from(hq as i32),
-                                KernelArg::from(hkv as i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(is_local),
-                                KernelArg::from(layer.kv_ring_len as i32),
-                                KernelArg::from(self.cfg.rms_norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    self.stream
-                        .launch(
-                            &self.kernels.qk_norm_rope_kv_write,
-                            LaunchConfig::new([1, (hq + hkv) as u32, 1], [128, 1, 1], 0),
-                            &[
-                                self.scratch.qkvg.as_arg(),
-                                self.scratch.q_buf.as_arg(),
-                                self.scratch.gate_buf.as_arg(),
-                                layer.k_cache.as_arg(),
-                                layer.v_cache.as_arg(),
-                                self.scratch.d_pos.as_arg(),
-                                KernelArg::from(1i32),
-                                KernelArg::from(hq as i32),
-                                KernelArg::from(hkv as i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(is_local),
-                                KernelArg::from(layer.rope_theta),
-                                KernelArg::from(layer.kv_ring_len as i32),
-                                KernelArg::from(self.cfg.rms_norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-
-                let sw = if is_local != 0 {
-                    self.cfg.sliding_window as i32
-                } else {
-                    0i32
-                };
-                let gqa_splits: u32 = {
-                    let def = if sms > 80 {
-                        if is_local != 0 { 32 } else { (sms / hkv as u32).clamp(8, MAX_GQA_SPLITS) }
-                    } else {
-                        muse_gqa_decode_splits(self.sm_count, hkv as u32, 1, is_local != 0)
-                    };
-                    std::env::var("MUSE_GQA_SPLITS_M1")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(def)
-                        .clamp(1, MAX_GQA_SPLITS)
-                };
-                self.stream
-                    .launch(
-                        &self.kernels.gqa_gated_decode_tc_v3_m1,
-                        LaunchConfig::new([hkv as u32, gqa_splits, 1], [128, 1, 1], 0),
-                        &[
-                            self.scratch.q_buf.as_arg(),
-                            layer.k_cache.as_arg(),
-                            layer.v_cache.as_arg(),
-                            self.scratch.gate_buf.as_arg(),
-                            self.scratch.attn_out.as_arg(),
-                            self.scratch.partial_o.as_arg(),
-                            self.scratch.partial_m.as_arg(),
-                            self.scratch.partial_l.as_arg(),
-                            self.scratch.d_pos.as_arg(),
-                            KernelArg::from(hq as i32),
-                            KernelArg::from(hkv as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(gqa_splits as i32),
-                            KernelArg::from(attn_scale),
-                            KernelArg::from(sw),
-                            KernelArg::from(layer.kv_ring_len as i32),
-                        ],
-                    )
+                self.launch_qk_norm_rope_kv_write(kv_write, layer, 1, hq + hkv, use_rope_tbl, None)
                     .map_err(|e| e.to_string())?;
-                if gqa_splits > 1 {
-                    self.stream
-                        .launch(
-                            &self.kernels.gqa_gated_decode_merge_v3,
-                            LaunchConfig::new([hq as u32, 1, 1], [128, 1, 1], 0),
-                            &[
-                                self.scratch.partial_o.as_arg(),
-                                self.scratch.partial_m.as_arg(),
-                                self.scratch.partial_l.as_arg(),
-                                self.scratch.gate_buf.as_arg(),
-                                self.scratch.attn_out.as_arg(),
-                                self.scratch.d_pos.as_arg(),
-                                KernelArg::from(1i32),
-                                KernelArg::from(hq as i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(gqa_splits as i32),
-                                KernelArg::from(sw),
-                                KernelArg::from(layer.kv_ring_len as i32),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
+                self.launch_gqa_decode(layer, 1)?;
 
                 self.launch_puli_ternary_m1(&self.scratch.attn_out, o_proj, &self.scratch.sub_out, 0)?;
-                self.stream
-                    .launch(
-                        &self.kernels.post_norm_res_pre_norm,
-                        LaunchConfig::one_dimensional(1, 512),
-                        &[
-                            self.scratch.sub_out.as_arg(),
-                            layer.post_attn_ln.as_arg(),
-                            self.scratch.residual.as_arg(),
-                            layer.pre_ffn_ln.as_arg(),
-                            self.scratch.norm_buf.as_arg(),
-                            KernelArg::from(1i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(self.cfg.post_norm_eps),
-                            KernelArg::from(self.cfg.rms_norm_eps),
-                            KernelArg::from(1i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.launch_sandwich_norm(&layer.post_attn_ln, &layer.pre_ffn_ln, 1, 1)?;
 
                 self.launch_puli_ternary_m1(&self.scratch.norm_buf, mlp_gate, &self.scratch.mlp_gate, 0)?;
                 self.launch_puli_ternary_m1(&self.scratch.norm_buf, mlp_up, &self.scratch.mlp_up, 0)?;
-                let sw_grid = muse_persistent_grid_16(inter.div_ceil(256), self.sm_count);
-                self.stream
-                    .launch(
-                        &self.kernels.swiglu_bf16,
-                        LaunchConfig::one_dimensional(sw_grid, 256),
-                        &[
-                            self.scratch.mlp_gate.as_arg(),
-                            self.scratch.mlp_up.as_arg(),
-                            self.scratch.mlp_gate.as_arg(),
-                            KernelArg::from(inter as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.launch_swiglu(self.cfg.intermediate_size)?;
 
                 self.launch_puli_ternary_m1(&self.scratch.mlp_gate, mlp_down, &self.scratch.sub_out, 0)?;
-                let (next_pre_ln, pre_is_gemma) = if i + 1 < self.layers.len() {
-                    (&self.layers[i + 1].input_ln, 1i32)
-                } else {
-                    (&self.final_norm, 0i32)
-                };
-                self.stream
-                    .launch(
-                        &self.kernels.post_norm_res_pre_norm,
-                        LaunchConfig::one_dimensional(1, 512),
-                        &[
-                            self.scratch.sub_out.as_arg(),
-                            layer.post_ffn_ln.as_arg(),
-                            self.scratch.residual.as_arg(),
-                            next_pre_ln.as_arg(),
-                            self.scratch.norm_buf.as_arg(),
-                            KernelArg::from(1i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(self.cfg.post_norm_eps),
-                            KernelArg::from(self.cfg.rms_norm_eps),
-                            KernelArg::from(pre_is_gemma),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.launch_sandwich_norm(&layer.post_ffn_ln, next_pre_ln, pre_is_gemma, 1)?;
                 continue;
             }
 
@@ -3129,240 +2918,29 @@ impl<'ctx> MuseEngine<'ctx> {
 
             // Fused QKVG Marlin NVFP4 + QK-Norm + NEOX RoPE + KV cache write
             if sms > 80 && m <= 16 && qkvg_marlin.out_dim.is_multiple_of(64) && h.is_multiple_of(128) {
-                let n = qkvg_marlin.out_dim as u32;
                 let (func, sk, block, smem) = if m <= 8 {
                     (&self.kernels.dense_nvfp4_n64_t32_m8_part, 6u32, 32u32, 9_984u32)
                 } else {
                     (&self.kernels.dense_nvfp4_n64_k128_m16_part, 4u32, 128u32, 26_112u32)
                 };
-                self.stream
-                    .launch(
-                        func,
-                        LaunchConfig::new([(n / 64) * sk, 1, 1], [block, 1, 1], smem),
-                        &[
-                            self.scratch.norm_buf.as_arg(),
-                            qkvg_marlin.weight.as_arg(),
-                            self.routing.c_tmp.as_arg(),
-                            qkvg_marlin.scales.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(qkvg_marlin.out_dim as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(sk as i32),
-                        ],
-                    )
+                self.launch_splitk_part(func, &self.scratch.norm_buf, qkvg_marlin, m, sk, block, smem)
                     .map_err(|e| format!("qkvg part launch: {e}"))?;
-                if use_rope_tbl {
-                    self.stream
-                        .launch(
-                            &self.kernels.dense_reduce_splitk_qk_norm_rope_kv_write_tbl,
-                            LaunchConfig::new([m as u32, (hq + hkv) as u32, 1], [128, 1, 1], 0),
-                            &[
-                                self.routing.c_tmp.as_arg(),
-                                qkvg_marlin.global_scale.as_arg(),
-                                self.scratch.q_buf.as_arg(),
-                                self.scratch.gate_buf.as_arg(),
-                                layer.k_cache.as_arg(),
-                                layer.v_cache.as_arg(),
-                                self.scratch.d_pos.as_arg(),
-                                self.scratch.rope_tbl.as_arg(),
-                                KernelArg::from(m as i32),
-                                KernelArg::from(hq as i32),
-                                KernelArg::from(hkv as i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(sk as i32),
-                                KernelArg::from(is_local),
-                                KernelArg::from(layer.kv_ring_len as i32),
-                                KernelArg::from(self.cfg.rms_norm_eps),
-                            ],
-                        )
-                        .map_err(|e| format!("qkvg fused reduce+qk tbl launch: {e}"))?;
+                let (kv_write, tbl) = if use_rope_tbl {
+                    (&self.kernels.dense_reduce_splitk_qk_norm_rope_kv_write_tbl, " tbl")
                 } else {
-                    self.stream
-                        .launch(
-                            &self.kernels.dense_reduce_splitk_qk_norm_rope_kv_write,
-                            LaunchConfig::new([m as u32, (hq + hkv) as u32, 1], [128, 1, 1], 0),
-                            &[
-                                self.routing.c_tmp.as_arg(),
-                                qkvg_marlin.global_scale.as_arg(),
-                                self.scratch.q_buf.as_arg(),
-                                self.scratch.gate_buf.as_arg(),
-                                layer.k_cache.as_arg(),
-                                layer.v_cache.as_arg(),
-                                self.scratch.d_pos.as_arg(),
-                                KernelArg::from(m as i32),
-                                KernelArg::from(hq as i32),
-                                KernelArg::from(hkv as i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(sk as i32),
-                                KernelArg::from(is_local),
-                                KernelArg::from(layer.rope_theta),
-                                KernelArg::from(layer.kv_ring_len as i32),
-                                KernelArg::from(self.cfg.rms_norm_eps),
-                            ],
-                        )
-                        .map_err(|e| format!("qkvg fused reduce+qk launch: {e}"))?;
-                }
+                    (&self.kernels.dense_reduce_splitk_qk_norm_rope_kv_write, "")
+                };
+                let splitk = Some((qkvg_marlin, sk));
+                self.launch_qk_norm_rope_kv_write(kv_write, layer, m, hq + hkv, use_rope_tbl, splitk)
+                    .map_err(|e| format!("qkvg fused reduce+qk{tbl} launch: {e}"))?;
             } else {
                 self.launch_marlin(&self.scratch.norm_buf, qkvg_marlin, &self.scratch.qkvg, m, false)?;
-                if use_rope_tbl {
-                    self.stream
-                        .launch(
-                            &self.kernels.qk_norm_rope_kv_write_tbl,
-                            LaunchConfig::new([m as u32, (hq + hkv) as u32, 1], [128, 1, 1], 0),
-                            &[
-                                self.scratch.qkvg.as_arg(),
-                                self.scratch.q_buf.as_arg(),
-                                self.scratch.gate_buf.as_arg(),
-                                layer.k_cache.as_arg(),
-                                layer.v_cache.as_arg(),
-                                self.scratch.d_pos.as_arg(),
-                                self.scratch.rope_tbl.as_arg(),
-                                KernelArg::from(m as i32),
-                                KernelArg::from(hq as i32),
-                                KernelArg::from(hkv as i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(is_local),
-                                KernelArg::from(layer.kv_ring_len as i32),
-                                KernelArg::from(self.cfg.rms_norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    self.stream
-                        .launch(
-                            &self.kernels.qk_norm_rope_kv_write,
-                            LaunchConfig::new([m as u32, (hq + hkv) as u32, 1], [128, 1, 1], 0),
-                            &[
-                                self.scratch.qkvg.as_arg(),
-                                self.scratch.q_buf.as_arg(),
-                                self.scratch.gate_buf.as_arg(),
-                                layer.k_cache.as_arg(),
-                                layer.v_cache.as_arg(),
-                                self.scratch.d_pos.as_arg(),
-                                KernelArg::from(m as i32),
-                                KernelArg::from(hq as i32),
-                                KernelArg::from(hkv as i32),
-                                KernelArg::from(d as i32),
-                                KernelArg::from(is_local),
-                                KernelArg::from(layer.rope_theta),
-                                KernelArg::from(layer.kv_ring_len as i32),
-                                KernelArg::from(self.cfg.rms_norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-
-            // SM80 FA2-v3 BF16 Tensor-Core Split-KV GQA decode (cp.async.cg, zero sh_s/sh_p, 64 keys/split)
-            let sw = if is_local != 0 {
-                self.cfg.sliding_window as i32
-            } else {
-                0i32
-            };
-            let gqa_splits: u32 = if m == 1 {
-                let def = if sms > 80 {
-                    if is_local != 0 { 32 } else { (sms / hkv as u32).clamp(8, MAX_GQA_SPLITS) }
-                } else {
-                    muse_gqa_decode_splits(self.sm_count, hkv as u32, 1, is_local != 0)
-                };
-                std::env::var("MUSE_GQA_SPLITS_M1")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(def)
-                    .clamp(1, MAX_GQA_SPLITS)
-            } else {
-                // V3 M16 packs 4 tokens/CTA (2 * 4 = 8 base CTAs): 15 splits = 120 CTAs (SWA), 31 = 248 (Full)
-                let def = if sms > 80 {
-                    if is_local != 0 { 15 } else { 31 }
-                } else {
-                    muse_gqa_decode_splits(self.sm_count, hkv as u32, m, is_local != 0)
-                };
-                std::env::var("MUSE_GQA_SPLITS_M16")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(def)
-                    .clamp(1, MAX_GQA_SPLITS)
-            };
-
-            if m == 1 {
-                self.stream
-                    .launch(
-                        &self.kernels.gqa_gated_decode_tc_v3_m1,
-                        LaunchConfig::new([hkv as u32, gqa_splits, 1], [128, 1, 1], 0),
-                        &[
-                            self.scratch.q_buf.as_arg(),
-                            layer.k_cache.as_arg(),
-                            layer.v_cache.as_arg(),
-                            self.scratch.gate_buf.as_arg(),
-                            self.scratch.attn_out.as_arg(),
-                            self.scratch.partial_o.as_arg(),
-                            self.scratch.partial_m.as_arg(),
-                            self.scratch.partial_l.as_arg(),
-                            self.scratch.d_pos.as_arg(),
-                            KernelArg::from(hq as i32),
-                            KernelArg::from(hkv as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(gqa_splits as i32),
-                            KernelArg::from(attn_scale),
-                            KernelArg::from(sw),
-                            KernelArg::from(layer.kv_ring_len as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            } else {
-                let m_tiles = m.div_ceil(4) as u32;
-                self.stream
-                    .launch(
-                        &self.kernels.gqa_gated_decode_tc_v3_m16,
-                        LaunchConfig::new([hkv as u32, gqa_splits, m_tiles], [128, 1, 1], 0),
-                        &[
-                            self.scratch.q_buf.as_arg(),
-                            layer.k_cache.as_arg(),
-                            layer.v_cache.as_arg(),
-                            self.scratch.gate_buf.as_arg(),
-                            self.scratch.attn_out.as_arg(),
-                            self.scratch.partial_o.as_arg(),
-                            self.scratch.partial_m.as_arg(),
-                            self.scratch.partial_l.as_arg(),
-                            self.scratch.d_pos.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(hq as i32),
-                            KernelArg::from(hkv as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(gqa_splits as i32),
-                            KernelArg::from(attn_scale),
-                            KernelArg::from(sw),
-                            KernelArg::from(layer.kv_ring_len as i32),
-                        ],
-                    )
+                self.launch_qk_norm_rope_kv_write(kv_write, layer, m, hq + hkv, use_rope_tbl, None)
                     .map_err(|e| e.to_string())?;
             }
-
-            if gqa_splits > 1 {
-                self.stream
-                    .launch(
-                        &self.kernels.gqa_gated_decode_merge_v3,
-                        LaunchConfig::new([hq as u32, m as u32, 1], [128, 1, 1], 0),
-                        &[
-                            self.scratch.partial_o.as_arg(),
-                            self.scratch.partial_m.as_arg(),
-                            self.scratch.partial_l.as_arg(),
-                            self.scratch.gate_buf.as_arg(),
-                            self.scratch.attn_out.as_arg(),
-                            self.scratch.d_pos.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(hq as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(gqa_splits as i32),
-                            KernelArg::from(sw),
-                            KernelArg::from(layer.kv_ring_len as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
+            self.launch_gqa_decode(layer, m)?;
 
             // o_proj Marlin NVFP4 + super-fused post_attention_layernorm + residual + pre_feedforward_layernorm
-            let _ = q_dim;
             let use_o_m16_t32 = std::env::var("MUSE_O_M16_T32").ok().as_deref() != Some("0");
             if sms > 80
                 && (m <= 8 || (m <= 16 && use_o_m16_t32))
@@ -3375,21 +2953,7 @@ impl<'ctx> MuseEngine<'ctx> {
                 } else {
                     (&self.kernels.dense_nvfp4_n64_t32_m16_part, 13_056u32)
                 };
-                self.stream
-                    .launch(
-                        o_fn,
-                        LaunchConfig::new([(h as u32 / 64) * sk, 1, 1], [32, 1, 1], o_smem),
-                        &[
-                            self.scratch.attn_out.as_arg(),
-                            o_proj_marlin.weight.as_arg(),
-                            self.routing.c_tmp.as_arg(),
-                            o_proj_marlin.scales.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(o_proj_marlin.in_dim as i32),
-                            KernelArg::from(sk as i32),
-                        ],
-                    )
+                self.launch_splitk_part(o_fn, &self.scratch.attn_out, o_proj_marlin, m, sk, 32, o_smem)
                     .map_err(|e| format!("o_proj part launch: {e}"))?;
                 self.stream
                     .launch(
@@ -3414,24 +2978,7 @@ impl<'ctx> MuseEngine<'ctx> {
                     .map_err(|e| format!("o_proj fused reduce+norm launch: {e}"))?;
             } else {
                 self.launch_marlin(&self.scratch.attn_out, o_proj_marlin, &self.scratch.sub_out, m, false)?;
-                self.stream
-                    .launch(
-                        &self.kernels.post_norm_res_pre_norm,
-                        LaunchConfig::one_dimensional(m as u32, 512),
-                        &[
-                            self.scratch.sub_out.as_arg(),
-                            layer.post_attn_ln.as_arg(),
-                            self.scratch.residual.as_arg(),
-                            layer.pre_ffn_ln.as_arg(),
-                            self.scratch.norm_buf.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(self.cfg.post_norm_eps),
-                            KernelArg::from(self.cfg.rms_norm_eps),
-                            KernelArg::from(1i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.launch_sandwich_norm(&layer.post_attn_ln, &layer.pre_ffn_ln, 1, m)?;
             }
 
             // Fused SwiGLU GateUp Marlin NVFP4 (`[M, 19968]`)
@@ -3444,29 +2991,12 @@ impl<'ctx> MuseEngine<'ctx> {
             )?;
 
             // Down Marlin NVFP4 + fused L2 split-K reduce + post-FFN norm + residual + tap capture + next pre-norm
-            let tap_shift: usize = std::env::var("MUSE_TAP_SHIFT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            let tap_buf = if capture_taps {
-                tap_ids
-                    .iter()
-                    .position(|&id| id.saturating_sub(tap_shift) == i)
-                    .and_then(|t_idx| self.dflash.as_ref().map(|df| &df.tap_bufs[t_idx]))
-            } else {
-                None
-            };
-            let (next_pre_ln, pre_is_gemma) = if i + 1 < self.layers.len() {
-                (&self.layers[i + 1].input_ln, 1i32)
-            } else {
-                (&self.final_norm, 0i32)
-            };
             self.launch_marlin_down_fused_norm(
                 &self.scratch.mlp_gate,
                 mlp_down_marlin,
                 &layer.post_ffn_ln,
                 next_pre_ln,
-                tap_buf,
+                if capture_taps { self.tap_buf(i) } else { None },
                 m,
                 pre_is_gemma,
             )?;
@@ -3474,20 +3004,26 @@ impl<'ctx> MuseEngine<'ctx> {
         Ok(())
     }
 
-    /// Graph-safe DFlash-2 context commit body (`m_pad` = 8 or 16; reads runtime count from `df.d_commit_m`).
-    fn enqueue_dflash_commit_fixed(&self, m_pad: usize) -> Result<(), String> {
+    /// DFlash-2 context commit body. `m` = 8 or 16 is graph-safe: it runs Marlin on padded rows and reads the real
+    /// row count from `df.d_commit_m`. Larger `m` is exact and multiplies by BF16 weights.
+    fn enqueue_dflash_commit(&self, m: usize) -> Result<(), String> {
         let Some(ref df) = self.dflash else {
             return Ok(());
         };
         let h = self.cfg.hidden_size;
         let dkv_heads = df.cfg.num_key_value_heads;
-        let d = df.cfg.head_dim;
+        let padded = m <= DFLASH2_BLOCK_SIZE;
 
-        // 1. Dynamic-M concat 5 taps `[m_pad, 5*H]` (skips rows >= *d_commit_m)
+        // 1. Concat 5 taps `[m, 5*H]` (the dynamic-M kernel skips rows >= *d_commit_m)
+        let (concat_fn, rows) = if padded {
+            (&self.kernels.concat_5_taps_dyn, df.d_commit_m.as_arg())
+        } else {
+            (&self.kernels.concat_5_taps, KernelArg::from(m as i32))
+        };
         self.stream
             .launch(
-                &self.kernels.concat_5_taps_dyn,
-                LaunchConfig::new([m_pad as u32, DFLASH2_NUM_TAPS as u32, 1], [256, 1, 1], 0),
+                concat_fn,
+                LaunchConfig::new([m as u32, DFLASH2_NUM_TAPS as u32, 1], [256, 1, 1], 0),
                 &[
                     df.tap_bufs[0].as_arg(),
                     df.tap_bufs[1].as_arg(),
@@ -3495,38 +3031,41 @@ impl<'ctx> MuseEngine<'ctx> {
                     df.tap_bufs[3].as_arg(),
                     df.tap_bufs[4].as_arg(),
                     df.concat_buf.as_arg(),
-                    df.d_commit_m.as_arg(),
+                    rows,
                     KernelArg::from(h as i32),
                 ],
             )
             .map_err(|e| e.to_string())?;
 
-        // 2. `fc`: `[m_pad, 33280] -> [m_pad, 6656]`
-        self.launch_marlin(&df.concat_buf, &df.fc_marlin, &df.ctx_hidden, m_pad, false)?;
+        // 2. `fc`: `[m, 33280] -> [m, 6656]`
+        if padded {
+            self.launch_marlin(&df.concat_buf, &df.fc_marlin, &df.ctx_hidden, m, false)?;
+        } else {
+            self.dequant_gemm_prefill(&df.concat_buf, &df.fc_raw, &df.ctx_hidden, m)?;
+        }
 
         // 3. `hidden_norm` (plain RMSNorm)
-        self.stream
-            .launch(
-                &self.kernels.plain_rmsnorm,
-                LaunchConfig::one_dimensional(m_pad as u32, 256),
-                &[
-                    df.ctx_hidden.as_arg(),
-                    df.hidden_norm.as_arg(),
-                    self.scratch.norm_buf.as_arg(),
-                    KernelArg::from(m_pad as i32),
-                    KernelArg::from(h as i32),
-                    KernelArg::from(df.cfg.rms_norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        self.launch_rmsnorm(
+            &self.kernels.plain_rmsnorm,
+            &df.ctx_hidden,
+            &df.hidden_norm,
+            &self.scratch.norm_buf,
+            m,
+            h,
+            df.cfg.rms_norm_eps,
+        )?;
 
         // 4. Fused `[k_ctx, v_ctx]` `[2048, 6656]` + dynamic-M RoPE/KV cache write
         for layer in &df.layers {
-            self.launch_marlin(&self.scratch.norm_buf, &layer.kv_ctx_marlin, &df.ctx_kv, m_pad, false)?;
+            if padded {
+                self.launch_marlin(&self.scratch.norm_buf, &layer.kv_ctx_marlin, &df.ctx_kv, m, false)?;
+            } else {
+                self.dequant_gemm_prefill(&self.scratch.norm_buf, &layer.kv_ctx_raw, &df.ctx_kv, m)?;
+            }
             self.stream
                 .launch(
                     &self.kernels.dflash_kv_ctx_fused_dyn,
-                    LaunchConfig::new([m_pad as u32, dkv_heads as u32, 1], [128, 1, 1], 0),
+                    LaunchConfig::new([m as u32, dkv_heads as u32, 1], [128, 1, 1], 0),
                     &[
                         df.ctx_kv.as_arg(),
                         layer.k_norm.as_arg(),
@@ -3535,7 +3074,7 @@ impl<'ctx> MuseEngine<'ctx> {
                         self.scratch.d_pos.as_arg(),
                         df.d_commit_m.as_arg(),
                         KernelArg::from(dkv_heads as i32),
-                        KernelArg::from(d as i32),
+                        KernelArg::from(df.cfg.head_dim as i32),
                         KernelArg::from(df.cfg.rope_theta),
                         KernelArg::from(df.kv_ring_len as i32),
                         KernelArg::from(df.cfg.rms_norm_eps),
@@ -3562,78 +3101,13 @@ impl<'ctx> MuseEngine<'ctx> {
             .copy_from_host_slice_at_async(&[m as i32], &df.d_commit_m, 0)
             .map_err(|e| e.to_string())?;
 
-        if m <= DFLASH2_BLOCK_SIZE {
-            if use_graphs {
-                if m <= 8 {
-                    if let Some(ref g) = self.graph_dflash_commit_m8 {
-                        return self.stream.launch_graph(g).map_err(|e| e.to_string());
-                    }
-                } else if let Some(ref g) = self.graph_dflash_commit_m16 {
-                    return self.stream.launch_graph(g).map_err(|e| e.to_string());
-                }
-            }
-            return self.enqueue_dflash_commit_fixed(if m <= 8 { 8 } else { 16 });
+        if use_graphs
+            && m <= DFLASH2_BLOCK_SIZE
+            && let Some(ref g) = self.graph_dflash_commit[usize::from(m > 8)]
+        {
+            return self.stream.launch_graph(g).map_err(|e| e.to_string());
         }
-
-        let h = self.cfg.hidden_size;
-        let dkv_heads = df.cfg.num_key_value_heads;
-        let d = df.cfg.head_dim;
-
-        self.stream
-            .launch(
-                &self.kernels.concat_5_taps,
-                LaunchConfig::new([m as u32, DFLASH2_NUM_TAPS as u32, 1], [256, 1, 1], 0),
-                &[
-                    df.tap_bufs[0].as_arg(),
-                    df.tap_bufs[1].as_arg(),
-                    df.tap_bufs[2].as_arg(),
-                    df.tap_bufs[3].as_arg(),
-                    df.tap_bufs[4].as_arg(),
-                    df.concat_buf.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(h as i32),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        self.dequant_gemm_prefill(&df.concat_buf, &df.fc_raw, &df.ctx_hidden, m)?;
-        self.stream
-            .launch(
-                &self.kernels.plain_rmsnorm,
-                LaunchConfig::one_dimensional(m as u32, 256),
-                &[
-                    df.ctx_hidden.as_arg(),
-                    df.hidden_norm.as_arg(),
-                    self.scratch.norm_buf.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(h as i32),
-                    KernelArg::from(df.cfg.rms_norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-
-        for layer in &df.layers {
-            self.dequant_gemm_prefill(&self.scratch.norm_buf, &layer.kv_ctx_raw, &df.ctx_kv, m)?;
-            self.stream
-                .launch(
-                    &self.kernels.dflash_kv_ctx_fused_dyn,
-                    LaunchConfig::new([m as u32, dkv_heads as u32, 1], [128, 1, 1], 0),
-                    &[
-                        df.ctx_kv.as_arg(),
-                        layer.k_norm.as_arg(),
-                        layer.k_cache.as_arg(),
-                        layer.v_cache.as_arg(),
-                        self.scratch.d_pos.as_arg(),
-                        df.d_commit_m.as_arg(),
-                        KernelArg::from(dkv_heads as i32),
-                        KernelArg::from(d as i32),
-                        KernelArg::from(df.cfg.rope_theta),
-                        KernelArg::from(df.kv_ring_len as i32),
-                        KernelArg::from(df.cfg.rms_norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        self.enqueue_dflash_commit(if m <= 8 { 8 } else { m.max(DFLASH2_BLOCK_SIZE) })
     }
 
     /// Enqueues one complete DFlash-2 greedy draft round (`M=16`, CUDA Graph safe!).
@@ -3658,45 +3132,28 @@ impl<'ctx> MuseEngine<'ctx> {
         self.launch_embed_lookup(&df.d_block_ids, &df.d_x, b, false)?;
 
         // Layer 0 input_layernorm (plain RMSNorm); subsequent norms are fused into conv_finish!
-        self.stream
-            .launch(
-                &self.kernels.plain_rmsnorm,
-                LaunchConfig::one_dimensional(b as u32, 256),
-                &[
-                    df.d_x.as_arg(),
-                    df.layers[0].input_ln.as_arg(),
-                    df.d_norm.as_arg(),
-                    KernelArg::from(b as i32),
-                    KernelArg::from(h as i32),
-                    KernelArg::from(df.cfg.rms_norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        self.launch_rmsnorm(
+            &self.kernels.plain_rmsnorm,
+            &df.d_x,
+            &df.layers[0].input_ln,
+            &df.d_norm,
+            b,
+            h,
+            df.cfg.rms_norm_eps,
+        )?;
 
         let df_splits: u32 = if self.sm_count > 80 { 8 } else { 4 };
 
-        // 2. 5 DFlash decoder layers
-        for (i, layer) in df.layers.iter().enumerate() {
-            // attention_conv.prepare: delta = norm @ kproj^T, conv(side=0)
-            self.blas
-                .gemm_bf16(
-                    &self.stream,
-                    &self.scratch.blas_ws,
-                    &df.d_norm,
-                    &layer.attn_conv.kernel_projection,
-                    &df.d_conv_delta,
-                    b as u32,
-                    conv_out_dim as u32,
-                    h as u32,
-                )
-                .map_err(|e| e.to_string())?;
+        // delta = norm @ kproj^T, conv(side=0)
+        let conv_prepare = |conv: &DFlashConvWeights<'ctx>| -> Result<(), String> {
+            self.gemm(&df.d_norm, &conv.kernel_projection, &df.d_conv_delta, b as u32, conv_out_dim, h)?;
             self.stream
                 .launch(
                     &self.kernels.dflash_grouped_conv,
                     LaunchConfig::new([b as u32, h.div_ceil(256) as u32, 1], [256, 1, 1], 0),
                     &[
                         df.d_norm.as_arg(),
-                        layer.attn_conv.base_kernel.as_arg(),
+                        conv.base_kernel.as_arg(),
                         df.d_conv_delta.as_arg(),
                         df.d_conv_in.as_arg(),
                         KernelArg::from(b as i32),
@@ -3705,7 +3162,33 @@ impl<'ctx> MuseEngine<'ctx> {
                         KernelArg::from(df.cfg.conv_group_size as i32),
                     ],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())
+        };
+        // Super-fused conv(side=1) + residual add + the next block's norm!
+        let conv_finish = |conv: &DFlashConvWeights<'ctx>, next_ln: &DeviceBuffer<'ctx, u16>| {
+            self.stream
+                .launch(
+                    &self.kernels.dflash_conv_finish_res_rmsnorm,
+                    LaunchConfig::one_dimensional(b as u32, 512),
+                    &[
+                        df.d_sub.as_arg(),
+                        conv.base_kernel.as_arg(),
+                        df.d_conv_delta.as_arg(),
+                        df.d_x.as_arg(),
+                        next_ln.as_arg(),
+                        df.d_norm.as_arg(),
+                        KernelArg::from(b as i32),
+                        KernelArg::from(h as i32),
+                        KernelArg::from(df.cfg.conv_group_size as i32),
+                        KernelArg::from(df.cfg.rms_norm_eps),
+                    ],
+                )
+                .map_err(|e| e.to_string())
+        };
+
+        // 2. 5 DFlash decoder layers
+        for (i, layer) in df.layers.iter().enumerate() {
+            conv_prepare(&layer.attn_conv)?;
 
             // Fused QKV Marlin NVFP4 (`[16, 6144]`)
             self.launch_marlin(&df.d_conv_in, &layer.qkv_marlin, &df.d_qkv, b, false)?;
@@ -3783,84 +3266,16 @@ impl<'ctx> MuseEngine<'ctx> {
             // o_proj Marlin NVFP4 (`[16, 6656]`)
             self.launch_marlin(&df.d_attn, &layer.o_proj, &df.d_sub, b, false)?;
 
-            // Super-fused attention_conv.finish (side=1) + residual add + post_attention_layernorm!
-            self.stream
-                .launch(
-                    &self.kernels.dflash_conv_finish_res_rmsnorm,
-                    LaunchConfig::one_dimensional(b as u32, 512),
-                    &[
-                        df.d_sub.as_arg(),
-                        layer.attn_conv.base_kernel.as_arg(),
-                        df.d_conv_delta.as_arg(),
-                        df.d_x.as_arg(),
-                        layer.post_attn_ln.as_arg(),
-                        df.d_norm.as_arg(),
-                        KernelArg::from(b as i32),
-                        KernelArg::from(h as i32),
-                        KernelArg::from(df.cfg.conv_group_size as i32),
-                        KernelArg::from(df.cfg.rms_norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+            conv_finish(&layer.attn_conv, &layer.post_attn_ln)?;
 
-            // mlp_conv.prepare
-            self.blas
-                .gemm_bf16(
-                    &self.stream,
-                    &self.scratch.blas_ws,
-                    &df.d_norm,
-                    &layer.mlp_conv.kernel_projection,
-                    &df.d_conv_delta,
-                    b as u32,
-                    conv_out_dim as u32,
-                    h as u32,
-                )
-                .map_err(|e| e.to_string())?;
-            self.stream
-                .launch(
-                    &self.kernels.dflash_grouped_conv,
-                    LaunchConfig::new([b as u32, h.div_ceil(256) as u32, 1], [256, 1, 1], 0),
-                    &[
-                        df.d_norm.as_arg(),
-                        layer.mlp_conv.base_kernel.as_arg(),
-                        df.d_conv_delta.as_arg(),
-                        df.d_conv_in.as_arg(),
-                        KernelArg::from(b as i32),
-                        KernelArg::from(h as i32),
-                        KernelArg::from(0i32),
-                        KernelArg::from(df.cfg.conv_group_size as i32),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+            conv_prepare(&layer.mlp_conv)?;
 
             // Fused SwiGLU GateUp + Down Marlin NVFP4
             self.launch_marlin(&df.d_conv_in, &layer.mlp_gate_up, &df.d_mlp_act, b, true)?;
             self.launch_marlin(&df.d_mlp_act, &layer.mlp_down, &df.d_sub, b, false)?;
 
-            // Super-fused mlp_conv.finish (side=1) + residual add + next input_ln (or final_norm)!
-            let next_ln = if i + 1 < df.layers.len() {
-                &df.layers[i + 1].input_ln
-            } else {
-                &df.final_norm
-            };
-            self.stream
-                .launch(
-                    &self.kernels.dflash_conv_finish_res_rmsnorm,
-                    LaunchConfig::one_dimensional(b as u32, 512),
-                    &[
-                        df.d_sub.as_arg(),
-                        layer.mlp_conv.base_kernel.as_arg(),
-                        df.d_conv_delta.as_arg(),
-                        df.d_x.as_arg(),
-                        next_ln.as_arg(),
-                        df.d_norm.as_arg(),
-                        KernelArg::from(b as i32),
-                        KernelArg::from(h as i32),
-                        KernelArg::from(df.cfg.conv_group_size as i32),
-                        KernelArg::from(df.cfg.rms_norm_eps),
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
+            let next_ln = df.layers.get(i + 1).map_or(&df.final_norm, |next| &next.input_ln);
+            conv_finish(&layer.mlp_conv, next_ln)?;
         }
 
         // 4. Shared target `lm_head` `[16, 202240]` (`df.d_norm` already has final_norm!)
@@ -3912,18 +3327,7 @@ impl<'ctx> MuseEngine<'ctx> {
         self.stream
             .copy_device_range(&df.d_norm, h, &df.d_conv_in, 0, l * h)
             .map_err(|e| e.to_string())?;
-        self.blas
-            .gemm_bf16(
-                &self.stream,
-                &self.scratch.blas_ws,
-                &df.d_conv_in,
-                &df.cand_hidden_proj,
-                &df.d_cand_u,
-                l as u32,
-                df.cfg.selector_rank as u32,
-                h as u32,
-            )
-            .map_err(|e| e.to_string())?;
+        self.gemm(&df.d_conv_in, &df.cand_hidden_proj, &df.d_cand_u, l as u32, df.cfg.selector_rank, h)?;
 
         // 7. Compute `[15, 16, 16]` bilinear transition lattice scores & walk greedy path into `df.d_block_ids`
         self.stream
@@ -4034,135 +3438,76 @@ impl<'ctx> MuseEngine<'ctx> {
             .map_err(|e| e.to_string())
     }
 
-    fn ensure_m1_greedy_graph(&mut self) -> Result<(), String> {
-        if self.graph_m1_greedy.is_some() {
-            return Ok(());
-        }
-        self.stream.begin_capture(CaptureMode::ThreadLocal).map_err(|e| e.to_string())?;
-        let res = (|| -> Result<(), String> {
-            self.enqueue_target_decode_backbone(&self.scratch.d_ids, 1, false)?;
-            // Use ZERO_LOCK_DP Marlin `lm_head` + 2-stage split-V BF16 argmax (126 CTAs -> ~6 us):
-            // guarantees 100% bit-exact greedy parity `k=0 == k=15`!
-            self.launch_lm_head(&self.scratch.norm_buf, 1)?;
-            self.enqueue_greedy_argmax(1)?;
-            Ok(())
-        })();
+    /// Target forward over `ids` and the kernels that pick from its logits: top-64 for sampling, else argmax.
+    fn enqueue_target_step(
+        &self,
+        ids: &DeviceBuffer<'ctx, i32>,
+        m: usize,
+        capture_taps: bool,
+        top64: bool,
+    ) -> Result<(), String> {
+        self.enqueue_target_decode_backbone(ids, m, capture_taps)?;
+        // Use ZERO_LOCK_DP Marlin `lm_head` + 2-stage split-V BF16 argmax (126 CTAs -> ~6 us):
+        // guarantees 100% bit-exact greedy parity `k=0 == k=15`!
+        self.launch_lm_head(&self.scratch.norm_buf, m)?;
+        if top64 { self.enqueue_top64(m) } else { self.enqueue_greedy_argmax(m) }
+    }
+
+    /// Runs the target over the drafted block in `d_block_ids`.
+    fn enqueue_dflash_verify(&self, top64: bool) -> Result<(), String> {
+        let df = self.dflash.as_ref().unwrap();
+        self.enqueue_target_step(&df.d_block_ids, DFLASH2_BLOCK_SIZE, true, top64)
+    }
+
+    /// Records what `enqueue` launches into a reusable CUDA graph.
+    fn capture_graph(
+        &self,
+        enqueue: impl FnOnce() -> Result<(), String>,
+    ) -> Result<GraphExec<'ctx>, String> {
+        self.stream.begin_capture().map_err(|e| e.to_string())?;
+        let res = enqueue();
         let graph = self.stream.end_capture().map_err(|e| e.to_string())?;
         res?;
-        let exec = graph.instantiate().map_err(|e| e.to_string())?;
-        self.graph_m1_greedy = Some(exec);
-        Ok(())
+        graph.instantiate().map_err(|e| e.to_string())
     }
 
-    fn ensure_m1_top64_graph(&mut self) -> Result<(), String> {
-        if self.graph_m1_top64.is_some() {
-            return Ok(());
-        }
-        self.stream.begin_capture(CaptureMode::ThreadLocal).map_err(|e| e.to_string())?;
-        let res = (|| -> Result<(), String> {
-            self.enqueue_target_decode_backbone(&self.scratch.d_ids, 1, false)?;
-            self.launch_lm_head(&self.scratch.norm_buf, 1)?;
-            self.enqueue_top64(1)?;
-            Ok(())
-        })();
-        let graph = self.stream.end_capture().map_err(|e| e.to_string())?;
-        res?;
-        self.graph_m1_top64 = Some(graph.instantiate().map_err(|e| e.to_string())?);
-        Ok(())
-    }
-
-    fn ensure_m16_dflash_top64_graphs(&mut self) -> Result<(), String> {
-        self.ensure_m16_dflash_graphs()?;
-        if self.graph_m16_verify_top64.is_none() {
-            self.stream.begin_capture(CaptureMode::ThreadLocal).map_err(|e| e.to_string())?;
-            let res = (|| -> Result<(), String> {
-                let b = DFLASH2_BLOCK_SIZE;
-                let df = self.dflash.as_ref().unwrap();
-                self.enqueue_target_decode_backbone(&df.d_block_ids, b, true)?;
-                self.launch_lm_head(&self.scratch.norm_buf, b)?;
-                self.enqueue_top64(b)?;
-                Ok(())
-            })();
-            let graph = self.stream.end_capture().map_err(|e| e.to_string())?;
-            res?;
-            self.graph_m16_verify_top64 = Some(graph.instantiate().map_err(|e| e.to_string())?);
+    fn ensure_m1_graph(&mut self, top64: bool) -> Result<(), String> {
+        let slot = usize::from(top64);
+        if self.graph_m1[slot].is_none() {
+            self.graph_m1[slot] = Some(self.capture_graph(|| {
+                self.enqueue_target_step(&self.scratch.d_ids, 1, false, top64)
+            })?);
         }
         Ok(())
     }
 
-    fn ensure_m16_dflash_graphs(&mut self) -> Result<(), String> {
-        if self.graph_m16_verify_greedy.is_none() {
-            if self.dflash.is_none() {
-                return Err("DFlash-2 not loaded".to_owned());
-            }
-            self.stream.begin_capture(CaptureMode::ThreadLocal).map_err(|e| e.to_string())?;
-            let res = (|| -> Result<(), String> {
-                let b = DFLASH2_BLOCK_SIZE;
-                let df = self.dflash.as_ref().unwrap();
-                self.enqueue_target_decode_backbone(&df.d_block_ids, b, true)?;
-                self.launch_lm_head(&self.scratch.norm_buf, b)?;
-                self.enqueue_greedy_argmax(b)?;
-                Ok(())
-            })();
-            let graph = self.stream.end_capture().map_err(|e| e.to_string())?;
-            res?;
-            self.graph_m16_verify_greedy = Some(graph.instantiate().map_err(|e| e.to_string())?);
+    fn ensure_dflash_graphs(&mut self, top64: bool) -> Result<(), String> {
+        if self.graph_m16_verify[0].is_none() {
+            self.graph_m16_verify[0] = Some(self.capture_graph(|| self.enqueue_dflash_verify(false))?);
         }
 
-        if self.graph_m16_draft_greedy.is_none() {
+        if self.graph_m16_draft.is_none() {
             // Prewarm cuBLASLt plans used inside DFlash-2 draft graph ONCE right before capture!
-            if let Some(ref df) = self.dflash {
-                let b = DFLASH2_BLOCK_SIZE;
-                let l = b - 1;
-                let h = df.cfg.hidden_size;
-                let conv_out_dim = 4 * (h / df.cfg.conv_group_size);
-                self.blas
-                    .gemm_bf16(
-                        &self.stream,
-                        &self.scratch.blas_ws,
-                        &df.d_norm,
-                        &df.layers[0].attn_conv.kernel_projection,
-                        &df.d_conv_delta,
-                        b as u32,
-                        conv_out_dim as u32,
-                        h as u32,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.blas
-                    .gemm_bf16(
-                        &self.stream,
-                        &self.scratch.blas_ws,
-                        &df.d_conv_in,
-                        &df.cand_hidden_proj,
-                        &df.d_cand_u,
-                        l as u32,
-                        df.cfg.selector_rank as u32,
-                        h as u32,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.stream.synchronize().map_err(|e| e.to_string())?;
+            let df = self.dflash.as_ref().unwrap();
+            let h = df.cfg.hidden_size;
+            let conv_out_dim = 4 * (h / df.cfg.conv_group_size);
+            let conv_proj = &df.layers[0].attn_conv.kernel_projection;
+            let (b, l) = (DFLASH2_BLOCK_SIZE as u32, DFLASH2_BLOCK_SIZE as u32 - 1);
+            self.gemm(&df.d_norm, conv_proj, &df.d_conv_delta, b, conv_out_dim, h)?;
+            self.gemm(&df.d_conv_in, &df.cand_hidden_proj, &df.d_cand_u, l, df.cfg.selector_rank, h)?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+            self.graph_m16_draft = Some(self.capture_graph(|| self.enqueue_dflash_draft_greedy())?);
+        }
+
+        for (slot, m) in [(0, 8), (1, 16)] {
+            if self.graph_dflash_commit[slot].is_none() {
+                self.graph_dflash_commit[slot] =
+                    Some(self.capture_graph(|| self.enqueue_dflash_commit(m))?);
             }
-            self.stream.begin_capture(CaptureMode::ThreadLocal).map_err(|e| e.to_string())?;
-            let res = self.enqueue_dflash_draft_greedy();
-            let graph = self.stream.end_capture().map_err(|e| e.to_string())?;
-            res?;
-            self.graph_m16_draft_greedy = Some(graph.instantiate().map_err(|e| e.to_string())?);
         }
 
-        if self.graph_dflash_commit_m8.is_none() {
-            self.stream.begin_capture(CaptureMode::ThreadLocal).map_err(|e| e.to_string())?;
-            let res = self.enqueue_dflash_commit_fixed(8);
-            let graph = self.stream.end_capture().map_err(|e| e.to_string())?;
-            res?;
-            self.graph_dflash_commit_m8 = Some(graph.instantiate().map_err(|e| e.to_string())?);
-        }
-
-        if self.graph_dflash_commit_m16.is_none() {
-            self.stream.begin_capture(CaptureMode::ThreadLocal).map_err(|e| e.to_string())?;
-            let res = self.enqueue_dflash_commit_fixed(16);
-            let graph = self.stream.end_capture().map_err(|e| e.to_string())?;
-            res?;
-            self.graph_dflash_commit_m16 = Some(graph.instantiate().map_err(|e| e.to_string())?);
+        if top64 && self.graph_m16_verify[1].is_none() {
+            self.graph_m16_verify[1] = Some(self.capture_graph(|| self.enqueue_dflash_verify(true))?);
         }
         Ok(())
     }
@@ -4249,39 +3594,11 @@ impl<'ctx> MuseEngine<'ctx> {
         }
 
         // Layer 0 pre-norm
-        self.stream
-            .launch(
-                &self.kernels.gemma_rmsnorm,
-                LaunchConfig::one_dimensional(m as u32, 256),
-                &[
-                    self.scratch.residual.as_arg(),
-                    self.layers[0].input_ln.as_arg(),
-                    self.scratch.norm_buf.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(h as i32),
-                    KernelArg::from(self.cfg.rms_norm_eps),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
+        self.launch_pre_norm(&self.layers[0].input_ln, 1, m)?;
 
         let capture_taps = commit_dflash_tail.is_some() && self.dflash.is_some();
-        let tap_ids: &[usize] = self
-            .dflash
-            .as_ref()
-            .map_or(&[], |df| df.cfg.target_layer_ids.as_slice());
         let base_rope_theta = self.layers[0].rope_theta;
-        self.stream
-            .launch(
-                &self.kernels.precompute_rope_cos_sin,
-                LaunchConfig::new([m as u32, 1, 1], [(d / 2) as u32, 1, 1], 0),
-                &[
-                    self.scratch.rope_tbl.as_arg(),
-                    self.scratch.d_pos.as_arg(),
-                    KernelArg::from(m as i32),
-                    KernelArg::from(d as i32),
-                    KernelArg::from(base_rope_theta),
-                ],
-            )
+        self.launch_rope_table(m)
             .map_err(|e| format!("prefill precompute_rope_cos_sin: {e}"))?;
 
         let all_resident = matches!(self.layers[0].qkvg_pre, PrefillWeight::ResidentBf16(_))
@@ -4310,26 +3627,11 @@ impl<'ctx> MuseEngine<'ctx> {
                 let PrefillWeight::ResidentBf16(ref qkvg_w) = layer.qkvg_pre else {
                     return Err("expected resident BF16 qkvg".to_owned());
                 };
-                self.blas
-                    .gemm_bf16(
-                        &self.stream,
-                        &self.scratch.blas_ws,
-                        &self.scratch.norm_buf,
-                        qkvg_w,
-                        &self.scratch.qkvg,
-                        m_qkvg,
-                        layer.qkvg_out_dim as u32,
-                        h as u32,
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.gemm(&self.scratch.norm_buf, qkvg_w, &self.scratch.qkvg, m_qkvg, layer.qkvg_out_dim, h)?;
             } else {
                 // Wait for current QKVG dequant; wait for prior layer's mlp_down GEMM to release `o_w`!
                 self.stream.wait_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-                let (qkvg_w, o_w) = if cur_is_a {
-                    (&self.scratch.dequant_a, &self.scratch.dequant_b)
-                } else {
-                    (&self.scratch.dequant_b, &self.scratch.dequant_a)
-                };
+                let (qkvg_w, o_w) = self.dequant_pair(cur_is_a);
                 if !skip_tail_after_kv {
                     let PrefillWeight::Raw(ref o_raw) = layer.o_proj_pre else {
                         return Err("inconsistent PrefillWeight mode on o_proj".to_owned());
@@ -4339,95 +3641,21 @@ impl<'ctx> MuseEngine<'ctx> {
                     self.deq_stream.record_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
                 }
 
-                self.blas
-                    .gemm_bf16(
-                        &self.stream,
-                        &self.scratch.blas_ws,
-                        &self.scratch.norm_buf,
-                        qkvg_w,
-                        &self.scratch.qkvg,
-                        m_qkvg,
-                        layer.qkvg_out_dim as u32,
-                        h as u32,
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.gemm(&self.scratch.norm_buf, qkvg_w, &self.scratch.qkvg, m_qkvg, layer.qkvg_out_dim, h)?;
                 self.stream.record_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
                 cur_is_a = !cur_is_a;
             }
 
-            // QK-Norm + RoPE (vectorized half-warp uint4 v2 for both SWA and Full layers when D==128!) + KV write
+            // QK-Norm + RoPE (vectorized half-warp uint4 v2 for both SWA and Full layers) + KV write
             let is_local = i32::from(layer.kind == MuseLayerKind::SlidingAttention);
             let use_rope_tbl = is_local == 0 || (layer.rope_theta - base_rope_theta).abs() < 1e-3;
-            if use_rope_tbl && d == 128 {
-                self.stream
-                    .launch(
-                        &self.kernels.qk_norm_rope_kv_write_tbl_v2,
-                        LaunchConfig::new([m as u32, (hq + hkv).div_ceil(8) as u32, 1], [128, 1, 1], 0),
-                        &[
-                            self.scratch.qkvg.as_arg(),
-                            self.scratch.q_buf.as_arg(),
-                            self.scratch.gate_buf.as_arg(),
-                            layer.k_cache.as_arg(),
-                            layer.v_cache.as_arg(),
-                            self.scratch.d_pos.as_arg(),
-                            self.scratch.rope_tbl.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(hq as i32),
-                            KernelArg::from(hkv as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(is_local),
-                            KernelArg::from(layer.kv_ring_len as i32),
-                            KernelArg::from(self.cfg.rms_norm_eps),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            } else if use_rope_tbl {
-                self.stream
-                    .launch(
-                        &self.kernels.qk_norm_rope_kv_write_tbl,
-                        LaunchConfig::new([m as u32, (hq + hkv) as u32, 1], [128, 1, 1], 0),
-                        &[
-                            self.scratch.qkvg.as_arg(),
-                            self.scratch.q_buf.as_arg(),
-                            self.scratch.gate_buf.as_arg(),
-                            layer.k_cache.as_arg(),
-                            layer.v_cache.as_arg(),
-                            self.scratch.d_pos.as_arg(),
-                            self.scratch.rope_tbl.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(hq as i32),
-                            KernelArg::from(hkv as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(is_local),
-                            KernelArg::from(layer.kv_ring_len as i32),
-                            KernelArg::from(self.cfg.rms_norm_eps),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+            let (kv_write, grid_y) = if use_rope_tbl {
+                (&self.kernels.qk_norm_rope_kv_write_tbl_v2, (hq + hkv).div_ceil(8))
             } else {
-                self.stream
-                    .launch(
-                        &self.kernels.qk_norm_rope_kv_write,
-                        LaunchConfig::new([m as u32, (hq + hkv) as u32, 1], [128, 1, 1], 0),
-                        &[
-                            self.scratch.qkvg.as_arg(),
-                            self.scratch.q_buf.as_arg(),
-                            self.scratch.gate_buf.as_arg(),
-                            layer.k_cache.as_arg(),
-                            layer.v_cache.as_arg(),
-                            self.scratch.d_pos.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(hq as i32),
-                            KernelArg::from(hkv as i32),
-                            KernelArg::from(d as i32),
-                            KernelArg::from(is_local),
-                            KernelArg::from(layer.rope_theta),
-                            KernelArg::from(layer.kv_ring_len as i32),
-                            KernelArg::from(self.cfg.rms_norm_eps),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
+                (&self.kernels.qk_norm_rope_kv_write, hq + hkv)
+            };
+            self.launch_qk_norm_rope_kv_write(kv_write, layer, m, grid_y, use_rope_tbl, None)
+                .map_err(|e| e.to_string())?;
 
             if skip_tail_after_kv {
                 break;
@@ -4476,405 +3704,56 @@ impl<'ctx> MuseEngine<'ctx> {
                 else {
                     return Err("expected resident BF16 weights".to_owned());
                 };
-                self.blas
-                    .gemm_bf16(
-                        &self.stream,
-                        &self.scratch.blas_ws,
-                        &self.scratch.attn_out,
-                        o_bf16,
-                        &self.scratch.sub_out,
-                        m_o,
-                        h as u32,
-                        q_dim as u32,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .launch(
-                        &self.kernels.post_norm_res_pre_norm,
-                        LaunchConfig::one_dimensional(m as u32, 512),
-                        &[
-                            self.scratch.sub_out.as_arg(),
-                            layer.post_attn_ln.as_arg(),
-                            self.scratch.residual.as_arg(),
-                            layer.pre_ffn_ln.as_arg(),
-                            self.scratch.norm_buf.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(self.cfg.post_norm_eps),
-                            KernelArg::from(self.cfg.rms_norm_eps),
-                            KernelArg::from(1i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.blas
-                    .gemm_bf16(
-                        &self.stream,
-                        &self.scratch.blas_ws,
-                        &self.scratch.norm_buf,
-                        gate_bf16,
-                        &self.scratch.mlp_gate,
-                        m_gu,
-                        inter as u32,
-                        h as u32,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.blas
-                    .gemm_bf16(
-                        &self.stream,
-                        &self.scratch.blas_ws,
-                        &self.scratch.norm_buf,
-                        up_bf16,
-                        &self.scratch.mlp_up,
-                        m_gu,
-                        inter as u32,
-                        h as u32,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let sw_grid = muse_persistent_grid_16((m * inter).div_ceil(256), self.sm_count);
-                self.stream
-                    .launch(
-                        &self.kernels.swiglu_bf16,
-                        LaunchConfig::one_dimensional(sw_grid, 256),
-                        &[
-                            self.scratch.mlp_gate.as_arg(),
-                            self.scratch.mlp_up.as_arg(),
-                            self.scratch.mlp_gate.as_arg(),
-                            KernelArg::from((m * inter) as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.blas
-                    .gemm_bf16(
-                        &self.stream,
-                        &self.scratch.blas_ws,
-                        &self.scratch.mlp_gate,
-                        down_bf16,
-                        &self.scratch.sub_out,
-                        m_dn,
-                        h as u32,
-                        inter as u32,
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.gemm(&self.scratch.attn_out, o_bf16, &self.scratch.sub_out, m_o, h, q_dim)?;
+                self.launch_sandwich_norm(&layer.post_attn_ln, &layer.pre_ffn_ln, 1, m)?;
+                self.gemm(&self.scratch.norm_buf, gate_bf16, &self.scratch.mlp_gate, m_gu, inter, h)?;
+                self.gemm(&self.scratch.norm_buf, up_bf16, &self.scratch.mlp_up, m_gu, inter, h)?;
+                self.launch_swiglu(m * inter)?;
+                self.gemm(&self.scratch.mlp_gate, down_bf16, &self.scratch.sub_out, m_dn, h, inter)?;
             } else {
-                // Wait for O dequant; if Gate/Up are resident BF16, directly pre-dequant Down during O/Gate/Up!
                 let PrefillWeight::Raw(ref down_raw) = layer.mlp_down_pre else {
                     return Err("inconsistent PrefillWeight mode on mlp_down".to_owned());
                 };
-                self.stream.wait_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-                self.deq_stream.wait_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
-                let (o_cur, next_deq_buf) = if cur_is_a {
-                    (&self.scratch.dequant_a, &self.scratch.dequant_b)
-                } else {
-                    (&self.scratch.dequant_b, &self.scratch.dequant_a)
-                };
+                let sc = &self.scratch;
                 match (&layer.mlp_gate_pre, &layer.mlp_up_pre) {
+                    // Gate/Up are resident BF16: pre-dequant Down directly during O/Gate/Up!
                     (PrefillWeight::ResidentBf16(gate_bf16), PrefillWeight::ResidentBf16(up_bf16)) => {
-                        self.launch_dequant_on(&self.deq_stream, down_raw, next_deq_buf)?;
-                        self.deq_stream.record_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-
-                        self.blas
-                            .gemm_bf16(
-                                &self.stream,
-                                &self.scratch.blas_ws,
-                                &self.scratch.attn_out,
-                                o_cur,
-                                &self.scratch.sub_out,
-                                m_o,
-                                h as u32,
-                                q_dim as u32,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        self.stream.record_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
-                        cur_is_a = !cur_is_a;
-
-                        self.stream
-                            .launch(
-                                &self.kernels.post_norm_res_pre_norm,
-                                LaunchConfig::one_dimensional(m as u32, 512),
-                                &[
-                                    self.scratch.sub_out.as_arg(),
-                                    layer.post_attn_ln.as_arg(),
-                                    self.scratch.residual.as_arg(),
-                                    layer.pre_ffn_ln.as_arg(),
-                                    self.scratch.norm_buf.as_arg(),
-                                    KernelArg::from(m as i32),
-                                    KernelArg::from(h as i32),
-                                    KernelArg::from(self.cfg.post_norm_eps),
-                                    KernelArg::from(self.cfg.rms_norm_eps),
-                                    KernelArg::from(1i32),
-                                ],
-                            )
-                            .map_err(|e| e.to_string())?;
-
-                        self.blas
-                            .gemm_bf16(
-                                &self.stream,
-                                &self.scratch.blas_ws,
-                                &self.scratch.norm_buf,
-                                gate_bf16,
-                                &self.scratch.mlp_gate,
-                                m_gu,
-                                inter as u32,
-                                h as u32,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        self.blas
-                            .gemm_bf16(
-                                &self.stream,
-                                &self.scratch.blas_ws,
-                                &self.scratch.norm_buf,
-                                up_bf16,
-                                &self.scratch.mlp_up,
-                                m_gu,
-                                inter as u32,
-                                h as u32,
-                            )
-                            .map_err(|e| e.to_string())?;
+                        self.gemm_while_dequant(&sc.attn_out, &sc.sub_out, m_o, h, q_dim, Some(down_raw), &mut cur_is_a)?;
+                        self.launch_sandwich_norm(&layer.post_attn_ln, &layer.pre_ffn_ln, 1, m)?;
+                        self.gemm(&sc.norm_buf, gate_bf16, &sc.mlp_gate, m_gu, inter, h)?;
+                        self.gemm(&sc.norm_buf, up_bf16, &sc.mlp_up, m_gu, inter, h)?;
                     }
                     (PrefillWeight::Raw(gate_raw), PrefillWeight::Raw(up_raw)) => {
-                        self.launch_dequant_on(&self.deq_stream, gate_raw, next_deq_buf)?;
-                        self.deq_stream.record_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-
-                        self.blas
-                            .gemm_bf16(
-                                &self.stream,
-                                &self.scratch.blas_ws,
-                                &self.scratch.attn_out,
-                                o_cur,
-                                &self.scratch.sub_out,
-                                m_o,
-                                h as u32,
-                                q_dim as u32,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        self.stream.record_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
-                        cur_is_a = !cur_is_a;
-
-                        self.stream
-                            .launch(
-                                &self.kernels.post_norm_res_pre_norm,
-                                LaunchConfig::one_dimensional(m as u32, 512),
-                                &[
-                                    self.scratch.sub_out.as_arg(),
-                                    layer.post_attn_ln.as_arg(),
-                                    self.scratch.residual.as_arg(),
-                                    layer.pre_ffn_ln.as_arg(),
-                                    self.scratch.norm_buf.as_arg(),
-                                    KernelArg::from(m as i32),
-                                    KernelArg::from(h as i32),
-                                    KernelArg::from(self.cfg.post_norm_eps),
-                                    KernelArg::from(self.cfg.rms_norm_eps),
-                                    KernelArg::from(1i32),
-                                ],
-                            )
-                            .map_err(|e| e.to_string())?;
-
-                        self.stream.wait_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-                        self.deq_stream.wait_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
-                        let (gate_cur, up_next) = if cur_is_a {
-                            (&self.scratch.dequant_a, &self.scratch.dequant_b)
-                        } else {
-                            (&self.scratch.dequant_b, &self.scratch.dequant_a)
-                        };
-                        self.launch_dequant_on(&self.deq_stream, up_raw, up_next)?;
-                        self.deq_stream.record_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-
-                        self.blas
-                            .gemm_bf16(
-                                &self.stream,
-                                &self.scratch.blas_ws,
-                                &self.scratch.norm_buf,
-                                gate_cur,
-                                &self.scratch.mlp_gate,
-                                m_gu,
-                                inter as u32,
-                                h as u32,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        self.stream.record_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
-                        cur_is_a = !cur_is_a;
-
-                        self.stream.wait_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-                        self.deq_stream.wait_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
-                        let (up_cur, down_next) = if cur_is_a {
-                            (&self.scratch.dequant_a, &self.scratch.dequant_b)
-                        } else {
-                            (&self.scratch.dequant_b, &self.scratch.dequant_a)
-                        };
-                        self.launch_dequant_on(&self.deq_stream, down_raw, down_next)?;
-                        self.deq_stream.record_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-
-                        self.blas
-                            .gemm_bf16(
-                                &self.stream,
-                                &self.scratch.blas_ws,
-                                &self.scratch.norm_buf,
-                                up_cur,
-                                &self.scratch.mlp_up,
-                                m_gu,
-                                inter as u32,
-                                h as u32,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        self.stream.record_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
-                        cur_is_a = !cur_is_a;
+                        self.gemm_while_dequant(&sc.attn_out, &sc.sub_out, m_o, h, q_dim, Some(gate_raw), &mut cur_is_a)?;
+                        self.launch_sandwich_norm(&layer.post_attn_ln, &layer.pre_ffn_ln, 1, m)?;
+                        self.gemm_while_dequant(&sc.norm_buf, &sc.mlp_gate, m_gu, inter, h, Some(up_raw), &mut cur_is_a)?;
+                        self.gemm_while_dequant(&sc.norm_buf, &sc.mlp_up, m_gu, inter, h, Some(down_raw), &mut cur_is_a)?;
                     }
                     _ => return Err("inconsistent PrefillWeight mode on gate/up".to_owned()),
                 }
-
-                // SwiGLU
-                let sw_grid = muse_persistent_grid_16((m * inter).div_ceil(256), self.sm_count);
-                self.stream
-                    .launch(
-                        &self.kernels.swiglu_bf16,
-                        LaunchConfig::one_dimensional(sw_grid, 256),
-                        &[
-                            self.scratch.mlp_gate.as_arg(),
-                            self.scratch.mlp_up.as_arg(),
-                            self.scratch.mlp_gate.as_arg(),
-                            KernelArg::from((m * inter) as i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.launch_swiglu(m * inter)?;
 
                 // MLP down_proj GEMM while dequantizing next layer's QKVG (if i+1 < 52)
-                self.stream.wait_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-                self.deq_stream.wait_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
-                let (down_cur, next_qkvg) = if cur_is_a {
-                    (&self.scratch.dequant_a, &self.scratch.dequant_b)
-                } else {
-                    (&self.scratch.dequant_b, &self.scratch.dequant_a)
+                let next_qkvg = match self.layers.get(i + 1).map(|next| &next.qkvg_pre) {
+                    Some(PrefillWeight::Raw(raw)) => Some(raw),
+                    Some(_) => return Err("inconsistent PrefillWeight mode on next qkvg".to_owned()),
+                    None => None,
                 };
-                if i + 1 < self.layers.len() {
-                    let PrefillWeight::Raw(ref next_q_raw) = self.layers[i + 1].qkvg_pre else {
-                        return Err("inconsistent PrefillWeight mode on next qkvg".to_owned());
-                    };
-                    self.launch_dequant_on(&self.deq_stream, next_q_raw, next_qkvg)?;
-                    self.deq_stream.record_sync_event(&self.ev_deq_done).map_err(|e| e.to_string())?;
-                }
-                self.blas
-                    .gemm_bf16(
-                        &self.stream,
-                        &self.scratch.blas_ws,
-                        &self.scratch.mlp_gate,
-                        down_cur,
-                        &self.scratch.sub_out,
-                        m_dn,
-                        h as u32,
-                        inter as u32,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.stream.record_sync_event(&self.ev_gemm_done).map_err(|e| e.to_string())?;
-                cur_is_a = !cur_is_a;
+                self.gemm_while_dequant(&sc.mlp_gate, &sc.sub_out, m_dn, h, inter, next_qkvg, &mut cur_is_a)?;
             }
 
             // Post-FFN norm + residual add + tap capture + next pre-norm
-            let tap_shift: usize = std::env::var("MUSE_TAP_SHIFT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            let tap_pos = if capture_taps {
-                tap_ids.iter().position(|&id| id.saturating_sub(tap_shift) == i)
+            let (next_pre_ln, pre_is_gemma) = self.next_pre_norm(i);
+            let tap_buf = if capture_taps { self.tap_buf(i) } else { None };
+            if let Some(tap_buf) = tap_buf {
+                self.launch_post_norm(&layer.post_ffn_ln, m)?;
+                let tail = commit_dflash_tail.unwrap_or(m);
+                self.stream
+                    .copy_device_range(&self.scratch.residual, (m - tail) * h, tap_buf, 0, tail * h)
+                    .map_err(|e| e.to_string())?;
+                self.launch_pre_norm(next_pre_ln, pre_is_gemma, m)?;
             } else {
-                None
-            };
-            if let Some(t_idx) = tap_pos {
-                self.stream
-                    .launch(
-                        &self.kernels.post_norm_residual_add,
-                        LaunchConfig::one_dimensional(m as u32, 256),
-                        &[
-                            self.scratch.sub_out.as_arg(),
-                            layer.post_ffn_ln.as_arg(),
-                            self.scratch.residual.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(self.cfg.post_norm_eps),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                if let Some(ref df) = self.dflash {
-                    let tail = commit_dflash_tail.unwrap_or(m);
-                    let start_row = m - tail;
-                    self.stream
-                        .copy_device_range(
-                            &self.scratch.residual,
-                            start_row * h,
-                            &df.tap_bufs[t_idx],
-                            0,
-                            tail * h,
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-                if i + 1 < self.layers.len() {
-                    self.stream
-                        .launch(
-                            &self.kernels.gemma_rmsnorm,
-                            LaunchConfig::one_dimensional(m as u32, 256),
-                            &[
-                                self.scratch.residual.as_arg(),
-                                self.layers[i + 1].input_ln.as_arg(),
-                                self.scratch.norm_buf.as_arg(),
-                                KernelArg::from(m as i32),
-                                KernelArg::from(h as i32),
-                                KernelArg::from(self.cfg.rms_norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    self.stream
-                        .launch(
-                            &self.kernels.plain_rmsnorm,
-                            LaunchConfig::one_dimensional(m as u32, 256),
-                            &[
-                                self.scratch.residual.as_arg(),
-                                self.final_norm.as_arg(),
-                                self.scratch.norm_buf.as_arg(),
-                                KernelArg::from(m as i32),
-                                KernelArg::from(h as i32),
-                                KernelArg::from(self.cfg.rms_norm_eps),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-            } else if i + 1 < self.layers.len() {
-                self.stream
-                    .launch(
-                        &self.kernels.post_norm_res_pre_norm,
-                        LaunchConfig::one_dimensional(m as u32, 512),
-                        &[
-                            self.scratch.sub_out.as_arg(),
-                            layer.post_ffn_ln.as_arg(),
-                            self.scratch.residual.as_arg(),
-                            self.layers[i + 1].input_ln.as_arg(),
-                            self.scratch.norm_buf.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(self.cfg.post_norm_eps),
-                            KernelArg::from(self.cfg.rms_norm_eps),
-                            KernelArg::from(1i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-            } else {
-                self.stream
-                    .launch(
-                        &self.kernels.post_norm_res_pre_norm,
-                        LaunchConfig::one_dimensional(m as u32, 512),
-                        &[
-                            self.scratch.sub_out.as_arg(),
-                            layer.post_ffn_ln.as_arg(),
-                            self.scratch.residual.as_arg(),
-                            self.final_norm.as_arg(),
-                            self.scratch.norm_buf.as_arg(),
-                            KernelArg::from(m as i32),
-                            KernelArg::from(h as i32),
-                            KernelArg::from(self.cfg.post_norm_eps),
-                            KernelArg::from(self.cfg.rms_norm_eps),
-                            KernelArg::from(0i32),
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.launch_sandwich_norm(&layer.post_ffn_ln, next_pre_ln, pre_is_gemma, m)?;
             }
         }
 
@@ -4894,6 +3773,42 @@ impl<'ctx> MuseEngine<'ctx> {
         Ok(())
     }
 
+    /// Enqueues the copy of the first `len` elements of `src` to pinned host memory.
+    fn read_back<T: Element>(
+        &self,
+        src: &DeviceBuffer<'ctx, T>,
+        dst: &PinnedBuffer<'ctx, T>,
+        len: usize,
+    ) -> Result<(), String> {
+        self.stream.copy_to_host_range_len_async(src, 0, dst, len).map_err(|e| e.to_string())
+    }
+
+    /// Waits for `enqueue_greedy_argmax(1)`.
+    fn read_greedy(&self) -> Result<i32, String> {
+        let sc = &self.scratch;
+        self.read_back(&sc.d_argmax, &sc.h_argmax, 1)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(sc.h_argmax.as_slice().map_err(|e| e.to_string())?[0])
+    }
+
+    /// Waits for `enqueue_top64(1)` and samples (`512 B` D2H instead of `808 KB` full-vocab FP32 logits).
+    fn read_top64_sample(
+        &self,
+        temperature: f32,
+        top_p: f32,
+        top_k: usize,
+        rng_state: &mut u64,
+    ) -> Result<i32, String> {
+        let sc = &self.scratch;
+        self.read_back(&sc.d_top64_ids, &sc.h_top64_ids, TOP64_K)?;
+        self.read_back(&sc.d_top64_vals, &sc.h_top64_vals, TOP64_K)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let ids = sc.h_top64_ids.as_slice().map_err(|e| e.to_string())?;
+        let vals = sc.h_top64_vals.as_slice().map_err(|e| e.to_string())?;
+        let probs = build_top64_probs(&ids[..TOP64_K], &vals[..TOP64_K], temperature, top_p, top_k);
+        Ok(sample_from_probs(&probs, rng_state))
+    }
+
     /// Computes exact next token from row 0 of `hidden_row` `[1, H]` (`greedy` or `sampled`).
     fn sample_from_hidden_row(
         &self,
@@ -4903,35 +3818,17 @@ impl<'ctx> MuseEngine<'ctx> {
         top_k: usize,
         rng_state: &mut u64,
     ) -> Result<i32, String> {
+        self.launch_lm_head(hidden_row, 1)?;
         if temperature <= 0.0 {
-            self.launch_lm_head(hidden_row, 1)?;
             self.enqueue_greedy_argmax(1)?;
-            self.stream
-                .copy_to_host_range_len_async(&self.scratch.d_argmax, 0, &self.scratch.h_argmax, 1)
-                .map_err(|e| e.to_string())?;
-            self.stream.synchronize().map_err(|e| e.to_string())?;
-            return Ok(self.scratch.h_argmax.as_slice().map_err(|e| e.to_string())?[0]);
+            return self.read_greedy();
         }
-
-        // Fast GPU top-64 path (`512 B` D2H instead of `808 KB` full-vocab FP32 logits)
         if top_k > 0 && top_k <= TOP64_K {
-            self.launch_lm_head(hidden_row, 1)?;
             self.enqueue_top64(1)?;
-            self.stream
-                .copy_to_host_range_len_async(&self.scratch.d_top64_ids, 0, &self.scratch.h_top64_ids, TOP64_K)
-                .map_err(|e| e.to_string())?;
-            self.stream
-                .copy_to_host_range_len_async(&self.scratch.d_top64_vals, 0, &self.scratch.h_top64_vals, TOP64_K)
-                .map_err(|e| e.to_string())?;
-            self.stream.synchronize().map_err(|e| e.to_string())?;
-            let ids = self.scratch.h_top64_ids.as_slice().map_err(|e| e.to_string())?;
-            let vals = self.scratch.h_top64_vals.as_slice().map_err(|e| e.to_string())?;
-            let probs = build_top64_probs(&ids[..TOP64_K], &vals[..TOP64_K], temperature, top_p, top_k);
-            return Ok(sample_from_probs(&probs, rng_state));
+            return self.read_top64_sample(temperature, top_p, top_k, rng_state);
         }
 
         // Full-vocab sampled path (`top_k == 0` or `top_k > 64`): softcap FP32 logits -> host sample
-        self.launch_lm_head(hidden_row, 1)?;
         self.stream
             .launch(
                 &self.kernels.bf16_logits_softcap_and_argmax,
@@ -4949,9 +3846,7 @@ impl<'ctx> MuseEngine<'ctx> {
                 ],
             )
             .map_err(|e| e.to_string())?;
-        self.stream
-            .copy_to_host_range_len_async(&self.scratch.logits_f32, 0, &self.scratch.h_logits, self.cfg.vocab_size)
-            .map_err(|e| e.to_string())?;
+        self.read_back(&self.scratch.logits_f32, &self.scratch.h_logits, self.cfg.vocab_size)?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
         Ok(sample_topk_topp(
             self.scratch.h_logits.as_slice().map_err(|e| e.to_string())?,
@@ -4962,8 +3857,79 @@ impl<'ctx> MuseEngine<'ctx> {
         ))
     }
 
-    pub fn generate(&mut self, req: &GenerateRequest) -> Result<(Vec<i32>, GenerateStats), String> {
-        self.generate_streaming(req, None, |_| true)
+    /// Overwrites the greedy draft in `d_block_ids` with one sampled from the same lattice (GPU Markov walk).
+    fn launch_sampled_walk(&self, req: &GenerateRequest) -> Result<(), String> {
+        let df = self.dflash.as_ref().unwrap();
+        self.stream
+            .launch(
+                &self.kernels.dflash_cand_walk_sampled,
+                LaunchConfig::one_dimensional(1, 32),
+                &[
+                    df.d_cand_scores.as_arg(),
+                    df.d_top_ids.as_arg(),
+                    df.d_anchor_id.as_arg(),
+                    df.d_rand_u.as_arg(),
+                    df.d_block_ids.as_arg(),
+                    df.d_realized_probs.as_arg(),
+                    KernelArg::from((DFLASH2_BLOCK_SIZE - 1) as i32),
+                    KernelArg::from(df.cfg.selector_top_k as i32),
+                    KernelArg::from(1.0f32 / req.temperature.max(1e-5)),
+                    KernelArg::from(req.top_p.clamp(0.01, 1.0)),
+                    KernelArg::from(req.top_k as i32),
+                ],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Waits for a verified DFlash-2 round and returns the tokens to emit and how many draft tokens were accepted.
+    /// Leaves the drafted block in `h_block`.
+    fn read_dflash_round(
+        &self,
+        req: &GenerateRequest,
+        top64: bool,
+        rng_state: &mut u64,
+    ) -> Result<(Vec<i32>, usize), String> {
+        let df = self.dflash.as_ref().unwrap();
+        let sc = &self.scratch;
+        let l = DFLASH2_BLOCK_SIZE - 1;
+        self.read_back(&df.d_block_ids, &sc.h_block, DFLASH2_BLOCK_SIZE)?;
+        if !top64 {
+            self.read_back(&sc.d_argmax, &sc.h_argmax, DFLASH2_BLOCK_SIZE)?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+            let proposed = sc.h_block.as_slice().map_err(|e| e.to_string())?;
+            let verified = sc.h_argmax.as_slice().map_err(|e| e.to_string())?;
+            let mut n_match = 0usize;
+            while n_match < l && proposed[n_match + 1] == verified[n_match] {
+                n_match += 1;
+            }
+            return Ok((verified[..=n_match].to_vec(), n_match));
+        }
+
+        self.read_back(&df.d_top_ids, &sc.h_df_top_ids, l * 16)?;
+        self.read_back(&df.d_realized_probs, &sc.h_df_realized_probs, l * 16)?;
+        self.read_back(&sc.d_top64_ids, &sc.h_top64_ids, DFLASH2_BLOCK_SIZE * TOP64_K)?;
+        self.read_back(&sc.d_top64_vals, &sc.h_top64_vals, DFLASH2_BLOCK_SIZE * TOP64_K)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let mut proposed = [0i32; DFLASH2_BLOCK_SIZE];
+        proposed.copy_from_slice(&sc.h_block.as_slice().map_err(|e| e.to_string())?[..DFLASH2_BLOCK_SIZE]);
+        let df_top_ids = sc.h_df_top_ids.as_slice().map_err(|e| e.to_string())?;
+        let df_rprobs = sc.h_df_realized_probs.as_slice().map_err(|e| e.to_string())?;
+        let mut draft_probs = [[(0i32, 0.0f32); 16]; DFLASH2_BLOCK_SIZE - 1];
+        for e in 0..l {
+            for c in 0..16 {
+                draft_probs[e][c] = (df_top_ids[e * 16 + c], df_rprobs[e * 16 + c]);
+            }
+        }
+        Ok(dflash_coupled_verify_round(
+            &proposed,
+            &draft_probs,
+            sc.h_top64_ids.as_slice().map_err(|e| e.to_string())?,
+            sc.h_top64_vals.as_slice().map_err(|e| e.to_string())?,
+            req.temperature,
+            req.top_p,
+            req.top_k,
+            rng_state,
+        ))
     }
 
     pub fn generate_streaming<F>(
@@ -5058,12 +4024,10 @@ impl<'ctx> MuseEngine<'ctx> {
                 let start_idx = cursor;
                 let end_idx = cursor + img.num_tokens;
                 cursor = end_idx;
-                let first_pos = req.patch_positions[start_idx] as usize;
                 let last_pos = req.patch_positions[end_idx - 1] as usize;
                 if last_pos < reuse_len {
                     continue;
                 }
-                let _ = first_pos;
                 let emb = vis_enc.encode_image(
                     self.ctx,
                     &self.stream,
@@ -5134,13 +4098,8 @@ impl<'ctx> MuseEngine<'ctx> {
                         prefix_cache_hit_tokens: reuse_len,
                         vision_ms,
                         prefill_ms: t_pre.elapsed().as_secs_f64() * 1000.0,
-                        decode_ms: 0.0,
-                        generated_tokens: 0,
-                        decode_tok_s: 0.0,
-                        dflash2_rounds: 0,
-                        dflash2_accepted: 0,
-                        dflash2_proposed: 0,
                         finish_reason: "cancelled".to_owned(),
+                        ..Default::default()
                     },
                 ));
             }
@@ -5220,27 +4179,12 @@ impl<'ctx> MuseEngine<'ctx> {
         generated.push(first_tok);
         let keep_going = on_tokens(&[first_tok]);
         let mut finish_reason = "length".to_owned();
-        if !keep_going || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            finish_reason = "cancelled".to_owned();
-            return Ok((
-                generated,
-                GenerateStats {
-                    prompt_tokens: prompt_len,
-                    prefix_cache_hit_tokens: reuse_len,
-                    vision_ms,
-                    prefill_ms,
-                    decode_ms: 0.0,
-                    generated_tokens: 1,
-                    decode_tok_s: 0.0,
-                    dflash2_rounds: 0,
-                    dflash2_accepted: 0,
-                    dflash2_proposed: 0,
-                    finish_reason,
-                },
-            ));
-        }
-        if req.eos_ids.contains(&first_tok) || req.max_tokens <= 1 {
-            if req.eos_ids.contains(&first_tok) {
+        let cancelled = !keep_going || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let is_eos = req.eos_ids.contains(&first_tok);
+        if cancelled || is_eos || req.max_tokens <= 1 {
+            if cancelled {
+                finish_reason = "cancelled".to_owned();
+            } else if is_eos {
                 finish_reason = "stop".to_owned();
             }
             return Ok((
@@ -5250,13 +4194,9 @@ impl<'ctx> MuseEngine<'ctx> {
                     prefix_cache_hit_tokens: reuse_len,
                     vision_ms,
                     prefill_ms,
-                    decode_ms: 0.0,
                     generated_tokens: 1,
-                    decode_tok_s: 0.0,
-                    dflash2_rounds: 0,
-                    dflash2_accepted: 0,
-                    dflash2_proposed: 0,
                     finish_reason,
+                    ..Default::default()
                 },
             ));
         }
@@ -5271,11 +4211,14 @@ impl<'ctx> MuseEngine<'ctx> {
         let use_graphs = self.use_cuda_graphs && req.use_cuda_graphs;
         let mut stopped = false;
 
-        if use_dflash && is_greedy {
+        if use_dflash {
+            // Sampled mode (Wave 6): 100% lossless Leviathan-et-al. coupled rejection sampling over DFlash-2
+            // with GPU Markov sampled walk (`dflash_cand_walk_sampled`) -> ZERO mid-round CPU sync!
             let mask_id = self.dflash.as_ref().unwrap().cfg.mask_token_id;
             if use_graphs {
-                self.ensure_m16_dflash_graphs()?;
+                self.ensure_dflash_graphs(use_top64_sampling)?;
             }
+            let profile = is_greedy && std::env::var("MUSE_PROFILE").is_ok();
             while generated.len() < req.max_tokens && cur_pos + DFLASH2_BLOCK_SIZE <= self.max_context {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     finish_reason = "cancelled".to_owned();
@@ -5285,22 +4228,30 @@ impl<'ctx> MuseEngine<'ctx> {
                 dflash_rounds += 1;
                 let mut init_blk = [mask_id; DFLASH2_BLOCK_SIZE];
                 init_blk[0] = last_tok;
-                {
-                    let df = self.dflash.as_ref().unwrap();
-                    self.stream.copy_from_host_slice_at_async(&init_blk, &df.d_block_ids, 0).map_err(|e| e.to_string())?;
-                    self.stream.copy_from_host_slice_at_async(&[cur_pos as i32], &df.d_prefix_len, 0).map_err(|e| e.to_string())?;
-                    self.stream.copy_from_host_slice_at_async(&[last_tok], &df.d_anchor_id, 0).map_err(|e| e.to_string())?;
-                    self.stream.copy_from_host_slice_at_async(&[cur_pos as i32], &self.scratch.d_pos, 0).map_err(|e| e.to_string())?;
+                let df = self.dflash.as_ref().unwrap();
+                self.stream.copy_from_host_slice_at_async(&init_blk, &df.d_block_ids, 0).map_err(|e| e.to_string())?;
+                self.stream.copy_from_host_slice_at_async(&[cur_pos as i32], &df.d_prefix_len, 0).map_err(|e| e.to_string())?;
+                self.stream.copy_from_host_slice_at_async(&[last_tok], &df.d_anchor_id, 0).map_err(|e| e.to_string())?;
+                self.stream.copy_from_host_slice_at_async(&[cur_pos as i32], &self.scratch.d_pos, 0).map_err(|e| e.to_string())?;
+                if use_top64_sampling {
+                    let mut rand_u = [0.0f32; DFLASH2_BLOCK_SIZE - 1];
+                    for u in &mut rand_u {
+                        *u = xorshift64star(&mut rng_state) as f32;
+                    }
+                    self.stream.copy_from_host_slice_at_async(&rand_u, &df.d_rand_u, 0).map_err(|e| e.to_string())?;
                 }
                 let t_r0 = Instant::now();
                 if use_graphs {
                     self.stream
-                        .launch_graph(self.graph_m16_draft_greedy.as_ref().unwrap())
+                        .launch_graph(self.graph_m16_draft.as_ref().unwrap())
                         .map_err(|e| e.to_string())?;
                 } else {
                     self.enqueue_dflash_draft_greedy()?;
                 }
-                let t_draft = if std::env::var("MUSE_PROFILE").is_ok() {
+                if use_top64_sampling {
+                    self.launch_sampled_walk(req)?;
+                }
+                let t_draft = if profile {
                     self.stream.synchronize().map_err(|e| e.to_string())?;
                     t_r0.elapsed().as_secs_f64() * 1000.0
                 } else {
@@ -5308,215 +4259,20 @@ impl<'ctx> MuseEngine<'ctx> {
                 };
                 let t_r1 = Instant::now();
                 if use_graphs {
-                    self.stream
-                        .launch_graph(self.graph_m16_verify_greedy.as_ref().unwrap())
-                        .map_err(|e| e.to_string())?;
+                    let verify = &self.graph_m16_verify[usize::from(use_top64_sampling)];
+                    self.stream.launch_graph(verify.as_ref().unwrap()).map_err(|e| e.to_string())?;
                 } else {
-                    let b = DFLASH2_BLOCK_SIZE;
-                    let df = self.dflash.as_ref().unwrap();
-                    self.enqueue_target_decode_backbone(&df.d_block_ids, b, true)?;
-                    self.launch_lm_head(&self.scratch.norm_buf, b)?;
-                    self.enqueue_greedy_argmax(b)?;
+                    self.enqueue_dflash_verify(use_top64_sampling)?;
                 }
-                {
-                    let df = self.dflash.as_ref().unwrap();
-                    self.stream
-                        .copy_to_host_range_len_async(&df.d_block_ids, 0, &self.scratch.h_block, DFLASH2_BLOCK_SIZE)
-                        .map_err(|e| e.to_string())?;
-                }
-                self.stream
-                    .copy_to_host_range_len_async(&self.scratch.d_argmax, 0, &self.scratch.h_argmax, DFLASH2_BLOCK_SIZE)
-                    .map_err(|e| e.to_string())?;
-                self.stream.synchronize().map_err(|e| e.to_string())?;
-                let t_verify = if std::env::var("MUSE_PROFILE").is_ok() {
-                    t_r1.elapsed().as_secs_f64() * 1000.0
-                } else {
-                    0.0
-                };
+                let (emitted, n_match) = self.read_dflash_round(req, use_top64_sampling, &mut rng_state)?;
+                let t_verify = t_r1.elapsed().as_secs_f64() * 1000.0;
+                dflash_proposed += DFLASH2_BLOCK_SIZE - 1;
+                dflash_accepted += n_match;
 
+                let n_commit = n_match + 1;
+                self.prefix.target_max_written =
+                    self.prefix.target_max_written.max(cur_pos + DFLASH2_BLOCK_SIZE);
                 let proposed = self.scratch.h_block.as_slice().map_err(|e| e.to_string())?;
-                let verified = self.scratch.h_argmax.as_slice().map_err(|e| e.to_string())?;
-                dflash_proposed += DFLASH2_BLOCK_SIZE - 1;
-
-                let mut n_match = 0usize;
-                while n_match < DFLASH2_BLOCK_SIZE - 1 && proposed[n_match + 1] == verified[n_match] {
-                    n_match += 1;
-                }
-                dflash_accepted += n_match;
-
-                let n_commit = n_match + 1;
-                self.prefix.target_max_written =
-                    self.prefix.target_max_written.max(cur_pos + DFLASH2_BLOCK_SIZE);
-                self.prefix.tokens.extend_from_slice(&proposed[..n_commit]);
-                self.prefix.target_valid_len = cur_pos + n_commit;
-
-                let mut round_emitted = Vec::with_capacity(n_commit);
-                for &tok in &verified[..n_commit] {
-                    if generated.len() >= req.max_tokens {
-                        break;
-                    }
-                    generated.push(tok);
-                    round_emitted.push(tok);
-                    last_tok = tok;
-                    if req.eos_ids.contains(&tok) {
-                        finish_reason = "stop".to_owned();
-                        stopped = true;
-                        break;
-                    }
-                }
-                if !round_emitted.is_empty() && !on_tokens(&round_emitted) {
-                    finish_reason = "cancelled".to_owned();
-                    stopped = true;
-                }
-                if stopped || generated.len() >= req.max_tokens {
-                    break;
-                }
-
-                let t_r2 = Instant::now();
-                self.commit_dflash_ctx(cur_pos, n_commit, use_graphs)?;
-                self.prefix.dflash_valid_end = cur_pos + n_commit;
-                self.prefix.dflash_max_written = self.prefix.dflash_max_written.max(cur_pos + n_commit);
-                if std::env::var("MUSE_PROFILE").is_ok() && dflash_rounds <= 6 {
-                    self.stream.synchronize().map_err(|e| e.to_string())?;
-                    let t_commit = t_r2.elapsed().as_secs_f64() * 1000.0;
-                    eprintln!(
-                        "[DF_PROF] rnd={dflash_rounds} n_acc={n_match} draft={t_draft:.2}ms verify={t_verify:.2}ms commit={t_commit:.2}ms"
-                    );
-                }
-                cur_pos += n_commit;
-            }
-        } else if use_dflash && use_top64_sampling {
-            // Wave 6: 100% lossless Leviathan-et-al. coupled rejection sampling over DFlash-2
-            // with GPU Markov sampled walk (`dflash_cand_walk_sampled`) -> ZERO mid-round CPU sync!
-            let mask_id = self.dflash.as_ref().unwrap().cfg.mask_token_id;
-            if use_graphs {
-                self.ensure_m16_dflash_top64_graphs()?;
-            }
-            let inv_temp = 1.0f32 / req.temperature.max(1e-5);
-            let eff_top_p = req.top_p.clamp(0.01, 1.0);
-            let eff_top_k = req.top_k as i32;
-            while generated.len() < req.max_tokens && cur_pos + DFLASH2_BLOCK_SIZE <= self.max_context {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    finish_reason = "cancelled".to_owned();
-                    stopped = true;
-                    break;
-                }
-                dflash_rounds += 1;
-                let mut init_blk = [mask_id; DFLASH2_BLOCK_SIZE];
-                init_blk[0] = last_tok;
-                let mut rand_u = [0.0f32; DFLASH2_BLOCK_SIZE - 1];
-                for u in &mut rand_u {
-                    *u = xorshift64star(&mut rng_state) as f32;
-                }
-                {
-                    let df = self.dflash.as_ref().unwrap();
-                    self.stream.copy_from_host_slice_at_async(&init_blk, &df.d_block_ids, 0).map_err(|e| e.to_string())?;
-                    self.stream.copy_from_host_slice_at_async(&[cur_pos as i32], &df.d_prefix_len, 0).map_err(|e| e.to_string())?;
-                    self.stream.copy_from_host_slice_at_async(&[last_tok], &df.d_anchor_id, 0).map_err(|e| e.to_string())?;
-                    self.stream.copy_from_host_slice_at_async(&[cur_pos as i32], &self.scratch.d_pos, 0).map_err(|e| e.to_string())?;
-                    self.stream.copy_from_host_slice_at_async(&rand_u, &df.d_rand_u, 0).map_err(|e| e.to_string())?;
-                }
-                if use_graphs {
-                    self.stream
-                        .launch_graph(self.graph_m16_draft_greedy.as_ref().unwrap())
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    self.enqueue_dflash_draft_greedy()?;
-                }
-                {
-                    let df = self.dflash.as_ref().unwrap();
-                    let l = DFLASH2_BLOCK_SIZE - 1;
-                    self.stream
-                        .launch(
-                            &self.kernels.dflash_cand_walk_sampled,
-                            LaunchConfig::one_dimensional(1, 32),
-                            &[
-                                df.d_cand_scores.as_arg(),
-                                df.d_top_ids.as_arg(),
-                                df.d_anchor_id.as_arg(),
-                                df.d_rand_u.as_arg(),
-                                df.d_block_ids.as_arg(),
-                                df.d_realized_probs.as_arg(),
-                                KernelArg::from(l as i32),
-                                KernelArg::from(df.cfg.selector_top_k as i32),
-                                KernelArg::from(inv_temp),
-                                KernelArg::from(eff_top_p),
-                                KernelArg::from(eff_top_k),
-                            ],
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-                if use_graphs {
-                    self.stream
-                        .launch_graph(self.graph_m16_verify_top64.as_ref().unwrap())
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    let b = DFLASH2_BLOCK_SIZE;
-                    let df = self.dflash.as_ref().unwrap();
-                    self.enqueue_target_decode_backbone(&df.d_block_ids, b, true)?;
-                    self.launch_lm_head(&self.scratch.norm_buf, b)?;
-                    self.enqueue_top64(b)?;
-                }
-                {
-                    let df = self.dflash.as_ref().unwrap();
-                    let l = DFLASH2_BLOCK_SIZE - 1;
-                    self.stream
-                        .copy_to_host_range_len_async(&df.d_block_ids, 0, &self.scratch.h_block, DFLASH2_BLOCK_SIZE)
-                        .map_err(|e| e.to_string())?;
-                    self.stream
-                        .copy_to_host_range_len_async(&df.d_top_ids, 0, &self.scratch.h_df_top_ids, l * 16)
-                        .map_err(|e| e.to_string())?;
-                    self.stream
-                        .copy_to_host_range_len_async(&df.d_realized_probs, 0, &self.scratch.h_df_realized_probs, l * 16)
-                        .map_err(|e| e.to_string())?;
-                }
-                self.stream
-                    .copy_to_host_range_len_async(
-                        &self.scratch.d_top64_ids,
-                        0,
-                        &self.scratch.h_top64_ids,
-                        DFLASH2_BLOCK_SIZE * TOP64_K,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.stream
-                    .copy_to_host_range_len_async(
-                        &self.scratch.d_top64_vals,
-                        0,
-                        &self.scratch.h_top64_vals,
-                        DFLASH2_BLOCK_SIZE * TOP64_K,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.stream.synchronize().map_err(|e| e.to_string())?;
-
-                let proposed_slice = self.scratch.h_block.as_slice().map_err(|e| e.to_string())?;
-                let mut proposed = [0i32; DFLASH2_BLOCK_SIZE];
-                proposed.copy_from_slice(&proposed_slice[..DFLASH2_BLOCK_SIZE]);
-                let df_top_ids = self.scratch.h_df_top_ids.as_slice().map_err(|e| e.to_string())?;
-                let df_rprobs = self.scratch.h_df_realized_probs.as_slice().map_err(|e| e.to_string())?;
-                let mut draft_probs = [[(0i32, 0.0f32); 16]; DFLASH2_BLOCK_SIZE - 1];
-                for e in 0..(DFLASH2_BLOCK_SIZE - 1) {
-                    for c in 0..16 {
-                        draft_probs[e][c] = (df_top_ids[e * 16 + c], df_rprobs[e * 16 + c]);
-                    }
-                }
-                let t64_ids = self.scratch.h_top64_ids.as_slice().map_err(|e| e.to_string())?;
-                let t64_vals = self.scratch.h_top64_vals.as_slice().map_err(|e| e.to_string())?;
-                let (emitted, n_match) = dflash_coupled_verify_round(
-                    &proposed,
-                    &draft_probs,
-                    t64_ids,
-                    t64_vals,
-                    req.temperature,
-                    req.top_p,
-                    req.top_k,
-                    &mut rng_state,
-                );
-                dflash_proposed += DFLASH2_BLOCK_SIZE - 1;
-                dflash_accepted += n_match;
-
-                let n_commit = n_match + 1;
-                self.prefix.target_max_written =
-                    self.prefix.target_max_written.max(cur_pos + DFLASH2_BLOCK_SIZE);
                 self.prefix.tokens.extend_from_slice(&proposed[..n_commit]);
                 self.prefix.target_valid_len = cur_pos + n_commit;
 
@@ -5542,9 +4298,17 @@ impl<'ctx> MuseEngine<'ctx> {
                     break;
                 }
 
+                let t_r2 = Instant::now();
                 self.commit_dflash_ctx(cur_pos, n_commit, use_graphs)?;
                 self.prefix.dflash_valid_end = cur_pos + n_commit;
                 self.prefix.dflash_max_written = self.prefix.dflash_max_written.max(cur_pos + n_commit);
+                if profile && dflash_rounds <= 6 {
+                    self.stream.synchronize().map_err(|e| e.to_string())?;
+                    let t_commit = t_r2.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "[DF_PROF] rnd={dflash_rounds} n_acc={n_match} draft={t_draft:.2}ms verify={t_verify:.2}ms commit={t_commit:.2}ms"
+                    );
+                }
                 cur_pos += n_commit;
             }
         }
@@ -5552,10 +4316,9 @@ impl<'ctx> MuseEngine<'ctx> {
         // Standard M=1 decode loop (also serves as exact context-boundary fallback tail when
         // <16 slots remain in `max_context` after a DFlash-2 speculative loop!)
         if !stopped && generated.len() < req.max_tokens && cur_pos < self.max_context {
-            if is_greedy && use_graphs {
-                self.ensure_m1_greedy_graph()?;
-            } else if use_top64_sampling && use_graphs {
-                self.ensure_m1_top64_graph()?;
+            let use_m1_graph = use_graphs && (is_greedy || use_top64_sampling);
+            if use_m1_graph {
+                self.ensure_m1_graph(use_top64_sampling)?;
             }
             while generated.len() < req.max_tokens && cur_pos < self.max_context {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -5564,30 +4327,14 @@ impl<'ctx> MuseEngine<'ctx> {
                 }
                 self.stream.copy_from_host_slice_at_async(&[last_tok], &self.scratch.d_ids, 0).map_err(|e| e.to_string())?;
                 self.stream.copy_from_host_slice_at_async(&[cur_pos as i32], &self.scratch.d_pos, 0).map_err(|e| e.to_string())?;
-                let next_tok = if is_greedy && use_graphs {
-                    self.stream
-                        .launch_graph(self.graph_m1_greedy.as_ref().unwrap())
-                        .map_err(|e| e.to_string())?;
-                    self.stream
-                        .copy_to_host_range_len_async(&self.scratch.d_argmax, 0, &self.scratch.h_argmax, 1)
-                        .map_err(|e| e.to_string())?;
-                    self.stream.synchronize().map_err(|e| e.to_string())?;
-                    self.scratch.h_argmax.as_slice().map_err(|e| e.to_string())?[0]
-                } else if use_top64_sampling && use_graphs {
-                    self.stream
-                        .launch_graph(self.graph_m1_top64.as_ref().unwrap())
-                        .map_err(|e| e.to_string())?;
-                    self.stream
-                        .copy_to_host_range_len_async(&self.scratch.d_top64_ids, 0, &self.scratch.h_top64_ids, TOP64_K)
-                        .map_err(|e| e.to_string())?;
-                    self.stream
-                        .copy_to_host_range_len_async(&self.scratch.d_top64_vals, 0, &self.scratch.h_top64_vals, TOP64_K)
-                        .map_err(|e| e.to_string())?;
-                    self.stream.synchronize().map_err(|e| e.to_string())?;
-                    let ids = self.scratch.h_top64_ids.as_slice().map_err(|e| e.to_string())?;
-                    let vals = self.scratch.h_top64_vals.as_slice().map_err(|e| e.to_string())?;
-                    let probs = build_top64_probs(&ids[..TOP64_K], &vals[..TOP64_K], req.temperature, req.top_p, req.top_k);
-                    sample_from_probs(&probs, &mut rng_state)
+                let next_tok = if use_m1_graph {
+                    let graph = &self.graph_m1[usize::from(use_top64_sampling)];
+                    self.stream.launch_graph(graph.as_ref().unwrap()).map_err(|e| e.to_string())?;
+                    if use_top64_sampling {
+                        self.read_top64_sample(req.temperature, req.top_p, req.top_k, &mut rng_state)?
+                    } else {
+                        self.read_greedy()?
+                    }
                 } else {
                     self.enqueue_target_decode_backbone(&self.scratch.d_ids, 1, false)?;
                     self.sample_from_hidden_row(
@@ -5616,13 +4363,7 @@ impl<'ctx> MuseEngine<'ctx> {
         }
 
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-        let dec_toks = generated.len().saturating_sub(1);
-        let decode_tok_s = if decode_ms > 0.0 && dec_toks > 0 {
-            (dec_toks as f64) / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
-
+        let generated_tokens = generated.len();
         Ok((
             generated,
             GenerateStats {
@@ -5631,8 +4372,8 @@ impl<'ctx> MuseEngine<'ctx> {
                 vision_ms,
                 prefill_ms,
                 decode_ms,
-                generated_tokens: dec_toks + 1,
-                decode_tok_s,
+                generated_tokens,
+                decode_tok_s: decode_tok_s(generated_tokens, decode_ms),
                 dflash2_rounds: dflash_rounds,
                 dflash2_accepted: dflash_accepted,
                 dflash2_proposed: dflash_proposed,
@@ -5930,19 +4671,16 @@ mod sm_scaling_tests {
             (122, 976, 1952),
             (126, 1008, 2016),
         ] {
-            assert_eq!(muse_argmax_parts(sms), exp_p8);
-            assert_eq!(muse_persistent_grid_8(100_000, sms), exp_p8);
-            assert_eq!(muse_persistent_grid_16(100_000, sms), exp_p16);
+            assert_eq!(argmax_splits(sms), exp_p8);
+            assert_eq!(persistent_grid_8(100_000, sms), exp_p8);
+            assert_eq!(persistent_grid_16(100_000, sms), exp_p16);
         }
 
         // GQA splits: exact 74-SM preservation and balanced 122/126-SM wave fill.
-        assert_eq!(muse_gqa_decode_splits(74, 2, 1, false), 8);
-        assert_eq!(muse_gqa_decode_splits(74, 2, 16, false), 4);
-        assert_eq!(muse_gqa_decode_splits(122, 2, 1, false), 61);
-        assert_eq!(muse_gqa_decode_splits(126, 2, 1, false), 63);
-        assert_eq!(muse_gqa_decode_splits(122, 2, 1, true), 16);
-        assert_eq!(muse_gqa_decode_splits(126, 2, 16, false), 15);
-        assert_eq!(muse_gqa_decode_splits(126, 2, 16, true), 7);
+        assert_eq!(muse_gqa_decode_splits(74, 2, 1), 8);
+        assert_eq!(muse_gqa_decode_splits(74, 2, 16), 4);
+        assert_eq!(muse_gqa_decode_splits(122, 2, 1), 16);
+        assert_eq!(muse_gqa_decode_splits(126, 2, 16), 7);
 
         // Dense n64_sk1 gate: kept on 70/74 SMs, bypassed on 122/126 SMs where 96/104 underfill and 136 tail-stalls.
         for n in [6_144, 6_656, 8_704] {

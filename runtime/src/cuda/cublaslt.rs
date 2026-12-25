@@ -5,7 +5,7 @@ use std::ptr;
 use std::rc::Rc;
 
 use super::ffi::{DevicePointer, DynamicLibrary, StreamHandle};
-use super::{CudaError, Result};
+use super::{CudaError, Result, check_len};
 
 pub(crate) type Handle = *mut c_void;
 type Status = c_int;
@@ -15,10 +15,7 @@ type Preference = *mut c_void;
 
 // Values from cublas_api.h, cublasLt.h and library_types.h (CUDA 12.8 and 13.x agree).
 pub(crate) const COMPUTE_32F: c_int = 68;
-pub(crate) const COMPUTE_32I: c_int = 72;
 pub(crate) const R_32F: c_int = 0;
-pub(crate) const R_8I: c_int = 3;
-pub(crate) const R_32I: c_int = 10;
 pub(crate) const R_16BF: c_int = 14;
 pub(crate) const OP_N: i32 = 0;
 pub(crate) const OP_T: i32 = 1;
@@ -33,12 +30,8 @@ pub(crate) const PREF_MIN_ALIGNMENT_B_BYTES: c_int = 6;
 pub(crate) const PREF_MIN_ALIGNMENT_C_BYTES: c_int = 7;
 pub(crate) const PREF_MIN_ALIGNMENT_D_BYTES: c_int = 8;
 pub(crate) const STRIDED_BATCH_ALIGNMENT_BYTES: u32 = 16;
-pub(crate) const INT8_MIN_ALIGNMENT_BYTES: u32 = 4;
-pub(crate) const INT8_PREF_ALIGNMENT_BYTES: u32 = 16;
 pub(crate) const ALGO_CONFIG_SPLITK_NUM: c_int = 2;
 pub(crate) const ALGO_CONFIG_REDUCTION_SCHEME: c_int = 3;
-#[allow(dead_code)]
-pub(crate) const REDUCTION_SCHEME_INPLACE: u32 = 1;
 pub(crate) const REDUCTION_SCHEME_COMPUTE_TYPE: u32 = 2;
 const STATUS_NOT_SUPPORTED: Status = 15;
 
@@ -163,62 +156,6 @@ pub(crate) struct CublasLt {
     api: CublasLtApi,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct BatchedShape {
-    pub(crate) m: u32,
-    pub(crate) n: u32,
-    pub(crate) k: u32,
-    pub(crate) output_ld: u32,
-    pub(crate) batch_count: u32,
-    pub(crate) stride_w: i64,
-    pub(crate) stride_x: i64,
-    pub(crate) stride_y: i64,
-    pub(crate) transpose_w: bool,
-}
-
-impl BatchedShape {
-    pub(crate) fn validate(self, out_elem_bytes: usize) -> Result<i32> {
-        if self.m == 0 || self.n == 0 || self.k == 0 || self.batch_count == 0 {
-            return Err(CudaError::InvalidLaunch(
-                "batched GEMM dimensions and batch count must be nonzero",
-            ));
-        }
-        let count = i32::try_from(self.batch_count)
-            .map_err(|_| CudaError::InvalidLaunch("batched GEMM batch count exceeds int32"))?;
-        if self.stride_w < 0 || self.stride_x < 0 || self.stride_y < 0 {
-            return Err(CudaError::InvalidLaunch(
-                "batched GEMM strides must be non-negative",
-            ));
-        }
-        if self.output_ld < self.n {
-            return Err(CudaError::InvalidLaunch(
-                "GEMM output row stride is smaller than N",
-            ));
-        }
-        let output_span = u64::from(self.m - 1) * u64::from(self.output_ld) + u64::from(self.n);
-        if count > 1 && (self.stride_y as u64) < output_span {
-            return Err(CudaError::InvalidLaunch(
-                "batched GEMM output batches overlap",
-            ));
-        }
-        let alignment = STRIDED_BATCH_ALIGNMENT_BYTES as usize;
-        if count > 1
-            && [
-                (self.stride_w, size_of::<u16>()),
-                (self.stride_x, size_of::<u16>()),
-                (self.stride_y, out_elem_bytes),
-            ]
-            .into_iter()
-            .any(|(stride, elem_bytes)| stride % (alignment / elem_bytes) as i64 != 0)
-        {
-            return Err(CudaError::InvalidLaunch(
-                "strided-batched GEMM byte strides must be 16-byte aligned",
-            ));
-        }
-        Ok(count)
-    }
-}
-
 /// Descriptors and the selected algorithm for one row-major `Y[M,N] = X[M,K] W[N,K]^T` shape.
 pub(crate) struct Plan {
     desc: MatmulDesc,
@@ -247,30 +184,6 @@ impl Plan {
         self.algorithm = candidate.algorithm;
         self.workspace_bytes = candidate.workspace_bytes;
     }
-}
-
-/// Descriptors and the selected algorithm for one row-major SM80 INT8 Tensor Core
-/// `acc_i32[M,N] = Xq_i8[M,K] * Wq_i8[N,K]^T` shape (`COMPUTE_32I`, scale `R_32I`,
-/// `COL` order, `A = Wq` `K x N` `op = T`, `B = Xq` `K x M` `op = N`, `C = D = acc` `N x M`).
-/// Strictly typed separately from BF16/FP32 [`Plan`] so `i32` alpha/beta cannot mix with `f32`.
-pub(crate) struct Int8GemmPlan {
-    desc: MatmulDesc,
-    weight: MatrixLayout,
-    input: MatrixLayout,
-    output: MatrixLayout,
-    algorithm: Algorithm,
-    pub workspace_bytes: usize,
-}
-
-impl Int8GemmPlan {
-    const EMPTY: Self = Self {
-        desc: ptr::null_mut(),
-        weight: ptr::null_mut(),
-        input: ptr::null_mut(),
-        output: ptr::null_mut(),
-        algorithm: Algorithm { data: [0; 8] },
-        workspace_bytes: 0,
-    };
 }
 
 impl CublasLt {
@@ -408,211 +321,13 @@ impl CublasLt {
         self.check(unsafe { (self.api.destroy)(handle) }, "cublasLtDestroy")
     }
 
-    /// Row-major Y[M,N] = X[M,K] W[N,K]^T is column-major Y^T[N,M] = op_T(W^T[K,N]) X^T[K,M], so
-    /// A = W (K x N, ld K, transposed), B = X (K x M, ld K) and C = D = Y (N x M, ld N).
-    pub(crate) fn plan(
+    /// BF16 plan for `n` weight rows whose products fill `n` columns of an output that is `output_n`
+    /// wide. Panels start in the middle of a row, so the algorithm may not expect aligned addresses
+    /// beyond STRIDED_BATCH_ALIGNMENT_BYTES.
+    pub(crate) fn plan_output_panel(
         &self,
         handle: Handle,
-        m: u32,
-        n: u32,
-        k: u32,
-        workspace_limit: usize,
-    ) -> Result<Plan> {
-        self.plan_with_output_type(handle, m, n, k, R_16BF, workspace_limit)
-    }
-
-    /// Mixed-precision BF16 x BF16 -> FP32 plan (`A, B = R_16BF`, `C = D = R_32F`, `COMPUTE_32F`).
-    pub(crate) fn plan_f32(
-        &self,
-        handle: Handle,
-        m: u32,
-        n: u32,
-        k: u32,
-        workspace_limit: usize,
-    ) -> Result<Plan> {
-        self.plan_with_output_type(handle, m, n, k, R_32F, workspace_limit)
-    }
-
-    /// SM80 INT8 Tensor Core plan (`COMPUTE_32I`, scale `R_32I`, `A = Wq` `R_8I` `K x N` `op = T`,
-    /// `B = Xq` `R_8I` `K x M` `op = N`, `C = D = acc` `R_32I` `N x M`, default `COL` order and
-    /// default epilogue) backing row-major `acc[M, N] = Xq[M, K] * Wq[N, K]^T`.
-    pub(crate) fn plan_s8_s32(
-        &self,
-        handle: Handle,
-        m: u32,
-        n: u32,
-        k: u32,
-        min_align: u32,
-        workspace_limit: usize,
-    ) -> Result<Int8GemmPlan> {
-        if m == 0 || n == 0 || k == 0 {
-            return Err(CudaError::InvalidLaunch(
-                "INT8 GEMM dimensions must be nonzero",
-            ));
-        }
-        if !k.is_multiple_of(4) || !n.is_multiple_of(4) {
-            return Err(CudaError::InvalidLaunch(
-                "INT8 GEMM requires K and N to be multiples of 4",
-            ));
-        }
-        if !matches!(
-            min_align,
-            INT8_MIN_ALIGNMENT_BYTES | INT8_PREF_ALIGNMENT_BYTES
-        ) {
-            return Err(CudaError::InvalidLaunch(
-                "INT8 GEMM minimum alignment must be 4 or 16 bytes",
-            ));
-        }
-        let mut plan = Int8GemmPlan::EMPTY;
-        let result = (|| {
-            let (m64, n64, k64) = (u64::from(m), u64::from(n), u64::from(k));
-            // SAFETY: output pointer is valid; enum values match cublas_api.h / library_types.h.
-            self.check(
-                unsafe { (self.api.desc_create)(&mut plan.desc, COMPUTE_32I, R_32I) },
-                "cublasLtMatmulDescCreate",
-            )?;
-            for (attribute, value) in [(DESC_TRANSA, OP_T), (DESC_TRANSB, OP_N)] {
-                // SAFETY: desc is live; value is an int32 cublasOperation_t of the declared size.
-                self.check(
-                    unsafe {
-                        (self.api.desc_set_attribute)(
-                            plan.desc,
-                            attribute,
-                            (&value as *const i32).cast(),
-                            size_of::<i32>(),
-                        )
-                    },
-                    "cublasLtMatmulDescSetAttribute",
-                )?;
-            }
-            for (layout, data_type, rows, cols, ld) in [
-                (&mut plan.weight, R_8I, k64, n64, k64),
-                (&mut plan.input, R_8I, k64, m64, k64),
-                (&mut plan.output, R_32I, n64, m64, n64),
-            ] {
-                // SAFETY: output pointer is valid; dimensions are nonzero and ld >= rows.
-                self.check(
-                    unsafe { (self.api.layout_create)(layout, data_type, rows, cols, ld as i64) },
-                    "cublasLtMatrixLayoutCreate",
-                )?;
-            }
-            let mut preference = ptr::null_mut();
-            // SAFETY: output pointer is valid.
-            self.check(
-                unsafe { (self.api.preference_create)(&mut preference) },
-                "cublasLtMatmulPreferenceCreate",
-            )?;
-            let selected = (|| {
-                let limit_u64 = workspace_limit as u64;
-                // SAFETY: preference is live; PREF_MAX_WORKSPACE_BYTES takes a uint64_t.
-                self.check(
-                    unsafe {
-                        (self.api.preference_set_attribute)(
-                            preference,
-                            PREF_MAX_WORKSPACE_BYTES,
-                            (&limit_u64 as *const u64).cast(),
-                            size_of::<u64>(),
-                        )
-                    },
-                    "cublasLtMatmulPreferenceSetAttribute",
-                )?;
-                for attribute in [
-                    PREF_MIN_ALIGNMENT_A_BYTES,
-                    PREF_MIN_ALIGNMENT_B_BYTES,
-                    PREF_MIN_ALIGNMENT_C_BYTES,
-                    PREF_MIN_ALIGNMENT_D_BYTES,
-                ] {
-                    // SAFETY: preference is live and each alignment attribute takes a uint32_t.
-                    self.check(
-                        unsafe {
-                            (self.api.preference_set_attribute)(
-                                preference,
-                                attribute,
-                                (&min_align as *const u32).cast(),
-                                size_of::<u32>(),
-                            )
-                        },
-                        "cublasLtMatmulPreferenceSetAttribute",
-                    )?;
-                }
-                let mut heuristic_result = HeuristicResult::default();
-                let mut count = 0;
-                // SAFETY: all descriptors are live; heuristic_result has room for 1 algorithm.
-                self.check(
-                    unsafe {
-                        (self.api.heuristic)(
-                            handle,
-                            plan.desc,
-                            plan.weight,
-                            plan.input,
-                            plan.output,
-                            plan.output,
-                            preference,
-                            1,
-                            &mut heuristic_result,
-                            &mut count,
-                        )
-                    },
-                    "cublasLtMatmulAlgoGetHeuristic",
-                )?;
-                let status = if count < 1 {
-                    STATUS_NOT_SUPPORTED
-                } else {
-                    heuristic_result.state
-                };
-                self.check(status, "cublasLtMatmulAlgoGetHeuristic")?;
-                if heuristic_result.workspace_bytes > workspace_limit {
-                    return Err(CudaError::InvalidLength {
-                        what: "cuBLASLt workspace",
-                        expected: heuristic_result.workspace_bytes,
-                        actual: workspace_limit,
-                    });
-                }
-                plan.algorithm = heuristic_result.algorithm;
-                plan.workspace_bytes = heuristic_result.workspace_bytes;
-                Ok(())
-            })();
-            // SAFETY: preference was created above and is not used after this call.
-            let destroyed = self.check(
-                unsafe { (self.api.preference_destroy)(preference) },
-                "cublasLtMatmulPreferenceDestroy",
-            );
-            selected.and(destroyed)
-        })();
-        if let Err(error) = result {
-            let _ = self.destroy_int8_plan(&plan);
-            return Err(error);
-        }
-        Ok(plan)
-    }
-
-    pub(crate) fn supports_strided_batch(&self) -> bool {
-        self.api.layout_set_attribute.is_some()
-    }
-
-    pub(crate) fn plan_strided_batched(
-        &self,
-        handle: Handle,
-        shape: BatchedShape,
-        workspace_limit: usize,
-    ) -> Result<Plan> {
-        self.plan_batched_with_output_type(handle, shape, R_16BF, workspace_limit)
-    }
-
-    pub(crate) fn plan_f32_strided_batched(
-        &self,
-        handle: Handle,
-        shape: BatchedShape,
-        workspace_limit: usize,
-    ) -> Result<Plan> {
-        self.plan_batched_with_output_type(handle, shape, R_32F, workspace_limit)
-    }
-
-    fn plan_batched_with_output_type(
-        &self,
-        handle: Handle,
-        shape: BatchedShape,
-        output_type: c_int,
+        [m, n, k, output_n]: [u32; 4],
         workspace_limit: usize,
     ) -> Result<Plan> {
         let set_attribute = self
@@ -621,28 +336,11 @@ impl CublasLt {
             .ok_or(CudaError::InvalidLaunch(
                 "strided-batched GEMM requires cublasLtMatrixLayoutSetAttribute",
             ))?;
-        let out_elem_bytes = if output_type == R_32F {
-            size_of::<f32>()
-        } else {
-            size_of::<u16>()
-        };
-        let count = shape.validate(out_elem_bytes)?;
         let mut plan = Plan::EMPTY;
         let result = (|| {
-            self.init_descriptors_with_output_type(
-                &mut plan,
-                shape.m,
-                shape.n,
-                shape.k,
-                shape.output_ld,
-                output_type,
-                shape.transpose_w,
-            )?;
-            for (layout, stride) in [
-                (plan.weight, shape.stride_w),
-                (plan.input, shape.stride_x),
-                (plan.output, shape.stride_y),
-            ] {
+            self.init_descriptors(&mut plan, [m, n, k], output_n, R_16BF)?;
+            let (count, stride) = (1_i32, 0_i64);
+            for layout in [plan.weight, plan.input, plan.output] {
                 for (attribute, value, bytes) in [
                     (
                         LAYOUT_BATCH_COUNT,
@@ -663,14 +361,7 @@ impl CublasLt {
                 }
             }
             self.select_plan(&mut plan, handle, workspace_limit, true)?;
-            if plan.workspace_bytes > workspace_limit {
-                return Err(CudaError::InvalidLength {
-                    what: "cuBLASLt workspace",
-                    expected: plan.workspace_bytes,
-                    actual: workspace_limit,
-                });
-            }
-            Ok(())
+            check_len("cuBLASLt workspace", workspace_limit, plan.workspace_bytes)
         })();
         if let Err(error) = result {
             let _ = self.destroy_plan(&plan);
@@ -679,7 +370,10 @@ impl CublasLt {
         Ok(plan)
     }
 
-    fn plan_with_output_type(
+    /// Row-major Y[M,N] = X[M,K] W[N,K]^T is column-major Y^T[N,M] = op_T(W^T[K,N]) X^T[K,M], so
+    /// A = W (K x N, ld K, transposed), B = X (K x M, ld K) and C = D = Y (N x M, ld N). A and B are
+    /// R_16BF; `output_type` is R_16BF or R_32F.
+    pub(crate) fn plan(
         &self,
         handle: Handle,
         m: u32,
@@ -690,7 +384,7 @@ impl CublasLt {
     ) -> Result<Plan> {
         let mut plan = Plan::EMPTY;
         let result = self
-            .init_descriptors_with_output_type(&mut plan, m, n, k, n, output_type, true)
+            .init_descriptors(&mut plan, [m, n, k], n, output_type)
             .and_then(|()| self.select_plan(&mut plan, handle, workspace_limit, false));
         if let Err(error) = result {
             let _ = self.destroy_plan(&plan);
@@ -715,7 +409,7 @@ impl CublasLt {
             return Ok(None);
         };
         let mut plan = Plan::EMPTY;
-        if let Err(error) = self.init_descriptors(&mut plan, m, n, k) {
+        if let Err(error) = self.init_descriptors(&mut plan, [m, n, k], n, R_16BF) {
             let _ = self.destroy_plan(&plan);
             return Err(error);
         }
@@ -760,8 +454,22 @@ impl CublasLt {
         max_candidates: usize,
     ) -> Result<(Plan, Vec<Candidate>)> {
         let mut plan = Plan::EMPTY;
-        let result =
-            self.fill_plan_candidates(&mut plan, handle, m, n, k, workspace_limit, max_candidates);
+        let result = self
+            .init_descriptors(&mut plan, [m, n, k], n, R_16BF)
+            .and_then(|()| {
+                self.with_preference(workspace_limit, |preference| {
+                    self.select_candidates(
+                        &mut plan,
+                        handle,
+                        preference,
+                        m,
+                        n,
+                        k,
+                        workspace_limit,
+                        max_candidates,
+                    )
+                })
+            });
         match result {
             Ok(candidates) => Ok((plan, candidates)),
             Err(error) => {
@@ -771,49 +479,12 @@ impl CublasLt {
         }
     }
 
-    pub(crate) fn plan_candidates_f32(
-        &self,
-        handle: Handle,
-        m: u32,
-        n: u32,
-        k: u32,
-        workspace_limit: usize,
-        max_candidates: usize,
-    ) -> Result<(Plan, Vec<Candidate>)> {
-        let mut plan = Plan::EMPTY;
-        let result = self.fill_plan_candidates_with_output_type(
-            &mut plan,
-            handle,
-            m,
-            n,
-            k,
-            R_32F,
-            workspace_limit,
-            max_candidates,
-        );
-        match result {
-            Ok(candidates) => Ok((plan, candidates)),
-            Err(error) => {
-                let _ = self.destroy_plan(&plan);
-                Err(error)
-            }
-        }
-    }
-
-    fn init_descriptors(&self, plan: &mut Plan, m: u32, n: u32, k: u32) -> Result<()> {
-        self.init_descriptors_with_output_type(plan, m, n, k, n, R_16BF, true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn init_descriptors_with_output_type(
+    fn init_descriptors(
         &self,
         plan: &mut Plan,
-        m: u32,
-        n: u32,
-        k: u32,
+        [m, n, k]: [u32; 3],
         output_ld: u32,
         output_type: c_int,
-        transpose_w: bool,
     ) -> Result<()> {
         let (m, n, k) = (u64::from(m), u64::from(n), u64::from(k));
         // SAFETY: output pointer is valid; enum values match cublasLt.h.
@@ -821,8 +492,7 @@ impl CublasLt {
             unsafe { (self.api.desc_create)(&mut plan.desc, COMPUTE_32F, R_32F) },
             "cublasLtMatmulDescCreate",
         )?;
-        let trans_a = if transpose_w { OP_T } else { OP_N };
-        for (attribute, value) in [(DESC_TRANSA, trans_a), (DESC_TRANSB, OP_N)] {
+        for (attribute, value) in [(DESC_TRANSA, OP_T), (DESC_TRANSB, OP_N)] {
             // SAFETY: desc is live; value is an int32 cublasOperation_t of the declared size.
             self.check(
                 unsafe {
@@ -836,9 +506,8 @@ impl CublasLt {
                 "cublasLtMatmulDescSetAttribute",
             )?;
         }
-        let (w_rows, w_cols, w_ld) = if transpose_w { (k, n, k) } else { (n, k, n) };
         for (layout, data_type, rows, cols, ld) in [
-            (&mut plan.weight, R_16BF, w_rows, w_cols, w_ld),
+            (&mut plan.weight, R_16BF, k, n, k),
             (&mut plan.input, R_16BF, k, m, k),
             (&mut plan.output, output_type, n, m, u64::from(output_ld)),
         ] {
@@ -851,143 +520,56 @@ impl CublasLt {
         Ok(())
     }
 
-    fn select_plan(
+    /// Runs `select` with a preference limited to `workspace_limit` bytes, then destroys the preference.
+    fn with_preference<T>(
         &self,
-        plan: &mut Plan,
-        handle: Handle,
         workspace_limit: usize,
-        strided_batch: bool,
-    ) -> Result<()> {
+        select: impl FnOnce(Preference) -> Result<T>,
+    ) -> Result<T> {
         let mut preference = ptr::null_mut();
         // SAFETY: output pointer is valid.
         self.check(
             unsafe { (self.api.preference_create)(&mut preference) },
             "cublasLtMatmulPreferenceCreate",
         )?;
-        let selected = self.select(
-            plan,
-            handle,
-            preference,
-            workspace_limit as u64,
-            strided_batch,
-        );
+        let selected = self
+            .set_preference(preference, PREF_MAX_WORKSPACE_BYTES, workspace_limit as u64)
+            .and_then(|()| select(preference));
         // SAFETY: the preference was created above and is not used after this call.
         let destroyed = self.check(
             unsafe { (self.api.preference_destroy)(preference) },
             "cublasLtMatmulPreferenceDestroy",
         );
-        selected.and(destroyed)
+        selected.and_then(|value| destroyed.map(|()| value))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fill_plan_candidates(
-        &self,
-        plan: &mut Plan,
-        handle: Handle,
-        m: u32,
-        n: u32,
-        k: u32,
-        workspace_limit: usize,
-        max_candidates: usize,
-    ) -> Result<Vec<Candidate>> {
-        self.fill_plan_candidates_with_output_type(
-            plan,
-            handle,
-            m,
-            n,
-            k,
-            R_16BF,
-            workspace_limit,
-            max_candidates,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn fill_plan_candidates_with_output_type(
-        &self,
-        plan: &mut Plan,
-        handle: Handle,
-        m: u32,
-        n: u32,
-        k: u32,
-        output_type: c_int,
-        workspace_limit: usize,
-        max_candidates: usize,
-    ) -> Result<Vec<Candidate>> {
-        self.init_descriptors_with_output_type(plan, m, n, k, n, output_type, true)?;
-        let mut preference = ptr::null_mut();
-        // SAFETY: output pointer is valid.
-        self.check(
-            unsafe { (self.api.preference_create)(&mut preference) },
-            "cublasLtMatmulPreferenceCreate",
-        )?;
-        let selected = self.select_candidates(
-            plan,
-            handle,
-            preference,
-            m,
-            n,
-            k,
-            workspace_limit,
-            max_candidates,
-        );
-        // SAFETY: the preference was created above and is not used after this call.
-        let destroyed = self.check(
-            unsafe { (self.api.preference_destroy)(preference) },
-            "cublasLtMatmulPreferenceDestroy",
-        );
-        match (selected, destroyed) {
-            (Ok(candidates), Ok(())) => Ok(candidates),
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-        }
-    }
-
-    fn select(
-        &self,
-        plan: &mut Plan,
-        handle: Handle,
-        preference: Preference,
-        workspace_limit: u64,
-        strided_batch: bool,
-    ) -> Result<()> {
-        // SAFETY: preference is live; the attribute is a uint64_t of the declared size.
+    /// `value` must have the type cublasLt.h gives for `attribute`: a uint64_t for the workspace
+    /// limit, a uint32_t for the alignments and the reduction mask.
+    fn set_preference<T>(&self, preference: Preference, attribute: c_int, value: T) -> Result<()> {
+        // SAFETY: preference is live and `value` has the attribute's type and size.
         self.check(
             unsafe {
                 (self.api.preference_set_attribute)(
                     preference,
-                    PREF_MAX_WORKSPACE_BYTES,
-                    (&workspace_limit as *const u64).cast(),
-                    size_of::<u64>(),
+                    attribute,
+                    (&value as *const T).cast(),
+                    size_of::<T>(),
                 )
             },
             "cublasLtMatmulPreferenceSetAttribute",
-        )?;
-        if strided_batch {
-            let alignment = STRIDED_BATCH_ALIGNMENT_BYTES;
-            for attribute in [
-                PREF_MIN_ALIGNMENT_A_BYTES,
-                PREF_MIN_ALIGNMENT_B_BYTES,
-                PREF_MIN_ALIGNMENT_C_BYTES,
-                PREF_MIN_ALIGNMENT_D_BYTES,
-            ] {
-                // SAFETY: preference is live and each alignment attribute takes a uint32_t.
-                self.check(
-                    unsafe {
-                        (self.api.preference_set_attribute)(
-                            preference,
-                            attribute,
-                            (&alignment as *const u32).cast(),
-                            size_of::<u32>(),
-                        )
-                    },
-                    "cublasLtMatmulPreferenceSetAttribute",
-                )?;
-            }
-        }
-        let mut result = HeuristicResult::default();
+        )
+    }
+
+    /// Fills `results` with the best algorithms for `plan` and returns how many there are, at least one.
+    fn heuristic(
+        &self,
+        handle: Handle,
+        plan: &Plan,
+        preference: Preference,
+        results: &mut [HeuristicResult],
+    ) -> Result<usize> {
         let mut count = 0;
-        // SAFETY: all descriptors are live; result has room for the one requested algorithm.
+        // SAFETY: all descriptors are live; `results` has room for the requested algorithms.
         self.check(
             unsafe {
                 (self.api.heuristic)(
@@ -998,22 +580,44 @@ impl CublasLt {
                     plan.output,
                     plan.output,
                     preference,
-                    1,
-                    &mut result,
+                    results.len() as c_int,
+                    results.as_mut_ptr(),
                     &mut count,
                 )
             },
             "cublasLtMatmulAlgoGetHeuristic",
         )?;
-        let status = if count < 1 {
-            STATUS_NOT_SUPPORTED
-        } else {
-            result.state
-        };
-        self.check(status, "cublasLtMatmulAlgoGetHeuristic")?;
-        plan.algorithm = result.algorithm;
-        plan.workspace_bytes = result.workspace_bytes;
-        Ok(())
+        if count < 1 {
+            self.check(STATUS_NOT_SUPPORTED, "cublasLtMatmulAlgoGetHeuristic")?;
+        }
+        Ok(results.len().min(count as usize))
+    }
+
+    fn select_plan(
+        &self,
+        plan: &mut Plan,
+        handle: Handle,
+        workspace_limit: usize,
+        output_panel: bool,
+    ) -> Result<()> {
+        self.with_preference(workspace_limit, |preference| {
+            if output_panel {
+                for attribute in [
+                    PREF_MIN_ALIGNMENT_A_BYTES,
+                    PREF_MIN_ALIGNMENT_B_BYTES,
+                    PREF_MIN_ALIGNMENT_C_BYTES,
+                    PREF_MIN_ALIGNMENT_D_BYTES,
+                ] {
+                    self.set_preference(preference, attribute, STRIDED_BATCH_ALIGNMENT_BYTES)?;
+                }
+            }
+            let mut result = [HeuristicResult::default()];
+            self.heuristic(handle, plan, preference, &mut result)?;
+            self.check(result[0].state, "cublasLtMatmulAlgoGetHeuristic")?;
+            plan.algorithm = result[0].algorithm;
+            plan.workspace_bytes = result[0].workspace_bytes;
+            Ok(())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1028,60 +632,16 @@ impl CublasLt {
         workspace_limit: usize,
         max_candidates: usize,
     ) -> Result<Vec<Candidate>> {
-        let workspace_limit_u64 = workspace_limit as u64;
-        // SAFETY: preference is live; the attribute is a uint64_t of the declared size.
-        self.check(
-            unsafe {
-                (self.api.preference_set_attribute)(
-                    preference,
-                    PREF_MAX_WORKSPACE_BYTES,
-                    (&workspace_limit_u64 as *const u64).cast(),
-                    size_of::<u64>(),
-                )
-            },
-            "cublasLtMatmulPreferenceSetAttribute",
-        )?;
         // Restrict heuristic search to NONE (0) and FP32 COMPUTE_TYPE (2) reductions only,
         // excluding BF16/non-deterministic INPLACE (1) and OUTPUT_TYPE (4) split-K reductions.
-        let reduction_mask = REDUCTION_SCHEME_COMPUTE_TYPE;
-        // SAFETY: preference is live; PREF_REDUCTION_SCHEME_MASK takes a uint32_t bitmask.
-        self.check(
-            unsafe {
-                (self.api.preference_set_attribute)(
-                    preference,
-                    PREF_REDUCTION_SCHEME_MASK,
-                    (&reduction_mask as *const u32).cast(),
-                    size_of::<u32>(),
-                )
-            },
-            "cublasLtMatmulPreferenceSetAttribute",
+        self.set_preference(
+            preference,
+            PREF_REDUCTION_SCHEME_MASK,
+            REDUCTION_SCHEME_COMPUTE_TYPE,
         )?;
         let cap = max_candidates.max(1);
-        let requested = cap.min(c_int::MAX as usize) as c_int;
-        let mut results = vec![HeuristicResult::default(); requested as usize];
-        let mut count = 0;
-        // SAFETY: all descriptors are live; results has room for `requested` algorithms.
-        self.check(
-            unsafe {
-                (self.api.heuristic)(
-                    handle,
-                    plan.desc,
-                    plan.weight,
-                    plan.input,
-                    plan.output,
-                    plan.output,
-                    preference,
-                    requested,
-                    results.as_mut_ptr(),
-                    &mut count,
-                )
-            },
-            "cublasLtMatmulAlgoGetHeuristic",
-        )?;
-        let returned = usize::try_from(count).unwrap_or(0).min(results.len());
-        if returned == 0 {
-            self.check(STATUS_NOT_SUPPORTED, "cublasLtMatmulAlgoGetHeuristic")?;
-        }
+        let mut results = vec![HeuristicResult::default(); cap];
+        let returned = self.heuristic(handle, plan, preference, &mut results)?;
         let mut seen: HashSet<[u64; 8]> = HashSet::new();
         let mut heuristics: Vec<Candidate> = Vec::new();
         let mut min_oversized_workspace: Option<usize> = None;
@@ -1207,16 +767,8 @@ impl CublasLt {
     }
 
     pub(crate) fn destroy_plan(&self, plan: &Plan) -> Result<()> {
-        self.destroy_handles(plan.desc, [plan.weight, plan.input, plan.output])
-    }
-
-    pub(crate) fn destroy_int8_plan(&self, plan: &Int8GemmPlan) -> Result<()> {
-        self.destroy_handles(plan.desc, [plan.weight, plan.input, plan.output])
-    }
-
-    fn destroy_handles(&self, desc: MatmulDesc, layouts: [MatrixLayout; 3]) -> Result<()> {
         let mut first = Ok(());
-        for layout in layouts {
+        for layout in [plan.weight, plan.input, plan.output] {
             if !layout.is_null() {
                 // SAFETY: each layout was created once by plan initialization and is destroyed once here.
                 let result = self.check(
@@ -1226,10 +778,10 @@ impl CublasLt {
                 first = first.and(result);
             }
         }
-        if !desc.is_null() {
+        if !plan.desc.is_null() {
             // SAFETY: the descriptor was created once by plan initialization and is destroyed once here.
             let result = self.check(
-                unsafe { (self.api.desc_destroy)(desc) },
+                unsafe { (self.api.desc_destroy)(plan.desc) },
                 "cublasLtMatmulDescDestroy",
             );
             first = first.and(result);
@@ -1294,47 +846,6 @@ impl CublasLt {
                     output as *mut c_void,
                     plan.output,
                     algorithm,
-                    workspace as *mut c_void,
-                    workspace_bytes,
-                    stream,
-                )
-            },
-            "cublasLtMatmul",
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn matmul_s8_s32(
-        &self,
-        handle: Handle,
-        plan: &Int8GemmPlan,
-        weight: DevicePointer,
-        input: DevicePointer,
-        output: DevicePointer,
-        workspace: DevicePointer,
-        workspace_bytes: usize,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let (alpha, beta) = (1_i32, 0_i32);
-        // SAFETY: Blas validated every buffer, alignment, and workspace against the plan's shape
-        // and keeps the allocations alive until the stream completes; alpha/beta are host INT32
-        // matching scale type `CUDA_R_32I`.
-        self.check(
-            unsafe {
-                (self.api.matmul)(
-                    handle,
-                    plan.desc,
-                    (&alpha as *const i32).cast(),
-                    weight as *const c_void,
-                    plan.weight,
-                    input as *const c_void,
-                    plan.input,
-                    (&beta as *const i32).cast(),
-                    output as *const c_void,
-                    plan.output,
-                    output as *mut c_void,
-                    plan.output,
-                    &plan.algorithm,
                     workspace as *mut c_void,
                     workspace_bytes,
                     stream,
@@ -1427,21 +938,6 @@ pub(crate) mod mock {
             workspace_bytes: usize,
             stream: usize,
         },
-        MatmulInt8 {
-            a: u64,
-            b: u64,
-            c: u64,
-            d: u64,
-            a_layout: usize,
-            b_layout: usize,
-            d_layout: usize,
-            alpha: i32,
-            beta: i32,
-            algorithm: u64,
-            workspace: u64,
-            workspace_bytes: usize,
-            stream: usize,
-        },
     }
 
     impl Call {
@@ -1461,7 +957,7 @@ pub(crate) mod mock {
                 Self::Heuristic { .. } => Operation::Heuristic,
                 Self::AlgoConfigSetAttribute { .. } => Operation::AlgoConfigSetAttribute,
                 Self::AlgoCheck { .. } => Operation::AlgoCheck,
-                Self::Matmul { .. } | Self::MatmulInt8 { .. } => Operation::Matmul,
+                Self::Matmul { .. } => Operation::Matmul,
             }
         }
     }
@@ -1498,10 +994,8 @@ pub(crate) mod mock {
         reject_algorithms: HashSet<[u64; 8]>,
         fail_matmul_algorithms: HashSet<[u64; 8]>,
         matmul_algorithms: Vec<[u64; 8]>,
-        heuristics_during_capture: usize,
         next_handle: usize,
-        descs: HashMap<usize, (c_int, c_int)>,
-        layouts: Vec<(usize, u64, u64)>,
+        layouts: Vec<usize>,
     }
 
     impl Default for State {
@@ -1517,9 +1011,7 @@ pub(crate) mod mock {
                 reject_algorithms: HashSet::new(),
                 fail_matmul_algorithms: HashSet::new(),
                 matmul_algorithms: Vec::new(),
-                heuristics_during_capture: 0,
                 next_handle: 0,
-                descs: HashMap::new(),
                 layouts: Vec::new(),
             }
         }
@@ -1542,12 +1034,7 @@ pub(crate) mod mock {
             let mut state = state.borrow_mut();
             state.calls.clear();
             state.matmul_algorithms.clear();
-            state.heuristics_during_capture = 0;
         });
-    }
-
-    pub(crate) fn heuristics_during_capture() -> usize {
-        STATE.with(|state| state.borrow().heuristics_during_capture)
     }
 
     pub(crate) fn matmul_algorithms() -> Vec<[u64; 8]> {
@@ -1556,14 +1043,7 @@ pub(crate) mod mock {
 
     /// Layout handles in creation order, to identify which descriptor each matmul operand used.
     pub(crate) fn layouts() -> Vec<usize> {
-        STATE.with(|state| {
-            state
-                .borrow()
-                .layouts
-                .iter()
-                .map(|&(id, _, _)| id)
-                .collect()
-        })
+        STATE.with(|state| state.borrow().layouts.clone())
     }
 
     pub(crate) fn fail_once(operation: Operation) {
@@ -1651,15 +1131,8 @@ pub(crate) mod mock {
     ) -> Status {
         let status = record(Call::DescCreate { compute, scale });
         if status == 0 {
-            let desc = handle();
-            STATE.with(|state| {
-                state
-                    .borrow_mut()
-                    .descs
-                    .insert(desc as usize, (compute, scale));
-            });
             // SAFETY: mock receives the same valid output pointer as the real library.
-            unsafe { *output = desc };
+            unsafe { *output = handle() };
         }
         status
     }
@@ -1697,12 +1170,7 @@ pub(crate) mod mock {
         });
         if status == 0 {
             let layout = handle();
-            STATE.with(|state| {
-                state
-                    .borrow_mut()
-                    .layouts
-                    .push((layout as usize, rows, cols))
-            });
+            STATE.with(|state| state.borrow_mut().layouts.push(layout as usize));
             // SAFETY: mock receives the same valid output pointer as the real library.
             unsafe { *output = layout };
         }
@@ -1795,9 +1263,6 @@ pub(crate) mod mock {
         results: *mut HeuristicResult,
         count: *mut c_int,
     ) -> Status {
-        if super::super::ffi::mock::is_capturing() {
-            STATE.with(|state| state.borrow_mut().heuristics_during_capture += 1);
-        }
         let status = record(Call::Heuristic { requested });
         if status == 0 {
             let (none, custom) = STATE.with(|state| {
@@ -1904,7 +1369,7 @@ pub(crate) mod mock {
     #[allow(clippy::too_many_arguments)]
     unsafe extern "C" fn matmul(
         _: Handle,
-        desc: MatmulDesc,
+        _: MatmulDesc,
         alpha: *const c_void,
         a: *const c_void,
         a_layout: MatrixLayout,
@@ -1920,51 +1385,24 @@ pub(crate) mod mock {
         workspace_bytes: usize,
         stream: StreamHandle,
     ) -> Status {
-        let is_int8 = STATE.with(|state| {
-            state
-                .borrow()
-                .descs
-                .get(&(desc as usize))
-                .is_some_and(|&(_, scale)| scale == R_32I)
-        });
         // SAFETY: mock receives the same live host scalars and algorithm as the real library.
         let algo_data = unsafe { (*algorithm).data };
-        let call = if is_int8 {
-            // SAFETY: INT8 descriptors pass host `i32` alpha/beta matching `CUDA_R_32I`.
-            let (alpha_i32, beta_i32) = unsafe { (*alpha.cast::<i32>(), *beta.cast::<i32>()) };
-            Call::MatmulInt8 {
-                a: a as u64,
-                b: b as u64,
-                c: c as u64,
-                d: d as u64,
-                a_layout: a_layout as usize,
-                b_layout: b_layout as usize,
-                d_layout: d_layout as usize,
-                alpha: alpha_i32,
-                beta: beta_i32,
-                algorithm: algo_data[0],
-                workspace: workspace as u64,
-                workspace_bytes,
-                stream: stream as usize,
-            }
-        } else {
-            // SAFETY: BF16/FP32 descriptors pass host `f32` alpha/beta matching `CUDA_R_32F`.
-            let (alpha_f32, beta_f32) = unsafe { (*alpha.cast::<f32>(), *beta.cast::<f32>()) };
-            Call::Matmul {
-                a: a as u64,
-                b: b as u64,
-                c: c as u64,
-                d: d as u64,
-                a_layout: a_layout as usize,
-                b_layout: b_layout as usize,
-                d_layout: d_layout as usize,
-                alpha: alpha_f32,
-                beta: beta_f32,
-                algorithm: algo_data[0],
-                workspace: workspace as u64,
-                workspace_bytes,
-                stream: stream as usize,
-            }
+        // SAFETY: BF16/FP32 descriptors pass host `f32` alpha/beta matching `CUDA_R_32F`.
+        let (alpha_f32, beta_f32) = unsafe { (*alpha.cast::<f32>(), *beta.cast::<f32>()) };
+        let call = Call::Matmul {
+            a: a as u64,
+            b: b as u64,
+            c: c as u64,
+            d: d as u64,
+            a_layout: a_layout as usize,
+            b_layout: b_layout as usize,
+            d_layout: d_layout as usize,
+            alpha: alpha_f32,
+            beta: beta_f32,
+            algorithm: algo_data[0],
+            workspace: workspace as u64,
+            workspace_bytes,
+            stream: stream as usize,
         };
         let status = record(call);
         STATE.with(|state| {
@@ -1980,80 +1418,50 @@ pub(crate) mod mock {
         })
     }
 
+    const API: CublasLtApi = CublasLtApi {
+        create,
+        destroy,
+        status_name,
+        status_string,
+        get_version: Some(get_version),
+        desc_create,
+        desc_destroy,
+        desc_set_attribute,
+        layout_create,
+        layout_destroy,
+        layout_set_attribute: Some(layout_set_attribute),
+        preference_create,
+        preference_destroy,
+        preference_set_attribute,
+        heuristic,
+        matmul,
+        algo_config_set_attribute: Some(algo_config_set_attribute),
+        algo_check: Some(algo_check),
+    };
+
     pub(crate) fn library() -> Rc<CublasLt> {
-        library_with_layout_api(Some(layout_set_attribute))
+        CublasLt::from_api(API)
     }
 
     pub(crate) fn library_without_layout_api() -> Rc<CublasLt> {
-        library_with_layout_api(None)
-    }
-
-    fn library_with_layout_api(layout_set_attribute: Option<SetAttribute>) -> Rc<CublasLt> {
         CublasLt::from_api(CublasLtApi {
-            create,
-            destroy,
-            status_name,
-            status_string,
-            get_version: Some(get_version),
-            desc_create,
-            desc_destroy,
-            desc_set_attribute,
-            layout_create,
-            layout_destroy,
-            layout_set_attribute,
-            preference_create,
-            preference_destroy,
-            preference_set_attribute,
-            heuristic,
-            matmul,
-            algo_config_set_attribute: Some(algo_config_set_attribute),
-            algo_check: Some(algo_check),
+            layout_set_attribute: None,
+            ..API
         })
     }
 
     pub(crate) fn library_without_splitk_api() -> Rc<CublasLt> {
         CublasLt::from_api(CublasLtApi {
-            create,
-            destroy,
-            status_name,
-            status_string,
-            get_version: Some(get_version),
-            desc_create,
-            desc_destroy,
-            desc_set_attribute,
-            layout_create,
-            layout_destroy,
-            layout_set_attribute: Some(layout_set_attribute),
-            preference_create,
-            preference_destroy,
-            preference_set_attribute,
-            heuristic,
-            matmul,
             algo_config_set_attribute: None,
             algo_check: None,
+            ..API
         })
     }
 
     pub(crate) fn library_without_version_api() -> Rc<CublasLt> {
         CublasLt::from_api(CublasLtApi {
-            create,
-            destroy,
-            status_name,
-            status_string,
             get_version: None,
-            desc_create,
-            desc_destroy,
-            desc_set_attribute,
-            layout_create,
-            layout_destroy,
-            layout_set_attribute: Some(layout_set_attribute),
-            preference_create,
-            preference_destroy,
-            preference_set_attribute,
-            heuristic,
-            matmul,
-            algo_config_set_attribute: Some(algo_config_set_attribute),
-            algo_check: Some(algo_check),
+            ..API
         })
     }
 }

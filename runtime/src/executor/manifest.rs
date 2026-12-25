@@ -71,7 +71,7 @@ pub(super) fn cubin_image(path: &Path) -> Result<CubinImage, ExecutorError> {
             return read();
         };
         // Different paths can be read and hashed concurrently. A given path has
-        // one loading slot, shared by rank 0, rank 1 and the drafter.
+        // one loading slot, shared by the target and the drafter.
         let slot = cache
             .0
             .lock()
@@ -114,6 +114,11 @@ pub(crate) const DEFAULT_VARIANT: &str = "default";
 pub(crate) const DUAL_W13_GLOBAL_SCALE_KEY: &str = "dual_w13_global_scale";
 
 impl KernelSpec {
+    /// The build of this kernel named `name`, if the set has one.
+    pub(super) fn variant(&self, name: &str) -> Option<&KernelSpec> {
+        self.variants.iter().find(|build| build.name == name)
+    }
+
     pub(crate) fn dual_w13_global_scale(&self) -> Result<bool, ExecutorError> {
         self.dual_w13_global_scale_labeled(&self.name)
     }
@@ -138,11 +143,7 @@ pub(crate) struct KernelArgument {
 impl KernelManifest {
     pub(super) fn read_native(directory: &Path, pack: &str) -> Result<Self, ExecutorError> {
         let path = directory.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let manifest = Self::parse_any(&text)?;
+        let manifest = Self::parse_any(&super::read_text(&path)?)?;
         if !manifest.is_native_cuda() {
             return Err(ExecutorError::Manifest(format!(
                 "{pack} kernel set must use sm80-cuda-kernels/v1 format"
@@ -217,8 +218,8 @@ impl KernelManifest {
         let manifest = Self::parse_any(text)?;
         // Layer-0 builds have 18 kernels, PLE, MoE alignment, the final-head argmax, two
         // BF16 GEMV split-K stages, five fused-HC stages, two fused-GDN stages, three
-        // chunk-prefill GDN stages, the small-GEMM split-K stage, the commit restore, the
-        // drafter's hidden norm, and up to five optional Wave Q27 k8 entries.
+        // chunk-prefill GDN stages, the small-GEMM split-K stage, the commit restore, and up
+        // to five optional Wave Q27 k8 entries. Older builds also have a drafter hidden norm.
         if manifest.native_cuda || !(18..=42).contains(&manifest.kernels.len()) {
             return Err(ExecutorError::Manifest(format!(
                 "expected 18..=42 kernels, found {}",
@@ -412,6 +413,9 @@ fn compiled_kernel(
             }
         }
     }
+    let bad_digest = || {
+        ExecutorError::Manifest("kernel SHA-256 must be 64 lowercase hexadecimal digits".to_owned())
+    };
     let spec = KernelSpec {
         constexprs,
         grid: Grid::parse(string(required(entry, "grid")?, "kernel.grid")?)?,
@@ -419,7 +423,8 @@ fn compiled_kernel(
         entry_symbol: string(required(entry, "entry_symbol")?, "kernel.entry_symbol")?.to_owned(),
         arguments,
         cubin,
-        sha256: parse_sha256(string(required(entry, "sha256")?, "kernel.sha256")?)?,
+        sha256: parse_sha256(string(required(entry, "sha256")?, "kernel.sha256")?)
+            .ok_or_else(bad_digest)?,
         num_warps,
         shared_memory_bytes,
         variants: Vec::new(),
@@ -432,22 +437,20 @@ fn compiled_kernel(
     Ok(spec)
 }
 
-fn parse_sha256(text: &str) -> Result<[u8; 32], ExecutorError> {
+/// The digest written as 64 lowercase hexadecimal digits, or None for any other text.
+pub(crate) fn parse_sha256(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64
         || !text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(ExecutorError::Manifest(
-            "kernel SHA-256 must be 64 lowercase hexadecimal digits".to_owned(),
-        ));
+        return None;
     }
     let mut digest = [0; 32];
     for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
-            .map_err(|_| ExecutorError::Manifest("invalid kernel SHA-256".to_owned()))?;
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
     }
-    Ok(digest)
+    Some(digest)
 }
 
 fn required<'a>(object: &'a BTreeMap<String, Json>, key: &str) -> Result<&'a Json, ExecutorError> {
