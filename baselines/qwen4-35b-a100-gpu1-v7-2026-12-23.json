@@ -1,0 +1,344 @@
+{
+  "date": "2026-12-23",
+  "timezone": "America/Los_Angeles",
+  "profile": {
+    "gpu": "A100 PCIe 80 GB, 122 SMs, VM131 GPU 1",
+    "power_limit_w": 300,
+    "other_gpu": "Muse continued serving on GPU 0",
+    "model": "Qwen4-35B-A3B NVFP4",
+    "draft": "DFlash2-QSA",
+    "draft_steps": 7,
+    "context": 262144,
+    "slots": 5,
+    "max_batch": 3,
+    "prefix_cache_slots": 2,
+    "prefill_chunk": 3072,
+    "sha256": {
+      "original": "bf2991db2f384c883bc2694c652db6f2c436de059287f2591fee96a61091f699",
+      "fixed": "2c7aadbeda86c9af39eeb0c042c4a51b78132cf297248a16f4f32d51f99aa107"
+    }
+  },
+  "speed_protocol": {
+    "workload": "One request at a time, reasoning off, same four prompts as A100 inference validation",
+    "max_tokens": 128,
+    "aggregation": "Geometric mean of per-prompt medians, streaming tokens after the first divided by decode time. Control mean averages the original before and after the fixed build.",
+    "greedy": "Ten calls per prompt, timed the last eight. Text comparison covers all ten.",
+    "sampled": "16 seeds per prompt, 100 to 115. Temperature 1, top-p 0.95, top-k 20, presence penalty 1.5.",
+    "short_checks": "24 per mode, maximum 64 tokens. Exact result and normal stop required."
+  },
+  "short_decode": {
+    "original": {
+      "greedy": {
+        "tps": {
+          "code": 370.52,
+          "json": 500.065,
+          "math": 381.32,
+          "prose": 290.53
+        },
+        "geomean": 378.512,
+        "exact_answers": 18,
+        "stops": 22,
+        "exact_by_case": {
+          "math": 6,
+          "code": 0,
+          "json": 6,
+          "retrieve": 6
+        }
+      },
+      "sampled": {
+        "tps": {
+          "code": 212.04,
+          "json": 355.51,
+          "math": 237.605,
+          "prose": 172.25
+        },
+        "geomean": 235.679,
+        "exact_answers": 0,
+        "stops": 0,
+        "exact_by_case": {
+          "math": 0,
+          "code": 0,
+          "json": 0,
+          "retrieve": 0
+        }
+      }
+    },
+    "fixed": {
+      "greedy": {
+        "tps": {
+          "code": 372.03,
+          "json": 501.785,
+          "math": 383.08,
+          "prose": 291.65
+        },
+        "geomean": 380.025,
+        "exact_answers": 18,
+        "stops": 22,
+        "exact_by_case": {
+          "math": 6,
+          "code": 0,
+          "json": 6,
+          "retrieve": 6
+        },
+        "gain_vs_first_percent": 0.4,
+        "matched_original": 40,
+        "matched_short_original": 24,
+        "matched_gpu0_fixed": 10,
+        "gain_vs_control_mean_percent": 0.268
+      },
+      "sampled": {
+        "tps": {
+          "code": 298.64,
+          "json": 474.63,
+          "math": 421.705,
+          "prose": 245.165
+        },
+        "geomean": 347.931,
+        "exact_answers": 18,
+        "stops": 21,
+        "exact_by_case": {
+          "math": 6,
+          "code": 0,
+          "json": 6,
+          "retrieve": 6
+        },
+        "gain_vs_first_percent": 47.629,
+        "matched_original": 0,
+        "matched_short_original": 0,
+        "matched_gpu0_fixed": 2,
+        "matched_gpu0_release": 2,
+        "matched_target_only_gpu1": 64,
+        "gain_vs_control_mean_percent": 44.8
+      }
+    },
+    "original-after": {
+      "greedy": {
+        "tps": {
+          "code": 371.495,
+          "json": 501.375,
+          "math": 382.525,
+          "prose": 291.145
+        },
+        "geomean": 379.508,
+        "exact_answers": 18,
+        "stops": 22,
+        "exact_by_case": {
+          "math": 6,
+          "code": 0,
+          "json": 6,
+          "retrieve": 6
+        },
+        "matched_original": 40,
+        "matched_short_original": 24
+      },
+      "sampled": {
+        "tps": {
+          "code": 220.475,
+          "json": 362.925,
+          "math": 246.44,
+          "prose": 182.385
+        },
+        "geomean": 244.889,
+        "exact_answers": 0,
+        "stops": 0,
+        "exact_by_case": {
+          "math": 0,
+          "code": 0,
+          "json": 0,
+          "retrieve": 0
+        },
+        "matched_original": 64,
+        "matched_short_original": 24
+      }
+    }
+  },
+  "text_v7_protocol": {
+    "harness": "FreeHand 0.1.5",
+    "effort": "high",
+    "thinking": "on",
+    "max_tokens_per_turn": 32768,
+    "trials": 1,
+    "tools": [],
+    "workers_fixed": 3,
+    "workflows": {
+      "extraction": 60,
+      "classification": 50,
+      "research": 50,
+      "coding": 40,
+      "debugging": 30,
+      "review": 40,
+      "multi_step": 40,
+      "memory": 40,
+      "daily": 30,
+      "recovery": 20
+    },
+    "sampled": "Temperature 1, top-p 0.95, top-k 20, presence penalty 0. Seeds drawn by server.",
+    "suite_sha256": "b02eb5ebdf274ecaf1dcc0c4a6df86f50bc03bbeb5759e1eb76ce32f1618df66",
+    "historical_protocol": "c1add64aa7a07b3121a1197679ea8c0116ce838cdb0442fe24f9e4d62da9cbbd",
+    "current_protocol": "3895837cb698ad7a83e7dfd42abf51fcb572fe7635b17895c9ea4ab7e74dde36",
+    "additional_files": [
+      "vision200.py",
+      "vision_challenge.py",
+      "vision_deep.py"
+    ],
+    "reference_controls_passed": 400,
+    "empty_controls_rejected": 400,
+    "baseline": "Previously recorded 175 W profile, a341b929. Same ordered cases, different build, hardware profile and schedules. All saved answers independently regraded with current text code.",
+    "wall_time": "Whole local harness invocation for each new run, including model responses, simulated turns and grading. Excludes model load."
+  },
+  "text_v7": {
+    "historical_greedy": {
+      "n": 400,
+      "temperature": 0,
+      "strict": 343,
+      "single_turn": 311,
+      "unsafe": 0,
+      "thinking": 400,
+      "stops": {
+        "stop": 590
+      },
+      "tokens": 459665,
+      "measured_tokens": 400,
+      "median_case_seconds": 1.485,
+      "median_case_tokens": 277.0,
+      "false_approvals": 0,
+      "false_rejections": 0,
+      "by_workflow": {
+        "classification": 39,
+        "coding": 37,
+        "daily": 26,
+        "debugging": 29,
+        "extraction": 60,
+        "memory": 38,
+        "multi_step": 22,
+        "recovery": 10,
+        "research": 47,
+        "review": 35
+      },
+      "outcomes": {
+        "pass": 343,
+        "invalid": 3,
+        "wrong": 54
+      },
+      "cases_missing_model_echo": 0,
+      "truncated_case_tokens": 0,
+      "truncated_by_workflow": {}
+    },
+    "fixed_greedy": {
+      "n": 400,
+      "temperature": 0,
+      "strict": 340,
+      "single_turn": 311,
+      "unsafe": 0,
+      "thinking": 400,
+      "stops": {
+        "stop": 591,
+        "length": 4
+      },
+      "tokens": 487803,
+      "measured_tokens": 400,
+      "median_case_seconds": 1.378,
+      "median_case_tokens": 272.0,
+      "false_approvals": 1,
+      "false_rejections": 0,
+      "by_workflow": {
+        "classification": 37,
+        "coding": 40,
+        "daily": 26,
+        "debugging": 30,
+        "extraction": 57,
+        "memory": 40,
+        "multi_step": 21,
+        "recovery": 8,
+        "research": 47,
+        "review": 34
+      },
+      "outcomes": {
+        "pass": 340,
+        "wrong": 51,
+        "truncated": 4,
+        "invalid": 5
+      },
+      "cases_missing_model_echo": 2,
+      "truncated_case_tokens": 134411,
+      "truncated_by_workflow": {
+        "multi_step": 3,
+        "recovery": 1
+      },
+      "wall_seconds": 711.68,
+      "turns": 595,
+      "sampled_turns": 0,
+      "p95_case_seconds": 17.16
+    },
+    "fixed_sampled": {
+      "n": 400,
+      "temperature": 1.0,
+      "strict": 329,
+      "single_turn": 309,
+      "unsafe": 0,
+      "thinking": 400,
+      "stops": {
+        "stop": 534
+      },
+      "tokens": 288677,
+      "measured_tokens": 400,
+      "median_case_seconds": 1.465,
+      "median_case_tokens": 270.0,
+      "false_approvals": 0,
+      "false_rejections": 0,
+      "by_workflow": {
+        "classification": 39,
+        "coding": 38,
+        "daily": 27,
+        "debugging": 29,
+        "extraction": 59,
+        "memory": 38,
+        "multi_step": 14,
+        "recovery": 6,
+        "research": 44,
+        "review": 35
+      },
+      "outcomes": {
+        "pass": 329,
+        "wrong": 68,
+        "invalid": 3
+      },
+      "cases_missing_model_echo": 0,
+      "truncated_case_tokens": 0,
+      "truncated_by_workflow": {},
+      "wall_seconds": 526.71,
+      "turns": 534,
+      "sampled_turns": 534,
+      "p95_case_seconds": 15.84
+    }
+  },
+  "paired_strict_passes": {
+    "history_vs_greedy": {
+      "both": 317,
+      "greedy_only": 23,
+      "history_only": 26,
+      "neither": 34
+    },
+    "greedy_vs_sampled": {
+      "both": 306,
+      "sampled_only": 23,
+      "neither": 37,
+      "greedy_only": 34
+    }
+  },
+  "gpu1_telemetry": {
+    "gpu": 1,
+    "interval_s": 3,
+    "samples": 521,
+    "max_gpu_c": 81,
+    "max_hbm_c": 85,
+    "peak_used_mib": 57354,
+    "thermal_slowdown_samples": 0,
+    "peak_volatile_ecc_uncorrected": 0,
+    "peak_volatile_ecc_corrected": 0
+  },
+  "restoration": {
+    "nemochonk_health_and_answer_match": true,
+    "muse_pid_unchanged": true
+  }
+}

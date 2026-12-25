@@ -1,0 +1,78 @@
+{
+  "schema": "qwen38-27b-cmp170hx-champion/v1",
+  "date": "2026-12-18",
+  "branch": "t3/nemochonk-sm80",
+  "hardware": {
+    "host": "vm131",
+    "gpu": "1x NVIDIA GA100 CMP 170HX (SM80, 74 SMs, 32 MiB L2, 64 GiB HBM2e, 175 W power cap, GPU 0)",
+    "power_limit_w": 175,
+    "calibrated_hbm2e_gb_s": {
+      "100_mib_copy": 1329.9,
+      "200_mib_copy": 1462.9,
+      "378_mib_copy": 1512.0,
+      "2544_mib_copy": 1583.6
+    },
+    "calibrated_175w_cublaslt_bf16_tflops": 149.8,
+    "sustained_decode_sm_mhz": 1250,
+    "sustained_decode_power_w": 175.5,
+    "sustained_decode_temp_c": 38
+  },
+  "model": {
+    "target_repo": "unsloth/Qwen3.8-27B-NVFP4",
+    "drafter_repo": "z-lab/Qwen3.8-27B-DFlash2",
+    "architecture": "64L hybrid dense (48 GDN + 16 Gated GQA, H=5120, I=17408, V=248320); Unsloth Dynamic V3.0 (layers 0..55 NVFP4 MLP, layers 56..63 per-row FP8 MLP, all attn/GDN/lm_head FP8) + 5L SWA DFlash2 block-8 drafter",
+    "serving_engine": "sm80-qwen38-27b-serve",
+    "custom_sm80_kernels": 31,
+    "ptxas_stack_and_spill_bytes": 0,
+    "gpu_parity_groups_passed": "10/10",
+    "marlin_acceleration": {
+      "nvfp4_mlp_56l": "marlin_moe_fast_v17 (100% lossless NVFP4 repack, dual_scale=true, fused_swiglu=true, dp_v2=true, m8_grid4=true)",
+      "dense_fp8_64l": "marlin_dense_v17 W8A16 (StreamK4 / SK4Wide)",
+      "dflash2_5l": "marlin_dense_v17 W4G128 (U4G128)",
+      "gdn_in_proj_ab_m8": "cuBLASLt BF16 prewarmed",
+      "prefill_chunk_tokens": 2048,
+      "gqa_prefill": "SM80 BF16 Tensor-Core FlashAttention-2 (Br=32, Bc=32, sigmoid gate)",
+      "gqa_decode": "SM80 BF16 Tensor-Core single-pass multi-token Split-KV",
+      "gdn_prefill": "SM80 BF16 Tensor-Core Chunk-64 WY + ldmatrix.x4"
+    }
+  },
+  "memory_and_startup": {
+    "load_time_s": 19.36,
+    "measured_vram_gib": 45.34,
+    "max_context": 65536
+  },
+  "baseline_vs_champion_175w": {
+    "prefill_2k_tok_s": {
+      "baseline": 921.6,
+      "champion": 2357.6,
+      "speedup": 2.56,
+      "pct_calibrated_175w_serving_ceiling": 95.8
+    },
+    "prefill_3_5k_tok_s": {
+      "baseline": 921.6,
+      "champion": 2232.3,
+      "speedup": 2.42
+    },
+    "dflash2_decode_tok_s_math_think": {
+      "baseline": 58.29,
+      "champion": 197.65,
+      "speedup": 3.39,
+      "baseline_ms_per_round": 85.8,
+      "champion_ms_per_round": 26.14,
+      "tokens_per_round": 5.2
+    },
+    "dflash2_decode_tok_s_2k_ctx": {
+      "champion": 203.65
+    },
+    "dflash2_decode_tok_s_3_5k_ctx": {
+      "baseline": 57.28,
+      "champion": 180.11,
+      "speedup": 3.14
+    },
+    "standalone_lm_head_fp8_m1_gb_s": {
+      "achieved": 1578.27,
+      "pct_hbm_peak_175w": 99.37
+    },
+    "greedy_parity_k0_vs_k7": "exact_match_156_of_156_tokens"
+  }
+}

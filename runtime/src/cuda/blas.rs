@@ -167,6 +167,9 @@ pub struct CublasLtAlgoEntry {
     pub cublaslt_version: u64,
     pub sm_major: i32,
     pub sm_minor: i32,
+    /// Streaming multiprocessor count of the GPU where this algorithm was tuned.
+    /// `None` denotes legacy pre-A100 CMP 170HX (74-SM) tuning tables.
+    pub sm_count: Option<u32>,
     pub algo_data: [u64; 8],
     pub workspace_bytes: usize,
 }
@@ -229,6 +232,16 @@ impl CublasLtTuning {
                 .ok_or_else(|| format!("entry[{idx}].cublaslt_version must be a u64"))?;
             let sm_major = i32_field("sm_major")?;
             let sm_minor = i32_field("sm_minor")?;
+            let sm_count = match entry.get("sm_count") {
+                Some(Value::Null) | None => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|v| *v > 0)
+                        .ok_or_else(|| format!("entry[{idx}].sm_count must be a positive u32"))?,
+                ),
+            };
             let raw_algo = entry
                 .get("algo_data")
                 .and_then(Value::as_array)
@@ -255,6 +268,7 @@ impl CublasLtTuning {
                 cublaslt_version,
                 sm_major,
                 sm_minor,
+                sm_count,
                 algo_data,
                 workspace_bytes,
             });
@@ -265,17 +279,23 @@ impl CublasLtTuning {
     pub fn to_json(&self) -> String {
         let value = json!({
             "format": CUBLASLT_TUNING_FORMAT,
-            "entries": self.entries.iter().map(|entry| json!({
-                "m": entry.m,
-                "n": entry.n,
-                "k": entry.k,
-                "compute_mode": entry.compute_mode,
-                "cublaslt_version": entry.cublaslt_version,
-                "sm_major": entry.sm_major,
-                "sm_minor": entry.sm_minor,
-                "algo_data": entry.algo_data,
-                "workspace_bytes": entry.workspace_bytes,
-            })).collect::<Vec<_>>(),
+            "entries": self.entries.iter().map(|entry| {
+                let mut obj = json!({
+                    "m": entry.m,
+                    "n": entry.n,
+                    "k": entry.k,
+                    "compute_mode": entry.compute_mode,
+                    "cublaslt_version": entry.cublaslt_version,
+                    "sm_major": entry.sm_major,
+                    "sm_minor": entry.sm_minor,
+                    "algo_data": entry.algo_data,
+                    "workspace_bytes": entry.workspace_bytes,
+                });
+                if let Some(sc) = entry.sm_count {
+                    obj["sm_count"] = json!(sc);
+                }
+                obj
+            }).collect::<Vec<_>>(),
         });
         serde_json::to_string_pretty(&value).expect("JSON values serialize") + "\n"
     }
@@ -1510,6 +1530,7 @@ impl<'ctx> Blas<'ctx> {
     ) -> Result<CublasLtLoadReport> {
         self.context.make_current()?;
         let info = self.context.device_info();
+        let live_sm_count = self.context.sm_count();
         let runtime_version = self.library.version();
         let mut report = CublasLtLoadReport::default();
 
@@ -1545,6 +1566,25 @@ impl<'ctx> Blas<'ctx> {
                 );
                 report.skipped_metadata += 1;
                 continue;
+            }
+            match entry.sm_count {
+                Some(entry_sms) if entry_sms != live_sm_count => {
+                    eprintln!(
+                        "cublaslt-tuning: skipping shape=[{},{},{}]: SM count mismatch (file={} SMs, runtime={} SMs)",
+                        entry.m, entry.n, entry.k, entry_sms, live_sm_count
+                    );
+                    report.skipped_metadata += 1;
+                    continue;
+                }
+                None if live_sm_count != 74 => {
+                    eprintln!(
+                        "cublaslt-tuning: skipping shape=[{},{},{}]: legacy 74-SM table missing sm_count on {}-SM GPU (re-tune required)",
+                        entry.m, entry.n, entry.k, live_sm_count
+                    );
+                    report.skipped_metadata += 1;
+                    continue;
+                }
+                _ => {}
             }
             if runtime_version == 0 || entry.cublaslt_version != runtime_version {
                 eprintln!(
@@ -1590,6 +1630,7 @@ impl<'ctx> Blas<'ctx> {
     /// Exports all cached plans in deterministic `(m, n, k)` order with runtime metadata.
     pub fn export_tuning(&self) -> CublasLtTuning {
         let info = self.context.device_info();
+        let sm_count = Some(self.context.sm_count());
         let cublaslt_version = self.library.version();
         let plans = self.plans.borrow();
         let mut keys: Vec<[u32; 3]> = plans.keys().copied().collect();
@@ -1606,6 +1647,7 @@ impl<'ctx> Blas<'ctx> {
                     cublaslt_version,
                     sm_major: info.compute_capability_major,
                     sm_minor: info.compute_capability_minor,
+                    sm_count,
                     algo_data: plan.algorithm().data,
                     workspace_bytes: plan.workspace_bytes,
                 }

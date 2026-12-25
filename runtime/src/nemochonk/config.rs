@@ -259,8 +259,8 @@ impl NemoChonkConfig {
             0
         };
 
-        // GDP recurrent + conv state (+ 4 rollback snapshots when MTP enabled)
-        let snap_mult = if load_mtp { 5 } else { 1 };
+        // GDP recurrent + conv state (+ 3 rollback snapshots when MTP enabled = 4 total copies)
+        let snap_mult = if load_mtp { 4 } else { 1 };
         let gdp_state_per_layer =
             self.gdp.n_v_heads * self.gdp.v_head_dim * self.gdp.qk_head_dim * 4
                 + (gdp_q + gdp_k + gdp_v) * (self.gdp.conv_kernel_size - 1) * 2;
@@ -300,6 +300,7 @@ impl NemoChonkConfig {
             total_vram_bytes,
             host_embed_bytes,
             fits_64gib_cmp170hx: total_vram_bytes <= 64usize * 1024 * 1024 * 1024,
+            fits_80gib_a100: total_vram_bytes <= 80usize * 1024 * 1024 * 1024,
         })
     }
 }
@@ -317,6 +318,7 @@ pub struct NemoChonkFootprint {
     pub total_vram_bytes: usize,
     pub host_embed_bytes: usize,
     pub fits_64gib_cmp170hx: bool,
+    pub fits_80gib_a100: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -566,27 +568,65 @@ impl ShardedSafetensors {
     }
 
     pub fn read_bf16_u16(&self, name: &str) -> Result<(TensorMeta, Vec<u16>), String> {
-        let (meta, bytes) = self.read_raw(name)?;
+        let meta = self.meta(name)?.clone();
         if meta.dtype != "BF16" {
             return Err(format!("expected BF16 for {name}, got {}", meta.dtype));
         }
-        let mut out = vec![0u16; bytes.len() / 2];
-        for (i, ch) in bytes.chunks_exact(2).enumerate() {
-            out[i] = u16::from_le_bytes([ch[0], ch[1]]);
+        if meta.byte_len % 2 != 0 {
+            return Err(format!("odd BF16 byte_len {} for {name}", meta.byte_len));
         }
-        Ok((meta, out))
+        #[cfg(target_endian = "little")]
+        {
+            let mut out = vec![0u16; meta.byte_len / 2];
+            // SAFETY: out is uniquely owned, aligned u16 storage with length meta.byte_len bytes.
+            let dst_bytes = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, meta.byte_len)
+            };
+            self.shard_files[meta.shard_idx]
+                .read_exact_at(dst_bytes, meta.data_offset)
+                .map_err(|e| format!("pread {name}: {e}"))?;
+            Ok((meta, out))
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let (meta, bytes) = self.read_raw(name)?;
+            let mut out = vec![0u16; bytes.len() / 2];
+            for (i, ch) in bytes.chunks_exact(2).enumerate() {
+                out[i] = u16::from_le_bytes([ch[0], ch[1]]);
+            }
+            Ok((meta, out))
+        }
     }
 
     pub fn read_f32(&self, name: &str) -> Result<(TensorMeta, Vec<f32>), String> {
-        let (meta, bytes) = self.read_raw(name)?;
+        let meta = self.meta(name)?.clone();
         if meta.dtype != "F32" {
             return Err(format!("expected F32 for {name}, got {}", meta.dtype));
         }
-        let mut out = vec![0f32; bytes.len() / 4];
-        for (i, ch) in bytes.chunks_exact(4).enumerate() {
-            out[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        if meta.byte_len % 4 != 0 {
+            return Err(format!("unaligned F32 byte_len {} for {name}", meta.byte_len));
         }
-        Ok((meta, out))
+        #[cfg(target_endian = "little")]
+        {
+            let mut out = vec![0f32; meta.byte_len / 4];
+            // SAFETY: out is uniquely owned, aligned f32 storage with length meta.byte_len bytes.
+            let dst_bytes = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, meta.byte_len)
+            };
+            self.shard_files[meta.shard_idx]
+                .read_exact_at(dst_bytes, meta.data_offset)
+                .map_err(|e| format!("pread {name}: {e}"))?;
+            Ok((meta, out))
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let (meta, bytes) = self.read_raw(name)?;
+            let mut out = vec![0f32; bytes.len() / 4];
+            for (i, ch) in bytes.chunks_exact(4).enumerate() {
+                out[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            }
+            Ok((meta, out))
+        }
     }
 
     pub fn read_u8(&self, name: &str) -> Result<(TensorMeta, Vec<u8>), String> {

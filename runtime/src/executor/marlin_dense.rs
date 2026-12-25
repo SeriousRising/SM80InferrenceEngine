@@ -396,6 +396,23 @@ pub(crate) struct MarlinDenseBackend<'ctx> {
     dequant_bf16: Option<DeviceBuffer<'ctx, u16>>,
 }
 
+/// Dispatch policy for Qwen3.8-27B W8A16 `M<=8` decode/verify GEMMs (`H=5120`, `N=1024..17408`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Qwen38DenseMode {
+    /// Default: use self-cleaning parallel `Split-K=4` (`SK4`) whenever `N/64 < 3 * sms`
+    /// (covers `N=1024, 5120, 6144, 10240, 12288` on 74-SM CMP 170HX, eliminating 1-2 CTA/SM
+    /// wave-tail stalls with zero spin-waiting) and zero-lock `k128_n64_t128_s3` for wider `N`.
+    #[default]
+    Sk4Wide,
+    /// Use `SK4` for every shape whose `N/64` fits `locks` and `c_tmp` (including `N=17408`).
+    Sk4All,
+    /// Use full `sms * allow` (4 CTAs/SM = 296 on 74 SMs) Stream-K `k128_n64_t128_s3` for
+    /// `N/64 >= sms` (zero wave tail) and `SK4` for narrow `N/64 < sms`.
+    StreamK4,
+    /// Unmodified [`MarlinDenseBackend::select_for_workspace`] behavior.
+    Legacy,
+}
+
 pub(crate) struct MarlinDenseLaunch<'a, 'ctx> {
     pub spec: &'a KernelSpec,
     pub function: &'a Function<'ctx>,
@@ -403,7 +420,45 @@ pub(crate) struct MarlinDenseLaunch<'a, 'ctx> {
     pub shared_memory: u32,
 }
 
+/// Optional kernel families present in a `marlin_dense` pack's `manifest.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MarlinDenseCapabilities {
+    pub fast_decode: bool,
+    pub sk4_decode: bool,
+    pub w4a16: bool,
+    pub quantize_bf16_rows: bool,
+}
+
 impl<'ctx> MarlinDenseBackend<'ctx> {
+    /// Inspects `manifest.json` in `directory` without touching the GPU to discover which
+    /// optional `marlin_dense` kernel families are built in this pack.
+    pub fn probe_capabilities(directory: &Path) -> Result<MarlinDenseCapabilities, ExecutorError> {
+        let path = directory.join("manifest.json");
+        let text = std::fs::read_to_string(&path).map_err(|source| ExecutorError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let manifest = KernelManifest::parse_any(&text)?;
+        let names: std::collections::HashSet<&str> = manifest
+            .kernels
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect();
+        Ok(MarlinDenseCapabilities {
+            fast_decode: FAST_DECODE_GEMM_NAMES.iter().all(|n| names.contains(n)),
+            sk4_decode: names.contains(SK4_DECODE_GEMM_NAME),
+            w4a16: U4_GEMMS
+                .iter()
+                .map(|cfg| cfg.0)
+                .chain(U4_PREPROCESS)
+                .all(|n| names.contains(n)),
+            quantize_bf16_rows: names.contains(QUANTIZE_BF16_ROWS),
+        })
+    }
+
+    pub fn has_u4(&self) -> bool {
+        !self.u4_gemms.is_empty()
+    }
     /// Locks hold `sms * 4` i32 entries (all zeroed; Unit OO's lock bug
     /// was zeroing fewer) plus the FP32 reduce buffer upstream sizes
     /// as `sms * min(round_up_16(M), 64) * max_thread_n`: M = 16 for
@@ -421,9 +476,9 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
     }
 
     /// Secondary workspace bytes (`aux_locks` + `aux_c_tmp`) allocated only when
-    /// `--mtp-fc-overlap` is active on the MTP drafter (~385 KiB on 74-SM GPUs).
+    /// `--mtp-fc-overlap` is active on the MTP drafter (~385 KiB on 74-SM GPUs, scaled by `sms`).
     pub fn aux_workspace_bytes(sms: i32) -> usize {
-        aux_locks_elements(sms) * 4 + AUX_C_TMP_ELEMENTS * 4
+        aux_locks_elements(sms) * 4 + aux_c_tmp_elements(sms) * 4
     }
 
     /// Total device scratch bytes including optional secondary `--mtp-fc-overlap` workspace.
@@ -863,7 +918,7 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         let (aux_locks, aux_c_tmp) = if allocate_aux_workspace {
             (
                 Some(ctx.allocate(aux_locks_elements(sms))?),
-                Some(ctx.allocate(AUX_C_TMP_ELEMENTS)?),
+                Some(ctx.allocate(aux_c_tmp_elements(sms))?),
             )
         } else {
             (None, None)
@@ -961,8 +1016,8 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
         k: u32,
     ) -> Result<MarlinDenseLaunch<'_, 'ctx>, ExecutorError> {
         let index = match m {
-            1..=8 if n / 64 < self.sms as u32 => 1,
             1..=8 if n >= 65_536 => 2,
+            1..=8 if n / 128 < (self.sms as u32).saturating_mul(2) => 1,
             1..=8 => 0,
             9..=16 => 3,
             17..=32 => 4,
@@ -1129,6 +1184,111 @@ impl<'ctx> MarlinDenseBackend<'ctx> {
             grid,
             shared_memory: self.max_shared as u32,
         })
+    }
+
+    /// Qwen3.8-27B `M<=8` dense W8A16 selector (`H=5120`, `N=1024..17408`).
+    ///
+    /// Stock [`Self::select_for_workspace`] only enables `SK4` for `N/64 < sms` (built for
+    /// Qwen4's `N=2560`), leaving `N=5120` (`80` CTAs = `1.08` waves on 74 SMs, 54% wave util),
+    /// `N=6144` (`96` CTAs = `1.30` waves), and `N=10240` (`160` CTAs = `2.16` waves) stuck in
+    /// low-occupancy partial waves. This selector dispatches self-cleaning `SK4` (4 CTAs/SM,
+    /// zero spin-waiting) or full-grid Stream-K per `mode` without affecting Qwen4 paths.
+    pub(crate) fn select_for_qwen38_dense(
+        &self,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        mode: Qwen38DenseMode,
+    ) -> Result<MarlinDenseLaunch<'_, 'ctx>, ExecutorError> {
+        if mode == Qwen38DenseMode::Legacy
+            || !(1..=8).contains(&prob_m)
+            || self.forced_decode_config.is_some()
+        {
+            return self.select_for_workspace(prob_m, prob_n, prob_k, false);
+        }
+        let (c_tmp_buf, locks_buf) = self.workspace_buffers(false)?;
+        let c_tmp_len = c_tmp_buf.len();
+        let locks_len = locks_buf.len();
+        let sms_u32 = self.sms as u32;
+        let sk4_n_tiles = (prob_n / 64) as usize;
+        let sk4_c_tmp_needed = sk4_n_tiles * SK4_SPLIT_K as usize * 8 * 64;
+        let sk4_fits = self.sk4_decode
+            && prob_n >= 1024
+            && prob_n.is_multiple_of(64)
+            && prob_k >= 512
+            && prob_k.is_multiple_of(128)
+            && c_tmp_len >= sk4_c_tmp_needed
+            && locks_len >= sk4_n_tiles;
+
+        match mode {
+            Qwen38DenseMode::Sk4Wide => {
+                if sk4_fits
+                    && (prob_n / 64) < sms_u32.saturating_mul(3)
+                    && let Some(launch) = select_sk4_decode(
+                        self.sk4_decode_gemm.as_ref(),
+                        &self.functions,
+                        self.max_shared,
+                        prob_n,
+                    )
+                {
+                    return Ok(launch);
+                }
+            }
+            Qwen38DenseMode::Sk4All => {
+                if sk4_fits
+                    && let Some(launch) = select_sk4_decode(
+                        self.sk4_decode_gemm.as_ref(),
+                        &self.functions,
+                        self.max_shared,
+                        prob_n,
+                    )
+                {
+                    return Ok(launch);
+                }
+            }
+            Qwen38DenseMode::StreamK4 => {
+                if sk4_fits
+                    && (prob_n / 64) < sms_u32
+                    && let Some(launch) = select_sk4_decode(
+                        self.sk4_decode_gemm.as_ref(),
+                        &self.functions,
+                        self.max_shared,
+                        prob_n,
+                    )
+                {
+                    return Ok(launch);
+                }
+                if self.fast_decode
+                    && (prob_n / 64) >= sms_u32
+                    && let Some(cfg) = self
+                        .fast_decode_gemms
+                        .iter()
+                        .find(|cfg| cfg.spec.name == "marlin_dense_u8_m8_k128_n64_t128_s3")
+                    && let Some(allow) = fast_decode_ctas_per_sm(
+                        &cfg.spec,
+                        cfg.registers,
+                        self.sms,
+                        self.max_shared,
+                        prob_n,
+                        prob_k,
+                    )
+                {
+                    let grid = sms_u32 * allow;
+                    let (need_c_tmp, need_locks) =
+                        stream_k_workspace_needed(&cfg.spec, grid, prob_m, prob_n);
+                    if c_tmp_len >= need_c_tmp && locks_len >= need_locks {
+                        return Ok(MarlinDenseLaunch {
+                            spec: &cfg.spec,
+                            function: &self.functions[&cfg.spec.name],
+                            grid,
+                            shared_memory: cfg.spec.shared_memory_bytes,
+                        });
+                    }
+                }
+            }
+            Qwen38DenseMode::Legacy => unreachable!(),
+        }
+        self.select_for_workspace(prob_m, prob_n, prob_k, false)
     }
 
     pub fn workspace_buffers(
@@ -1541,6 +1701,16 @@ fn aux_locks_elements(sms: i32) -> usize {
     (sms as usize * 4).max(64)
 }
 
+fn aux_c_tmp_elements(sms: i32) -> usize {
+    // Preserve exact 96 Ki-element floor on <= 80-SM GPUs while scaling cleanly with SM count
+    // on 108/122/126-SM A100s (e.g. 126 * 4 * 16 * 64 = 516,096 floats = ~2 MiB).
+    if sms <= 80 {
+        AUX_C_TMP_ELEMENTS
+    } else {
+        (sms as usize * 4 * 16 * 64).max(AUX_C_TMP_ELEMENTS)
+    }
+}
+
 fn c_tmp_elements(sms: i32, tiles: MarlinDenseTiles, fast_decode: bool) -> usize {
     let rows = match tiles {
         MarlinDenseTiles::Narrow => MAX_M,
@@ -1923,42 +2093,62 @@ fn select_batch_decode<'a, 'ctx>(
     }
 
     // 3. Multi-CTA exact-smem priority order by M-tile and output width:
-    //    - Mid-wide (qsa_qkv_idx N=13952 -> grid=109, in_proj_qkvz N=16384 -> grid=128) & huge N:
-    //      3-stage k64_n128_t128_s3 (m16/m32/m48) or k64_n128_t128 (m64) -> zero-lock 2-4 CTAs/SM.
-    //    - Remaining narrow-N fallback (m64, small K, or tight aux_c_tmp): k128_n64 / k64_n128_s3.
+    //    - Mid-wide (qsa_qkv_idx N=13952 -> 109 N128 tiles / 218 N64 tiles, in_proj_qkvz N=16384 -> 128 N128):
+    //      On > 80-SM GPUs (108/122/126 SMs), when N128 underfills sms (`prob_n / 128 < sms`) but
+    //      N64 fills sms (`prob_n / 64 >= sms`), prefer zero-lock `k128_n64_t128` (`218` zero-lock tiles)
+    //      ahead of Stream-K `k64_n128_t128_s3` (which would pay spin-lock reduction overhead).
     let narrow_n = prob_n / 128 < sms as u32;
-    let order: &[&str] = match (m_blocks, narrow_n) {
-        (1, false) => &[
+    let prefer_zero_lock_n64 = sms > 80 && narrow_n && prob_n / 64 >= sms as u32;
+    let order: &[&str] = match (m_blocks, narrow_n, prefer_zero_lock_n64) {
+        (1, false, _) => &[
             "marlin_dense_u8_m16_k64_n128_t128_s3",
             "marlin_dense_u8_m16_k64_n128_t128",
             "marlin_dense_u8_m16_k128_n128_t256",
             "marlin_dense_u8_m16_k128_n64_t128",
         ],
-        (1, true) => &[
+        (1, true, true) => &[
+            "marlin_dense_u8_m16_k128_n64_t128",
+            "marlin_dense_u8_m16_k64_n128_t128_s3",
+            "marlin_dense_u8_m16_k64_n128_t128",
+            "marlin_dense_u8_m16_k128_n128_t256",
+        ],
+        (1, true, false) => &[
             "marlin_dense_u8_m16_k64_n128_t128_s3",
             "marlin_dense_u8_m16_k128_n64_t128",
             "marlin_dense_u8_m16_k64_n128_t128",
             "marlin_dense_u8_m16_k128_n128_t256",
         ],
-        (2, false) => &[
+        (2, false, _) => &[
             "marlin_dense_u8_m32_k64_n128_t128_s3",
             "marlin_dense_u8_m32_k64_n128_t128",
             "marlin_dense_u8_m32_k64_n256_t256",
             "marlin_dense_u8_m32_k128_n64_t128",
         ],
-        (2, true) => &[
+        (2, true, true) => &[
+            "marlin_dense_u8_m32_k128_n64_t128",
+            "marlin_dense_u8_m32_k64_n128_t128_s3",
+            "marlin_dense_u8_m32_k64_n128_t128",
+            "marlin_dense_u8_m32_k64_n256_t256",
+        ],
+        (2, true, false) => &[
             "marlin_dense_u8_m32_k64_n128_t128_s3",
             "marlin_dense_u8_m32_k128_n64_t128",
             "marlin_dense_u8_m32_k64_n128_t128",
             "marlin_dense_u8_m32_k64_n256_t256",
         ],
-        (3, false) => &[
+        (3, false, _) => &[
             "marlin_dense_u8_m48_k64_n128_t128_s3",
             "marlin_dense_u8_m48_k64_n128_t128",
             "marlin_dense_u8_m48_k64_n256_t256",
             "marlin_dense_u8_m48_k128_n64_t128",
         ],
-        (3, true) => &[
+        (3, true, true) => &[
+            "marlin_dense_u8_m48_k128_n64_t128",
+            "marlin_dense_u8_m48_k64_n128_t128_s3",
+            "marlin_dense_u8_m48_k64_n128_t128",
+            "marlin_dense_u8_m48_k64_n256_t256",
+        ],
+        (3, true, false) => &[
             "marlin_dense_u8_m48_k64_n128_t128_s3",
             "marlin_dense_u8_m48_k128_n64_t128",
             "marlin_dense_u8_m48_k64_n128_t128",
@@ -1968,13 +2158,19 @@ fn select_batch_decode<'a, 'ctx>(
         // processes two sequential N64 panels over the full K loop (125.5 us vs 50.5 us
         // legacy m64 on in_proj_qkvz, 125.2 us vs 45.8 us on qsa_qkv_idx; 2.48x-2.73x slower).
         // Prefer the legacy m64 wide tiles first and keep m64_s3 only as last fallback.
-        (_, false) => &[
+        (_, false, _) => &[
             "marlin_dense_u8_m64_k64_n128_t128",
             "marlin_dense_u8_m64_k64_n256_t256",
             "marlin_dense_u8_m64_k128_n64_t128",
             "marlin_dense_u8_m64_k64_n128_t128_s3",
         ],
-        (_, true) => &[
+        (_, true, true) => &[
+            "marlin_dense_u8_m64_k128_n64_t128",
+            "marlin_dense_u8_m64_k64_n128_t128",
+            "marlin_dense_u8_m64_k64_n256_t256",
+            "marlin_dense_u8_m64_k64_n128_t128_s3",
+        ],
+        (_, true, false) => &[
             "marlin_dense_u8_m64_k128_n64_t128",
             "marlin_dense_u8_m64_k64_n128_t128",
             "marlin_dense_u8_m64_k64_n256_t256",
@@ -3441,5 +3637,205 @@ mod tests {
             .unwrap();
         let ctas = fast_decode_ctas_per_sm(fast_m8, 128, 84, SM86_MAX_SHARED, 12_288, 2_048);
         assert!(ctas.is_some_and(|allow| (1..=4).contains(&allow)));
+    }
+
+    #[test]
+    fn qwen38_dense_selector_eliminates_low_occupancy_wave_tails() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let d8_dir = super::super::tests::marlin_dense_kernels_with_sk4_decode();
+        let backend = MarlinDenseBackend::load_with_p1_options(
+            &ctx,
+            &stream,
+            &d8_dir.0,
+            MarlinDenseTiles::Wide,
+            true,
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+
+        // Default Sk4Wide on 74 SMs: eliminates 1-2 CTA/SM partial waves on all GDN/GQA/down shapes
+        // while keeping N=17408 (272 tiles = 3.68 CTAs/SM) on zero-lock k128_n64_t128_s3.
+        for m in [1u32, 8u32] {
+            for (n, k, expected_name, expected_grid) in [
+                (1_024, 5_120, SK4_DECODE_GEMM_NAME, 64),
+                (5_120, 6_144, SK4_DECODE_GEMM_NAME, 320),
+                (5_120, 17_408, SK4_DECODE_GEMM_NAME, 320),
+                (6_144, 5_120, SK4_DECODE_GEMM_NAME, 384),
+                (10_240, 5_120, SK4_DECODE_GEMM_NAME, 640),
+                (12_288, 5_120, SK4_DECODE_GEMM_NAME, 768),
+                (17_408, 5_120, "marlin_dense_u8_m8_k128_n64_t128_s3", 272),
+            ] {
+                let launch = backend
+                    .select_for_qwen38_dense(m, n, k, Qwen38DenseMode::Sk4Wide)
+                    .unwrap();
+                assert_eq!(launch.spec.name, expected_name, "m={m} N={n} K={k}");
+                assert_eq!(launch.grid, expected_grid, "m={m} N={n} K={k}");
+            }
+
+            // Sk4All also covers N=17408 with 1088 CTAs.
+            let gu_all = backend
+                .select_for_qwen38_dense(m, 17_408, 5_120, Qwen38DenseMode::Sk4All)
+                .unwrap();
+            assert_eq!(gu_all.spec.name, SK4_DECODE_GEMM_NAME);
+            assert_eq!(gu_all.grid, 1_088);
+
+            // StreamK4 fills exact 4 CTAs/SM = 296 on wide shapes, keeps SK4 on N=1024.
+            let out_sk = backend
+                .select_for_qwen38_dense(m, 5_120, 6_144, Qwen38DenseMode::StreamK4)
+                .unwrap();
+            assert_eq!(out_sk.spec.name, "marlin_dense_u8_m8_k128_n64_t128_s3");
+            assert_eq!(out_sk.grid, 74 * 4);
+            let kv_sk = backend
+                .select_for_qwen38_dense(m, 1_024, 5_120, Qwen38DenseMode::StreamK4)
+                .unwrap();
+            assert_eq!(kv_sk.spec.name, SK4_DECODE_GEMM_NAME);
+            assert_eq!(kv_sk.grid, 64);
+
+            // Legacy matches select_for_workspace verbatim.
+            let leg = backend
+                .select_for_qwen38_dense(m, 5_120, 6_144, Qwen38DenseMode::Legacy)
+                .unwrap();
+            assert_eq!(leg.spec.name, "marlin_dense_u8_m8_k128_n64_t128_s3");
+            assert_eq!(leg.grid, 80);
+        }
+    }
+
+    #[test]
+    fn select_u4_uses_n64_k128_tile_for_dflash2_mid_width_projections() {
+        mock::reset();
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream = ctx.stream().unwrap();
+        let d8_dir = super::super::tests::marlin_dense_kernels_with_sk4_decode();
+        let manifest_path = d8_dir.0.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        let entries = manifest["kernels"].as_array_mut().unwrap();
+        let gemm_digest = entries[0]["sha256"].clone();
+        let repack_digest = entries
+            .iter()
+            .find(|e| e["cubin"] == "repack.cubin")
+            .unwrap()["sha256"]
+            .clone();
+        let gemm_args = entries[0]["arguments"].clone();
+        for (name, m, k, n, threads, stages) in U4_GEMMS {
+            let mb = m.div_ceil(16);
+            entries.push(json!({
+                "name": name,
+                "entry_symbol": name,
+                "arguments": gemm_args,
+                "hidden_arguments": [],
+                "constexprs": {
+                    "M_BLOCK_8": u32::from(m == 8),
+                    "M_BLOCKS": mb,
+                    "THREAD_K": k,
+                    "THREAD_N": n,
+                    "THREADS": threads,
+                    "STAGES": stages,
+                    "PER_CHANNEL": 0,
+                    "GROUP_BLOCKS": 8
+                },
+                "num_warps": threads / 32,
+                "num_stages": stages,
+                "shared_memory_bytes": cache_bytes(k, n, mb, stages, 4),
+                "grid": "(1, 1, 1)",
+                "cubin": "marlin_dense.cubin",
+                "sha256": gemm_digest
+            }));
+        }
+        entries.push(json!({
+            "name": QUANTIZE_U4, "entry_symbol": QUANTIZE_U4,
+            "arguments": [
+                {"name": "x", "type": "*bf16"}, {"name": "q_packed", "type": "*u32"},
+                {"name": "scales_bf16", "type": "*bf16"}, {"name": "rows", "type": "i32"}, {"name": "cols", "type": "i32"}
+            ],
+            "hidden_arguments": [], "constexprs": {}, "num_warps": 4, "num_stages": 4,
+            "shared_memory_bytes": 0, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": repack_digest
+        }));
+        entries.push(json!({
+            "name": GATHER_U4, "entry_symbol": GATHER_U4,
+            "arguments": [
+                {"name": "x", "type": "*bf16"}, {"name": "q_packed", "type": "*u32"},
+                {"name": "scales_bf16", "type": "*bf16"}, {"name": "ids", "type": "*i32"},
+                {"name": "rows", "type": "i32"}, {"name": "cols", "type": "i32"}
+            ],
+            "hidden_arguments": [], "constexprs": {}, "num_warps": 4, "num_stages": 4,
+            "shared_memory_bytes": 0, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": repack_digest
+        }));
+        entries.push(json!({
+            "name": REPACK_U4, "entry_symbol": REPACK_U4,
+            "arguments": [
+                {"name": "input", "type": "*u32"}, {"name": "output", "type": "*u32"},
+                {"name": "size_k", "type": "i32"}, {"name": "size_n", "type": "i32"}
+            ],
+            "hidden_arguments": [], "constexprs": {}, "num_warps": 8, "num_stages": 4,
+            "shared_memory_bytes": REPACK_SHARED_BYTES / 2, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": repack_digest
+        }));
+        entries.push(json!({
+            "name": DEQUANT_U4, "entry_symbol": DEQUANT_U4,
+            "arguments": [
+                {"name": "b_q_weight", "type": "*u8"}, {"name": "scales", "type": "*bf16"},
+                {"name": "output", "type": "*bf16"}, {"name": "size_n", "type": "i32"},
+                {"name": "size_k", "type": "i32"}, {"name": "size_n_padded", "type": "i32"}
+            ],
+            "hidden_arguments": [], "constexprs": {}, "num_warps": 4, "num_stages": 4,
+            "shared_memory_bytes": 0, "grid": "(1, 1, 1)", "cubin": "repack.cubin", "sha256": repack_digest
+        }));
+        std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+
+        let backend = MarlinDenseBackend::load_with_p1_options(
+            &ctx,
+            &stream,
+            &d8_dir.0,
+            MarlinDenseTiles::Wide,
+            true,
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            0,
+            None,
+            true,
+        )
+        .unwrap();
+
+        // On 74 SMs, N=5120 (fc/o/down) gets 80 CTAs (not 40!) and N=17408 (gate/up) gets 272 CTAs (not 136!).
+        for (n, k, expected_name, expected_grid) in [
+            (640, 5_120, "marlin_dense_u4_g128_m8_k128_n64_t128_s3", 10),
+            (1_024, 5_120, "marlin_dense_u4_g128_m8_k128_n64_t128_s3", 16),
+            (4_096, 5_120, "marlin_dense_u4_g128_m8_k128_n64_t128_s3", 64),
+            (5_120, 4_096, "marlin_dense_u4_g128_m8_k128_n64_t128_s3", 80),
+            (5_120, 17_408, "marlin_dense_u4_g128_m8_k128_n64_t128_s3", 80),
+            (5_120, 25_600, "marlin_dense_u4_g128_m8_k128_n64_t128_s3", 80),
+            (17_408, 5_120, "marlin_dense_u4_g128_m8_k128_n64_t128_s3", 272),
+            (32_768, 5_120, "marlin_dense_u4_g128_m8_k64_n128_t128_s3", 256),
+            (248_320, 5_120, "marlin_dense_u4_g128_m8_k128_n128_t256", 1_940),
+        ] {
+            let launch = backend.select_u4(8, n, k).unwrap();
+            assert_eq!(launch.spec.name, expected_name, "N={n} K={k}");
+            assert_eq!(launch.grid, expected_grid, "N={n} K={k}");
+        }
+    }
+
+    #[test]
+    fn aux_workspace_scales_with_sm_count_on_a100() {
+        for sms in [70, 74, 80] {
+            assert_eq!(aux_c_tmp_elements(sms), AUX_C_TMP_ELEMENTS);
+        }
+        for sms in [108, 122, 126] {
+            assert_eq!(aux_c_tmp_elements(sms), sms as usize * 4 * 16 * 64);
+            assert!(MarlinDenseBackend::aux_workspace_bytes(sms) > MarlinDenseBackend::aux_workspace_bytes(74));
+        }
     }
 }

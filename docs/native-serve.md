@@ -280,10 +280,13 @@ that applies:
 
 1. `chat_template_kwargs.enable_thinking`, `true` or `false` (anything
    else but `null` is a 400).
-2. `reasoning_effort`: `"low"`, `"medium"`, `"high"`, `"xhigh"` and
-   `"max"` turn thinking on; `"none"`, `"off"`, `"minimal"` and
-   `"disabled"` turn it off; any other value is a 400 that lists these.
-3. The server default, `--thinking on|off`. The default is `off`, so a
+2. Top-level `reasoning_effort` turns thinking on for `"low"`, `"medium"`,
+   `"high"`, `"xhigh"` and `"max"`. The values `"none"`, `"off"`,
+   `"minimal"` and `"disabled"` turn it off. When this field decides
+   whether to think, an unrecognized non-null value returns HTTP 400.
+3. Without a top-level effort, `chat_template_kwargs.reasoning_effort`
+   turns thinking on for a supported thinking level and off for `"off"`.
+4. The server default, `--thinking on|off`. The default is `off`, so a
    server started without the flag answers a request that sends neither
    field exactly as it did before this unit.
 
@@ -291,36 +294,46 @@ The decision reaches the chat template as `enable_thinking`, on the
 chat endpoint and on `/tokenize` alike, so `/tokenize` counts the prompt
 the chat request runs.
 
-With thinking on, the level of `reasoning_effort` reaches the template
-too, as `chat_template_kwargs.reasoning_effort`. The template knows
-three levels, so the client's five map onto them:
+With thinking on, an explicit `chat_template_kwargs.reasoning_effort`
+takes precedence over the [top-level mapping](../runtime/src/serve/openai.rs).
+The server rejects a null or unknown nested level with HTTP 400.
+The model's chat template determines which levels it can render.
 
-| `reasoning_effort` | Template level | System block |
+| Top-level `reasoning_effort` | Qwen3.8 template | Qwen4 template |
 |---|---|---|
-| `"low"` | `low` | starts with "Reasoning effort is set to low. Keep your thinking brief and focused, ..." |
-| `"medium"` | `medium` | no instruction added |
-| `"high"`, `"xhigh"`, `"max"` | `xhigh` | starts with "Reasoning effort is set to xhigh. Please think carefully through the task, ..." |
+| `"low"` | `low` | `low` |
+| `"medium"` | `medium` | Unsupported by the Qwen4 template |
+| `"high"`, `"xhigh"`, `"max"` | `xhigh` | `xhigh` |
+| Both levels omitted, thinking enabled | `xhigh` | `high` |
 
-- A request that sets `chat_template_kwargs.reasoning_effort` itself
-  keeps its value: it wins over the mapping and is passed through
-  untouched. It must be `"low"`, `"medium"` or `"xhigh"`; with thinking
-  on, anything else (including `null`) is a 400, because the template
-  raises on it.
-- Thinking on without a level (through `enable_thinking: true` or
-  `--thinking on` alone) passes none, and the template applies its
-  default, `xhigh`.
-- With thinking off the server adds no level, and the template reads
-  none.
+To request Qwen4's native `high` level even if the client sends top-level
+`"reasoning_effort": "high"`, include this field in the request body.
+
+```json
+{
+  "chat_template_kwargs": {
+    "enable_thinking": true,
+    "reasoning_effort": "high"
+  }
+}
+```
+
+Effort changes the prompt. It does not limit the number of reasoning tokens.
+Use top-level `thinking_budget` to cap them per turn, or
+`thinking_answer_reserve` to reserve space for the final answer.
+Keep `max_tokens` large enough for both phases and the closing token.
+The [Qwen4 text V7 comparison](qwen4-reasoning.md) tested the
+[native high profile with a 4,096-token budget](../profiles/qwen4-35b-reasoning.json).
 
 The level is part of the system block, which is the start of the
 prompt the prefix cache matches on. A conversation should keep one
 level for all its turns: a turn sent at another level misses the cache
 (docs/prefix-cache.md, What misses).
 
-With thinking on the prompt ends with `<think>\n` and the model writes
-its reasoning, `</think>`, a blank line and then the answer. The server
-splits the reply at the first `</think>` token. `</think>` written as
-plain text is text: quoted in the reasoning it stays in
+With thinking on, the Qwen3.8 prompt ends with `<think>\n`. The
+Qwen4 prompt ends with `<think>` without a trailing newline. The server
+splits the reply at the first `</think>` token. A literal `</think>`
+quoted as plain text in the reasoning stays in
 `reasoning_content`, and in the answer it stays in `content`.
 
 - The reasoning is `message.reasoning_content`, and when streaming it

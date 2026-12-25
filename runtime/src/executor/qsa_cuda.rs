@@ -45,8 +45,21 @@ pub(crate) const CAND_CAP: usize = 3840;
 pub(crate) const SPLIT_META_STRIDE: usize = 4;
 pub(crate) const SPLIT_MIN_SCORES_TOKENS: u32 = 20480;
 
+#[cfg(test)]
 pub(crate) fn split_count(tokens: u32) -> u32 {
-    (64 / tokens.max(1)).clamp(4, 32)
+    split_count_for_sms(tokens, 74)
+}
+
+/// Dynamic split count for `qsa_select_split_hist_cuda` / `compact_cuda`.
+/// Preserves `(64 / tokens).clamp(4, 32)` on `<= 80` SMs and scales to
+/// `(sm_count / tokens).clamp(4, 64)` on `108/122/126`-SM A100s (0 B extra scratch).
+pub(crate) fn split_count_for_sms(tokens: u32, sm_count: u32) -> u32 {
+    let tokens = tokens.max(1);
+    if sm_count <= 80 {
+        (64 / tokens).clamp(4, 32)
+    } else {
+        (sm_count / tokens).clamp(4, 64)
+    }
 }
 
 const PREP_ARGS: &[(&str, &str)] = &[

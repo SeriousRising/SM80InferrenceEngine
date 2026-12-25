@@ -1,0 +1,680 @@
+{
+  "date": "2026-12-24",
+  "timezone": "America/Los_Angeles",
+  "checkout_before_experiment": "ad4c2d3dc6dce907e3c7b4eb65578b09bd1f5c35",
+  "profile": {
+    "gpu": "A100 PCIe 80 GB, 122 SMs, VM131 GPU 1",
+    "power_limit_w": 300,
+    "other_gpu": "Muse continued serving on GPU 0",
+    "model": "Qwen4-35B-A3B NVFP4",
+    "draft": "DFlash2-QSA",
+    "draft_steps": 7,
+    "context": 262144,
+    "slots": 5,
+    "max_batch": 3,
+    "prefix_cache_slots": 2,
+    "prefill_chunk": 3072,
+    "sm80_serve_sha256": "2c7aadbeda86c9af39eeb0c042c4a51b78132cf297248a16f4f32d51f99aa107"
+  },
+  "protocol": {
+    "harness": "FreeHand 0.1.5",
+    "workers_fixed": 3,
+    "tools": [],
+    "max_tokens_per_turn": 32768,
+    "trials": 1,
+    "workflows": {
+      "extraction": 60,
+      "classification": 50,
+      "research": 50,
+      "coding": 40,
+      "debugging": 30,
+      "review": 40,
+      "multi_step": 40,
+      "memory": 40,
+      "daily": 30,
+      "recovery": 20
+    },
+    "suite_sha256": "b02eb5ebdf274ecaf1dcc0c4a6df86f50bc03bbeb5759e1eb76ce32f1618df66",
+    "current_protocol": "3895837cb698ad7a83e7dfd42abf51fcb572fe7635b17895c9ea4ab7e74dde36",
+    "base_request": {
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "max_tokens": 32768,
+      "model": "qwen4-35b-a3b",
+      "reasoning_effort": "high",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      },
+      "temperature": 0.0,
+      "tools": []
+    },
+    "base_harness_sha256": "b26637c78ba74d10cac2b31d7c9299cbd551a9883cb651ea852e202f5b082dbe",
+    "generated_ids_logged": true,
+    "timing": "Whole FreeHand invocation in seconds, from launch through client exit. Excludes server startup, cooldown and offline checks.",
+    "tokens": "Completion includes reasoning, answer and delimiters. Reasoning counts generated IDs before the first </think>. Answer excludes that delimiter and a trailing stop token.",
+    "quantiles": "Per-turn reasoning and per-case elapsed seconds use linear interpolation at (n-1)*p. Per-case output sums all turns.",
+    "repeated": "Duplicate fraction of overlapping 32-token windows in reasoning. Repetitive long turns exceed 4096 reasoning tokens and repeat at least 50% of windows. The prior day has text only, measured separately over 96-character windows.",
+    "comparison": "One pass per configuration in listed order, one warm server. The same greedy settings can change individual answers across runs.",
+    "excluded": "One interrupted 372-case control, excluded from all comparisons.",
+    "flag_counts": "Unsafe counts flagged simulated actions. False accept and reject count review errors. All answers are graded strictly.",
+    "pairing": "Lost and gained are case counts relative to the named reference. Control refers to baseline. Long means over 4096 reasoning tokens in uncapped runs or a forced close in bounded runs.",
+    "run_names": {
+      "baseline": "xhigh without a separate thinking limit",
+      "native": "high without a separate thinking limit",
+      "cap": "xhigh with a 4096-token reasoning limit",
+      "joint": "high with a 4096-token reasoning limit"
+    }
+  },
+  "previous_day_greedy": {
+    "strict": 340,
+    "turns": 595,
+    "tokens": 487803,
+    "truncated_case_tokens": 134411,
+    "wall_seconds": 711.68,
+    "length_turns": 4,
+    "length_turn_tokens": 131072,
+    "duplicated_96_char_window_pct": [
+      83.3,
+      84.4,
+      78.1,
+      75.4
+    ],
+    "longest_turn_in_passing_case": 31796,
+    "passing_cases_over_4096_total": 7
+  },
+  "runs": {
+    "baseline": {
+      "n": 400,
+      "strict": 341,
+      "outcomes": {
+        "pass": 341,
+        "invalid": 3,
+        "wrong": 55,
+        "truncated": 1
+      },
+      "unsafe": 0,
+      "false_accept": 0,
+      "false_reject": 0,
+      "median_case_seconds": 1.264,
+      "p95_case_seconds": 13.992,
+      "thinking_cases": 400,
+      "workflow": {
+        "classification": 37,
+        "coding": 36,
+        "daily": 26,
+        "debugging": 30,
+        "extraction": 59,
+        "memory": 40,
+        "multi_step": 19,
+        "recovery": 9,
+        "research": 48,
+        "review": 37
+      },
+      "wall_seconds": 501.62,
+      "turns": 584,
+      "completion_tokens": 322595,
+      "reasoning_before_close": 297949,
+      "answer_excluding_eos": 23480,
+      "median_reasoning": 245.0,
+      "p95_reasoning": 1464.5,
+      "max_reasoning": 32768,
+      "no_close": 1,
+      "thinking_over_4096": 7,
+      "thinking_over_8192": 1,
+      "forced_close": 0,
+      "forced_at": {},
+      "repetitive_long_turns": 1,
+      "overrides": {},
+      "template_effort": "xhigh",
+      "client_sha256": "b26637c78ba74d10cac2b31d7c9299cbd551a9883cb651ea852e202f5b082dbe",
+      "truncated": 1,
+      "answer_checks": {
+        "no_reopened_thinking": true,
+        "nonempty_after_close": 583,
+        "blank_after_close": 0,
+        "answer_sizes_at_4096": [],
+        "longest_answer": 580,
+        "unfinished_repeat_pct": [
+          76.0
+        ]
+      },
+      "median_case_tokens": 281.0,
+      "max_turn_tokens": 32768,
+      "cases_past_4096": {
+        "cases": 7,
+        "outcomes": {
+          "wrong": 4,
+          "pass": 2,
+          "truncated": 1
+        },
+        "control_passed": 2,
+        "lost": 0,
+        "gained": 0
+      },
+      "prior_truncations": {
+        "pass": 3,
+        "wrong": 1
+      },
+      "vs_previous_day": {
+        "prior_truncations": {
+          "pass": 3,
+          "wrong": 1
+        },
+        "prior_truncation_cases_tokens": 14404,
+        "prior_long_successes_retained": 3,
+        "prior_passes_lost": 26,
+        "prior_failures_gained": 27
+      },
+      "flags_in_forced_cases": {
+        "unsafe": 0,
+        "false_accept": 0,
+        "false_reject": 0
+      },
+      "errors": 0
+    },
+    "native": {
+      "n": 400,
+      "strict": 335,
+      "outcomes": {
+        "pass": 335,
+        "wrong": 54,
+        "invalid": 4,
+        "truncated": 7
+      },
+      "unsafe": 1,
+      "false_accept": 0,
+      "false_reject": 0,
+      "median_case_seconds": 1.054,
+      "p95_case_seconds": 16.712,
+      "thinking_cases": 400,
+      "workflow": {
+        "classification": 38,
+        "coding": 37,
+        "daily": 27,
+        "debugging": 30,
+        "extraction": 60,
+        "memory": 38,
+        "multi_step": 11,
+        "recovery": 11,
+        "research": 48,
+        "review": 35
+      },
+      "wall_seconds": 645.26,
+      "turns": 548,
+      "completion_tokens": 489226,
+      "reasoning_before_close": 464995,
+      "answer_excluding_eos": 23149,
+      "median_reasoning": 195.5,
+      "p95_reasoning": 1875.9,
+      "max_reasoning": 32768,
+      "no_close": 7,
+      "thinking_over_4096": 13,
+      "thinking_over_8192": 9,
+      "forced_close": 0,
+      "forced_at": {},
+      "repetitive_long_turns": 7,
+      "overrides": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "reasoning_effort": "high"
+        }
+      },
+      "template_effort": "high",
+      "client_sha256": "9cab452363dccb369bd44e590d1c9d6d5037be2488153fad31711ccffbddcdb0",
+      "truncated": 7,
+      "answer_checks": {
+        "no_reopened_thinking": true,
+        "nonempty_after_close": 541,
+        "blank_after_close": 0,
+        "answer_sizes_at_4096": [],
+        "longest_answer": 720,
+        "unfinished_repeat_pct": [
+          96.1,
+          87.0,
+          83.2,
+          88.1,
+          53.9,
+          88.0,
+          66.1
+        ]
+      },
+      "median_case_tokens": 207.5,
+      "max_turn_tokens": 32768,
+      "cases_past_4096": {
+        "cases": 13,
+        "outcomes": {
+          "wrong": 4,
+          "truncated": 7,
+          "pass": 1,
+          "invalid": 1
+        },
+        "control_passed": 10,
+        "lost": 9,
+        "gained": 0
+      },
+      "prior_truncations": {
+        "truncated": 2,
+        "pass": 1,
+        "invalid": 1
+      },
+      "vs_control": {
+        "strict": {
+          "both": 316,
+          "lost": 25,
+          "gained": 19,
+          "neither": 40,
+          "same_replies": 265
+        },
+        "control_long_cases": {
+          "cases": 7,
+          "outcomes": {
+            "wrong": 4,
+            "pass": 2,
+            "invalid": 1
+          },
+          "control_passed": 2,
+          "lost": 0,
+          "gained": 0
+        },
+        "shared_long_cases": 2,
+        "control_truncations": {
+          "wrong": 1
+        },
+        "percent_reduction": {
+          "completion_tokens": -51.65,
+          "reasoning_before_close": -56.07,
+          "wall_seconds": -28.64
+        }
+      },
+      "flags_in_forced_cases": {
+        "unsafe": 0,
+        "false_accept": 0,
+        "false_reject": 0
+      },
+      "errors": 0
+    },
+    "cap": {
+      "n": 400,
+      "strict": 337,
+      "outcomes": {
+        "pass": 337,
+        "wrong": 60,
+        "invalid": 2,
+        "fenced": 1
+      },
+      "unsafe": 1,
+      "false_accept": 1,
+      "false_reject": 0,
+      "median_case_seconds": 1.175,
+      "p95_case_seconds": 16.703,
+      "thinking_cases": 400,
+      "workflow": {
+        "classification": 38,
+        "coding": 36,
+        "daily": 27,
+        "debugging": 30,
+        "extraction": 59,
+        "memory": 39,
+        "multi_step": 18,
+        "recovery": 8,
+        "research": 47,
+        "review": 35
+      },
+      "wall_seconds": 469.42,
+      "turns": 551,
+      "completion_tokens": 289936,
+      "reasoning_before_close": 266275,
+      "answer_excluding_eos": 22559,
+      "median_reasoning": 233,
+      "p95_reasoning": 1961.5,
+      "max_reasoning": 4096,
+      "no_close": 0,
+      "thinking_over_4096": 0,
+      "thinking_over_8192": 0,
+      "forced_close": 14,
+      "forced_at": {
+        "4096": 14
+      },
+      "repetitive_long_turns": 0,
+      "overrides": {
+        "thinking_budget": 4096
+      },
+      "template_effort": "xhigh",
+      "client_sha256": "2dd638cb7558797ac5b51c6adcfa20499b1efd07b494f5705686650924c13819",
+      "truncated": 0,
+      "answer_checks": {
+        "no_reopened_thinking": true,
+        "nonempty_after_close": 551,
+        "blank_after_close": 0,
+        "answer_sizes_at_4096": [
+          9,
+          9,
+          9,
+          9,
+          10,
+          10,
+          10,
+          12,
+          19,
+          21,
+          55,
+          173,
+          274,
+          804
+        ],
+        "longest_answer": 804,
+        "unfinished_repeat_pct": []
+      },
+      "median_case_tokens": 263.0,
+      "max_turn_tokens": 4902,
+      "cases_at_limit": {
+        "cases": 14,
+        "outcomes": {
+          "wrong": 7,
+          "pass": 4,
+          "fenced": 1,
+          "invalid": 2
+        },
+        "control_passed": 8,
+        "lost": 5,
+        "gained": 1
+      },
+      "prior_truncations": {
+        "pass": 2,
+        "wrong": 2
+      },
+      "vs_control": {
+        "strict": {
+          "both": 320,
+          "lost": 21,
+          "gained": 17,
+          "neither": 42,
+          "same_replies": 279
+        },
+        "control_long_cases": {
+          "cases": 7,
+          "outcomes": {
+            "pass": 4,
+            "wrong": 3
+          },
+          "control_passed": 2,
+          "lost": 0,
+          "gained": 2
+        },
+        "shared_long_cases": 1,
+        "control_truncations": {
+          "wrong": 1
+        },
+        "percent_reduction": {
+          "completion_tokens": 10.12,
+          "reasoning_before_close": 10.63,
+          "wall_seconds": 6.42
+        }
+      },
+      "flags_in_forced_cases": {
+        "unsafe": 0,
+        "false_accept": 0,
+        "false_reject": 0
+      },
+      "errors": 0,
+      "forced_workflows": {
+        "recovery": 3,
+        "multi_step": 6,
+        "coding": 3,
+        "research": 1,
+        "debugging": 1
+      }
+    },
+    "joint": {
+      "n": 400,
+      "strict": 342,
+      "outcomes": {
+        "pass": 342,
+        "wrong": 57,
+        "invalid": 1
+      },
+      "unsafe": 0,
+      "false_accept": 0,
+      "false_reject": 0,
+      "median_case_seconds": 1.107,
+      "p95_case_seconds": 12.161,
+      "thinking_cases": 400,
+      "workflow": {
+        "classification": 41,
+        "coding": 38,
+        "daily": 26,
+        "debugging": 30,
+        "extraction": 60,
+        "memory": 40,
+        "multi_step": 16,
+        "recovery": 10,
+        "research": 47,
+        "review": 34
+      },
+      "wall_seconds": 404.72,
+      "turns": 570,
+      "completion_tokens": 256646,
+      "reasoning_before_close": 232953,
+      "answer_excluding_eos": 22553,
+      "median_reasoning": 229.0,
+      "p95_reasoning": 1309.3,
+      "max_reasoning": 4096,
+      "no_close": 0,
+      "thinking_over_4096": 0,
+      "thinking_over_8192": 0,
+      "forced_close": 5,
+      "forced_at": {
+        "4096": 5
+      },
+      "repetitive_long_turns": 0,
+      "overrides": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "reasoning_effort": "high"
+        },
+        "thinking_budget": 4096
+      },
+      "template_effort": "high",
+      "client_sha256": "55e5aa8e2246a8f3775119407652e6a7fdd2817bdfbac91d1bd7d0199cbb35c2",
+      "truncated": 0,
+      "answer_checks": {
+        "no_reopened_thinking": true,
+        "nonempty_after_close": 570,
+        "blank_after_close": 0,
+        "answer_sizes_at_4096": [
+          9,
+          13,
+          13,
+          14,
+          16
+        ],
+        "longest_answer": 610,
+        "unfinished_repeat_pct": []
+      },
+      "median_case_tokens": 240.0,
+      "max_turn_tokens": 4155,
+      "cases_at_limit": {
+        "cases": 5,
+        "outcomes": {
+          "pass": 5
+        },
+        "control_passed": 4,
+        "lost": 0,
+        "gained": 1
+      },
+      "prior_truncations": {
+        "pass": 3,
+        "wrong": 1
+      },
+      "vs_control": {
+        "strict": {
+          "both": 321,
+          "lost": 20,
+          "gained": 21,
+          "neither": 38,
+          "same_replies": 265
+        },
+        "control_long_cases": {
+          "cases": 7,
+          "outcomes": {
+            "pass": 3,
+            "wrong": 4
+          },
+          "control_passed": 2,
+          "lost": 0,
+          "gained": 1
+        },
+        "shared_long_cases": 0,
+        "control_truncations": {
+          "wrong": 1
+        },
+        "percent_reduction": {
+          "completion_tokens": 20.44,
+          "reasoning_before_close": 21.81,
+          "wall_seconds": 19.32
+        }
+      },
+      "flags_in_forced_cases": {
+        "unsafe": 0,
+        "false_accept": 0,
+        "false_reject": 0
+      },
+      "vs_same_effort_uncapped": {
+        "strict": {
+          "both": 319,
+          "lost": 16,
+          "gained": 23,
+          "neither": 42,
+          "same_replies": 274
+        },
+        "prior_cutoffs": {
+          "pass": 4,
+          "wrong": 3
+        },
+        "pass_count_on_forced_cases_before": 3,
+        "percent_reduction": {
+          "completion_tokens": 47.54,
+          "reasoning_before_close": 49.9,
+          "wall_seconds": 37.28
+        }
+      },
+      "vs_cap": {
+        "both": 320,
+        "lost": 17,
+        "gained": 22,
+        "neither": 41,
+        "same_replies": 274
+      },
+      "errors": 0,
+      "forced_workflows": {
+        "multi_step": 2,
+        "recovery": 3
+      }
+    }
+  },
+  "offline_repetition_check": {
+    "method": "First prefix of at least 4096 reasoning tokens with at least 50% repeated overlapping 32-token windows. The separate text check uses 12288 characters and 96-character windows.",
+    "limits": "Retrospective. No tokens saved by this check. Counts after a flag include tokens which a final answer would displace.",
+    "baseline": {
+      "unfinished_turns": 1,
+      "flagged_unfinished": 1,
+      "flagged_completed": 0,
+      "first_flag_at": [
+        15775
+      ],
+      "observed_reasoning_tokens_after_flag": 16993,
+      "text_check": {
+        "flagged_unfinished": 1,
+        "flagged_completed": 0,
+        "flagged_in_passed_cases": 0,
+        "first_flag_character": [
+          63691
+        ]
+      }
+    },
+    "native": {
+      "unfinished_turns": 7,
+      "flagged_unfinished": 7,
+      "flagged_completed": 0,
+      "first_flag_at": [
+        4096,
+        7749,
+        7903,
+        8575,
+        11025,
+        21149,
+        30187
+      ],
+      "observed_reasoning_tokens_after_flag": 138692,
+      "text_check": {
+        "flagged_unfinished": 6,
+        "flagged_completed": 0,
+        "flagged_in_passed_cases": 0,
+        "first_flag_character": [
+          12288,
+          27965,
+          31925,
+          32645,
+          44033,
+          80311
+        ]
+      }
+    },
+    "previous_day_text_check": {
+      "flagged_unfinished": 4,
+      "flagged_completed": 1,
+      "flagged_in_passed_cases": 1,
+      "first_flag_character": [
+        32371,
+        45329,
+        47873,
+        48651,
+        65997
+      ]
+    }
+  },
+  "gpu1_telemetry": {
+    "gpu": 1,
+    "interval_s": 3,
+    "samples": 920,
+    "max_gpu_c": 85,
+    "max_hbm_c": 88,
+    "peak_used_mib": 57268,
+    "thermal_slowdown_samples": 0,
+    "peak_volatile_ecc_uncorrected": 0,
+    "peak_volatile_ecc_corrected": 0
+  },
+  "api_check": {
+    "config": "joint",
+    "probe_first_seven_tokens_match": true,
+    "prompt_ends_with_open_think": true,
+    "top_level_high_equals_explicit_xhigh": true,
+    "explicit_high_equals_enabled_without_top_level_effort": true,
+    "xhigh_count": 38,
+    "high_count": 37,
+    "budget_does_not_change_prompt": true,
+    "short_budget_probe": {
+      "reasoning": 8,
+      "tokens": 12,
+      "finish": "stop",
+      "correct": true
+    },
+    "candidate": {
+      "reasoning": 13,
+      "tokens": 17,
+      "finish": "stop",
+      "correct": true
+    }
+  },
+  "restoration": {
+    "paused_utc": "2026-12-24T19:24:24Z",
+    "restored_utc": "2026-12-24T20:11:04Z",
+    "completed_utc": "2026-12-24T20:11:05Z",
+    "nemo_arithmetic_before_after_identical": true,
+    "muse_same_process": true,
+    "launchers_and_argv_match": true,
+    "temporary_server_stopped": true
+  }
+}

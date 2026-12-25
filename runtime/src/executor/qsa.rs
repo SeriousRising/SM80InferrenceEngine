@@ -282,11 +282,23 @@ pub struct QsaStep {
 
 /// Split the attention so a small batch still fills the GPU; untuned heuristic (docs/kernels-qsa.md).
 pub fn default_splits(tokens: u32, max_position: u32) -> u32 {
+    default_splits_for_sms(tokens, max_position, 74)
+}
+
+/// Dynamic SM-aware split-K heuristic for Triton QSA attention.
+/// Preserves the exact `128`-CTA target on `<= 80` SMs and scales to `sm_count * 2`
+/// (`216`/`244`/`252` CTAs) on `108/122/126`-SM A100s.
+pub fn default_splits_for_sms(tokens: u32, max_position: u32, sm_count: u32) -> u32 {
     let tiles = (max_position as usize + 1)
         .min(SELECTION_STRIDE - 1)
         .div_ceil(ATTENTION_TILE) as u32;
-    let programs = tokens * KV_HEADS as u32;
-    128_u32.div_ceil(programs).clamp(1, MAX_SPLITS.min(tiles))
+    let programs = tokens.max(1) * KV_HEADS as u32;
+    let target = if sm_count <= 80 {
+        128_u32
+    } else {
+        sm_count.saturating_mul(2)
+    };
+    target.div_ceil(programs).clamp(1, MAX_SPLITS.min(tiles))
 }
 
 /// Position-independent split-K for short decode (`max_position < 4096`).
@@ -294,10 +306,25 @@ pub fn default_splits(tokens: u32, max_position: u32) -> u32 {
 /// count is exact in real arithmetic but alters BF16 local-max softmax rounding
 /// according to the split partitioning versus `default_splits`.
 pub fn stable_splits(tokens: u32) -> u32 {
-    if tokens >= 16 {
-        1
+    stable_splits_for_sms(tokens, 74)
+}
+
+/// Dynamic SM-aware position-independent split-K for short decode (`max_position < 4096`).
+pub fn stable_splits_for_sms(tokens: u32, sm_count: u32) -> u32 {
+    let tokens = tokens.max(1);
+    if sm_count <= 80 {
+        if tokens >= 16 {
+            1
+        } else {
+            128_u32.div_ceil(tokens * KV_HEADS as u32).clamp(1, 8)
+        }
     } else {
-        128_u32.div_ceil(tokens * KV_HEADS as u32).clamp(1, 8)
+        let programs = tokens * KV_HEADS as u32;
+        if programs >= sm_count {
+            1
+        } else {
+            sm_count.saturating_mul(2).div_ceil(programs).clamp(1, MAX_SPLITS)
+        }
     }
 }
 

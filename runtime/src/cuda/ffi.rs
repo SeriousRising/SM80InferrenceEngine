@@ -1087,6 +1087,8 @@ pub(crate) mod mock {
         allocations: Vec<(DevicePointer, usize)>,
         /// (free, total) reported by cuMemGetInfo; None means 64 GiB free of 64 GiB.
         memory_info: Option<(usize, usize)>,
+        /// SM count reported by cuDeviceGetAttribute(MULTIPROCESSOR_COUNT); None means 74.
+        multiprocessor_count: Option<c_int>,
         uploads: Vec<Upload>,
         downloads: Vec<usize>,
         upload_contents: Vec<Vec<u8>>,
@@ -1192,6 +1194,10 @@ pub(crate) mod mock {
 
     pub(crate) fn set_memory_info(free: usize, total: usize) {
         STATE.with(|state| state.borrow_mut().memory_info = Some((free, total)));
+    }
+
+    pub(crate) fn set_multiprocessor_count(count: c_int) {
+        STATE.with(|state| state.borrow_mut().multiprocessor_count = Some(count));
     }
 
     pub(crate) fn device_copies() -> Vec<DeviceCopy> {
@@ -1439,7 +1445,9 @@ pub(crate) mod mock {
             unsafe {
                 *value = match attribute {
                     DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => 8,
-                    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => 74,
+                    DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => {
+                        STATE.with(|state| state.borrow().multiprocessor_count.unwrap_or(74))
+                    }
                     DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => 163_900,
                     _ => 0,
                 }

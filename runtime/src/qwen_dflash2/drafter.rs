@@ -48,6 +48,20 @@ pub const DFLASH2_BLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 /// `56 = 8 * 7`, so batches up to `B = 8` run in a single chunk while capping logits
 /// scratch to `56 * 248320 * 2 B = 26.5 MiB`.
 const MAX_TOPK_CHUNK_ROWS: usize = 8 * DFLASH2_STEPS;
+
+fn draft_topk_splits(vocab_size: usize, rows: usize, sm_count: u32) -> u32 {
+    if sm_count <= 80 {
+        return (vocab_size.div_ceil(4096) as u32).clamp(1, topk_cuda::MAX_SPLITS as u32);
+    }
+    let max_useful = (vocab_size.div_ceil(2048) as u32).clamp(1, topk_cuda::MAX_SPLITS as u32);
+    let target = sm_count
+        .saturating_mul(2)
+        .div_ceil(rows.clamp(1, MAX_TOPK_CHUNK_ROWS) as u32)
+        .clamp(1, max_useful)
+        .next_power_of_two();
+    topk_cuda::fixed_topk_splits(vocab_size, target)
+}
+
 /// Upper bound on `N` for routing `M <= 8` BF16 GEMMs to `SmallGemmCudaBackend`
 /// (keeps giant `lm_head` N=248320 on cuBLASLt).
 const SMALL_GEMM_MAX_N: u32 = 16_384;
@@ -615,6 +629,7 @@ pub struct Qwen4DFlash2Drafter<'ctx> {
     small_gemm_launches: Cell<u64>,
     blas_gemm_launches: Cell<u64>,
     device_bytes: usize,
+    sm_count: u32,
 }
 
 impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
@@ -1026,6 +1041,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             small_gemm_launches: Cell::new(0),
             blas_gemm_launches: Cell::new(0),
             device_bytes,
+            sm_count: ctx.sm_count(),
         })
     }
 
@@ -1156,27 +1172,52 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
 
     /// Selects the split-K count in `1..=16` for `dflash2_attn_causal_swa_split_cuda`.
     pub fn select_attn_splits(batch: usize, max_ctx_len: usize) -> u32 {
+        Self::select_attn_splits_for_sms(batch, max_ctx_len, 74)
+    }
+
+    /// Dynamic SM-aware split-K selector for `dflash2_attn_causal_swa_split_cuda`
+    /// (`grid = [batch * 2 * splits, 8, 1]` = `batch * 16 * splits` CTAs).
+    /// Preserves exact 74-SM splits on `<= 80` SMs and doubles split-K at short/medium
+    /// context on `108/122/126`-SM A100s so all SMs stay saturated without 2-CTA wave-2 tails.
+    pub fn select_attn_splits_for_sms(batch: usize, max_ctx_len: usize, sm_count: u32) -> u32 {
         let eff_ctx = max_ctx_len.min(DFLASH2_SLIDING_WINDOW);
-        if eff_ctx <= 128 {
-            1
-        } else if eff_ctx <= 512 {
-            if batch <= 1 { 4 } else { 2 }
-        } else if eff_ctx <= 1024 {
-            if batch <= 1 {
-                8
+        if sm_count <= 80 {
+            if eff_ctx <= 128 {
+                1
+            } else if eff_ctx <= 512 {
+                if batch <= 1 { 4 } else { 2 }
+            } else if eff_ctx <= 1024 {
+                if batch <= 1 {
+                    8
+                } else if batch <= 4 {
+                    4
+                } else {
+                    2
+                }
+            } else if batch <= 1 {
+                DFLASH2_MAX_SPLITS
             } else if batch <= 4 {
+                8
+            } else if batch <= 8 {
                 4
             } else {
                 2
             }
-        } else if batch <= 1 {
-            DFLASH2_MAX_SPLITS
-        } else if batch <= 4 {
-            8
-        } else if batch <= 8 {
-            4
+        } else if eff_ctx <= 128 {
+            1
         } else {
-            2
+            let max_by_ctx = ((eff_ctx / 64) as u32).clamp(1, DFLASH2_MAX_SPLITS);
+            let base_ctas = (batch.max(1) as u32).saturating_mul(16);
+            let needed = sm_count
+                .saturating_mul(2)
+                .div_ceil(base_ctas)
+                .clamp(1, max_by_ctx);
+            // Round to power-of-2 within max_by_ctx.
+            let mut p = 1u32;
+            while p.saturating_mul(2) <= max_by_ctx && p < needed {
+                p *= 2;
+            }
+            p.clamp(1, DFLASH2_MAX_SPLITS)
         }
     }
 
@@ -1889,7 +1930,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
             host_embed.stage_anchors(&self.stream, anchors)?;
         }
 
-        let splits = Self::select_attn_splits(batch, max_ctx_len);
+        let splits = Self::select_attn_splits_for_sms(batch, max_ctx_len, self.sm_count);
         let qsa_active = self
             .qsa_sidecar
             .as_ref()
@@ -2692,8 +2733,7 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         )?;
 
         // 6. Shared lm_head + Split-V TopkCudaBackend -> top-16 cand_ids & unary_vals.
-        let topk_splits = (self.vocab_size.div_ceil(4096) as u32)
-            .clamp(1, topk_cuda::MAX_SPLITS as u32);
+        let topk_splits = draft_topk_splits(self.vocab_size, m_steps as usize, self.sm_count);
         let use_topk20 = self.topk.has_topk20();
         let mut row_start = 0usize;
         while row_start < m_steps as usize {
@@ -2801,5 +2841,38 @@ impl<'ctx> Qwen4DFlash2Drafter<'ctx> {
         )?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sm_scaling_tests {
+    use super::*;
+
+    #[test]
+    fn draft_candidates_cover_the_full_vocabulary_at_every_batch_size() {
+        for sms in [70, 74, 80, 108, 122, 126] {
+            for batch in [1, 2, 3, 4, 8, 9] {
+                let splits = draft_topk_splits(248_320, batch * DFLASH2_STEPS, sms);
+                assert_eq!(splits, if sms <= 80 { 61 } else { 64 });
+                assert!(splits * 4096 >= 248_320);
+            }
+        }
+    }
+
+    #[test]
+    fn dflash2_attn_splits_scale_across_70_to_126_sms() {
+        for sms in [70, 74, 80] {
+            assert_eq!(Qwen4DFlash2Drafter::select_attn_splits_for_sms(1, 128, sms), 1);
+            assert_eq!(Qwen4DFlash2Drafter::select_attn_splits_for_sms(1, 512, sms), 4);
+            assert_eq!(Qwen4DFlash2Drafter::select_attn_splits_for_sms(1, 1024, sms), 8);
+            assert_eq!(Qwen4DFlash2Drafter::select_attn_splits_for_sms(1, 2048, sms), 16);
+        }
+        for sms in [108, 122, 126] {
+            assert_eq!(Qwen4DFlash2Drafter::select_attn_splits_for_sms(1, 128, sms), 1);
+            assert_eq!(Qwen4DFlash2Drafter::select_attn_splits_for_sms(1, 512, sms), 8);
+            assert_eq!(Qwen4DFlash2Drafter::select_attn_splits_for_sms(1, 1024, sms), 16);
+            assert_eq!(Qwen4DFlash2Drafter::select_attn_splits_for_sms(2, 512, sms), 8);
+            assert_eq!(Qwen4DFlash2Drafter::select_attn_splits_for_sms(4, 512, sms), 4);
+        }
     }
 }

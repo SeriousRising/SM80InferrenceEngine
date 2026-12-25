@@ -31,6 +31,7 @@ SM_CHOICES = (80, 86)
 OPS_KERNELS: tuple[str, ...] = (
     "nemochonk_init_wide_residual_bf16",
     "nemochonk_scatter_vision_bf16",
+    "nemochonk_embed_lookup_bf16",
     "nemochonk_wide_read_norm_bf16",
     "nemochonk_wide_read_dual_norm_bf16",
     "nemochonk_wide_write_bf16",
@@ -61,12 +62,17 @@ OPS_KERNELS: tuple[str, ...] = (
     "nemochonk_sigmoid_bias_topk",
     "nemochonk_quantize_bf16_to_w8_rowmajor",
     "nemochonk_w8a16_gemv_bf16_m1",
+    "nemochonk_w8a16_gemv_bf16_m1_2row",
     "nemochonk_w8a16_gemv_bf16_m2",
     "nemochonk_w8a16_gemv_bf16_m3",
     "nemochonk_w8a16_gemv_bf16_m4",
     "nemochonk_w8_dequant_bf16",
     "nemochonk_gdp_wy_prep",
+    "nemochonk_gdp_conv1d_wy_prep_fused",
     "nemochonk_gdp_wy_scan",
+    "nemochonk_gdp_wy_scan_96",
+    "nemochonk_gdp_wy_scan_cpasync",
+    "nemochonk_gdp_wy_scan_cpasync_96",
     "nemochonk_dsa_indexer_score_tc",
     "nemochonk_gdp_conv1d_qkv_silu_prefill",
     "nemochonk_gdp_conv1d_qkv_commit_state",
@@ -89,6 +95,9 @@ OPS_KERNELS: tuple[str, ...] = (
     "nemochonk_restore_gdp_snapshots_all",
     "nemochonk_quantize_bf16_to_w4g32_rowmajor",
     "nemochonk_lm_head_w4g32_argmax_m1",
+    "nemochonk_dsa_topk_dec_p1_hist11",
+    "nemochonk_dsa_topk_dec_p2_collect",
+    "nemochonk_dsa_topk_dec_p3_finish",
 )
 
 MXFP4_KERNELS: tuple[str, ...] = (

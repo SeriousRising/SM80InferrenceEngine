@@ -53,7 +53,14 @@ pub fn preprocess_rgb_image(
     src_w: usize,
     cfg: &VisionEncoderConfig,
 ) -> Result<PreprocessedImage, String> {
-    if rgb.len() != src_h * src_w * 3 {
+    if src_h == 0 || src_w == 0 {
+        return Err(format!("image dimensions must be non-zero, got {src_h}x{src_w}"));
+    }
+    let expected = src_h
+        .checked_mul(src_w)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| format!("RGB dimension overflow for {src_h}x{src_w}"))?;
+    if rgb.len() != expected {
         return Err(format!(
             "RGB buffer len {} != {}x{}x3",
             rgb.len(),
@@ -84,51 +91,86 @@ pub fn preprocess_rgb_image(
     let scale_y = src_h as f32 / h_px as f32;
     let scale_x = src_w as f32 / w_px as f32;
 
+    // Separable 2-pass Catmull-Rom bicubic resize (horizontal -> vertical): 4+4 taps vs 16 taps!
+    let mut x_taps: Vec<([usize; 4], [f32; 4])> = Vec::with_capacity(w_px);
+    for x in 0..w_px {
+        let sx = (x as f32 + 0.5) * scale_x - 0.5;
+        let ix = sx.floor() as isize;
+        let fx = sx - ix as f32;
+        let mut xs = [0usize; 4];
+        let mut wx = [0.0f32; 4];
+        let mut wx_sum = 0.0f32;
+        for k in 0..4 {
+            xs[k] = (ix + k as isize - 1).clamp(0, src_w as isize - 1) as usize;
+            let w = cubic_w(k as f32 - 1.0 - fx);
+            wx[k] = w;
+            wx_sum += w;
+        }
+        let inv = if wx_sum != 0.0 { 1.0 / wx_sum } else { 1.0 };
+        for w in &mut wx {
+            *w *= inv;
+        }
+        x_taps.push((xs, wx));
+    }
+
+    // Pass 1: horizontal resample [src_h, w_px, 3]
+    let mut horiz = vec![0.0f32; src_h * w_px * 3];
+    for y in 0..src_h {
+        let src_row = &rgb[y * src_w * 3..(y + 1) * src_w * 3];
+        let dst_row = &mut horiz[y * w_px * 3..(y + 1) * w_px * 3];
+        for (x, &(xs, wx)) in x_taps.iter().enumerate() {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            for k in 0..4 {
+                let off = xs[k] * 3;
+                let w = wx[k];
+                r += w * (src_row[off] as f32);
+                g += w * (src_row[off + 1] as f32);
+                b += w * (src_row[off + 2] as f32);
+            }
+            let d = x * 3;
+            dst_row[d] = r;
+            dst_row[d + 1] = g;
+            dst_row[d + 2] = b;
+        }
+    }
+
+    // Pass 2: vertical resample + CLIP normalize into CHW [3, h_px, w_px]
+    let plane = h_px * w_px;
+    let inv_255 = 1.0f32 / 255.0;
+    let inv_std = [1.0 / CLIP_STD[0], 1.0 / CLIP_STD[1], 1.0 / CLIP_STD[2]];
     for y in 0..h_px {
         let sy = (y as f32 + 0.5) * scale_y - 0.5;
         let iy = sy.floor() as isize;
         let fy = sy - iy as f32;
-        let mut wy = [0.0f32; 4];
         let mut ys = [0usize; 4];
+        let mut wy = [0.0f32; 4];
+        let mut wy_sum = 0.0f32;
         for k in 0..4 {
-            let yy = (iy + k as isize - 1).clamp(0, src_h as isize - 1) as usize;
-            ys[k] = yy;
-            wy[k] = cubic_w(k as f32 - 1.0 - fy);
+            ys[k] = (iy + k as isize - 1).clamp(0, src_h as isize - 1) as usize;
+            let w = cubic_w(k as f32 - 1.0 - fy);
+            wy[k] = w;
+            wy_sum += w;
         }
-        let wy_sum: f32 = wy.iter().sum();
-
+        let inv = if wy_sum != 0.0 { 1.0 / wy_sum } else { 1.0 };
+        for w in &mut wy {
+            *w *= inv;
+        }
+        let row0 = &horiz[ys[0] * w_px * 3..(ys[0] + 1) * w_px * 3];
+        let row1 = &horiz[ys[1] * w_px * 3..(ys[1] + 1) * w_px * 3];
+        let row2 = &horiz[ys[2] * w_px * 3..(ys[2] + 1) * w_px * 3];
+        let row3 = &horiz[ys[3] * w_px * 3..(ys[3] + 1) * w_px * 3];
+        let (wy0, wy1, wy2, wy3) = (wy[0], wy[1], wy[2], wy[3]);
+        let dst_off = y * w_px;
         for x in 0..w_px {
-            let sx = (x as f32 + 0.5) * scale_x - 0.5;
-            let ix = sx.floor() as isize;
-            let fx = sx - ix as f32;
-            let mut wx = [0.0f32; 4];
-            let mut xs = [0usize; 4];
-            for k in 0..4 {
-                let xx = (ix + k as isize - 1).clamp(0, src_w as isize - 1) as usize;
-                xs[k] = xx;
-                wx[k] = cubic_w(k as f32 - 1.0 - fx);
-            }
-            let wx_sum: f32 = wx.iter().sum();
-            let inv_w = if wy_sum * wx_sum != 0.0 {
-                1.0 / (wy_sum * wx_sum)
-            } else {
-                1.0
-            };
-
-            let mut acc = [0.0f32; 3];
-            for ky in 0..4 {
-                for kx in 0..4 {
-                    let w = wy[ky] * wx[kx] * inv_w;
-                    let off = (ys[ky] * src_w + xs[kx]) * 3;
-                    acc[0] += w * (rgb[off] as f32);
-                    acc[1] += w * (rgb[off + 1] as f32);
-                    acc[2] += w * (rgb[off + 2] as f32);
-                }
-            }
-            for c in 0..3 {
-                let px01 = (acc[c] / 255.0).clamp(0.0, 1.0);
-                chw[(c * h_px + y) * w_px + x] = (px01 - CLIP_MEAN[c]) / CLIP_STD[c];
-            }
+            let s = x * 3;
+            let r = (wy0 * row0[s] + wy1 * row1[s] + wy2 * row2[s] + wy3 * row3[s]) * inv_255;
+            let g = (wy0 * row0[s + 1] + wy1 * row1[s + 1] + wy2 * row2[s + 1] + wy3 * row3[s + 1]) * inv_255;
+            let b = (wy0 * row0[s + 2] + wy1 * row1[s + 2] + wy2 * row2[s + 2] + wy3 * row3[s + 2]) * inv_255;
+            chw[dst_off + x] = (r.clamp(0.0, 1.0) - CLIP_MEAN[0]) * inv_std[0];
+            chw[plane + dst_off + x] = (g.clamp(0.0, 1.0) - CLIP_MEAN[1]) * inv_std[1];
+            chw[2 * plane + dst_off + x] = (b.clamp(0.0, 1.0) - CLIP_MEAN[2]) * inv_std[2];
         }
     }
 
@@ -353,7 +395,7 @@ impl<'ctx> PixtralVisionEncoder<'ctx> {
             stream
                 .launch(
                     &k.vit_attn_bf16,
-                    LaunchConfig::new([(n_patches as u32).div_ceil(4), n_heads as u32, 1], [128, 1, 1], 0),
+                    LaunchConfig::new([(n_patches as u32).div_ceil(64), n_heads as u32, 1], [128, 1, 1], 0),
                     &[
                         d_q.as_arg(),
                         d_k.as_arg(),

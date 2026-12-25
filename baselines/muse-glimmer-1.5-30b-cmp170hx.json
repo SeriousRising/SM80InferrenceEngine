@@ -1,0 +1,49 @@
+{
+  "schema": "sm80-champion-recipe-v1",
+  "date": "2026-12-18",
+  "hardware": {
+    "host": "vm131",
+    "gpu": "1x NVIDIA CMP 170HX (GA100, SM80, 74 SMs, 32 MiB L2, 64 GiB HBM2e)",
+    "power_cap_w": 175.0,
+    "measured_hbm2e_gb_s": 1583.6,
+    "measured_175w_cublaslt_bf16_tflops": 151.3,
+    "calibrated_175w_2k_prefill_ceiling_tok_s": 2508.0
+  },
+  "model": {
+    "collection": "https://huggingface.co/collections/meta-models/muse-glimmer-15",
+    "target_id": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "assistant_id": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+    "served_model_id": "muse-glimmer-1.5-30b-nvfp4",
+    "weights_gib": 17.97,
+    "measured_vram_gib": 35.65,
+    "max_context": 65536,
+    "kv_cache_dtype": "bf16",
+    "swa_kv_ring_len": 4096
+  },
+  "engine": {
+    "binary": "sm80-muse-glimmer-serve",
+    "cuda_kernel_pack": "45 native SM80 kernels (muse_ops.cubin + muse_vision.cubin + muse_marlin_nvfp4.cubin, 0 B stack, 0 B spills, <= 48 KiB SMEM)",
+    "marlin_repack_pack": "marlin_moe_v2",
+    "marlin_fast_pack": "marlin_moe_fast_v17",
+    "dflash2_enabled": true,
+    "dflash2_tap_shift": 1,
+    "vision_encoder": "50L ViT-G/14 Perception Encoder (MXFP8 + NVFP4)",
+    "cuda_graphs": true
+  },
+  "qualification_metrics": {
+    "cold_2k_prefill_tok_s_median_n6": 2393.8,
+    "cold_2k_prefill_ms_median_n6": 853.9,
+    "cold_2k_prefill_pct_of_175w_ceiling": 95.4,
+    "standalone_lm_head_m1_gb_s": 1512.1,
+    "standalone_lm_head_m1_pct_of_hbm2e": 95.5,
+    "decode_code_tok_s_median_n6": 106.4,
+    "decode_math_tok_s_median_n6": 172.6,
+    "decode_json_tok_s_median_n6": 103.1,
+    "decode_ctx2k_tok_s_median_n6": 90.9,
+    "dual_needle_2k": "PASS",
+    "dual_needle_5k": "PASS",
+    "dual_needle_16k": "PASS",
+    "vision_224_red_png": "PASS",
+    "wave2_nvfp4_gpu_parity_17_cases": "PASS (<= 1 BF16 ULP, locks=0)"
+  }
+}

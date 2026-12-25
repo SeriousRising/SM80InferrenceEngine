@@ -2,6 +2,7 @@
 """Original-layout NVFP4 MoE decode prototype; run in the serving image."""
 import inspect
 import json
+import os
 import sys
 from types import SimpleNamespace
 
@@ -16,7 +17,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
 from vllm.scalar_type import scalar_types
 
 E, TOPK, K, N, GROUP = 512, 10, 2560, 640, 16
-REPEAT, PEAK_GBPS = 20, 1592
+REPEAT, PEAK_GBPS = 20, float(os.environ.get("SM80_PEAK_GBPS", "1592"))
 CONFIGS = [
     triton.Config({"BLOCK_N": bn, "BLOCK_K": bk}, num_warps=w, num_stages=3)
     for bn, bk, w in ((32, 64, 4), (32, 128, 4), (64, 64, 4), (64, 128, 8))

@@ -9,10 +9,10 @@ pub(crate) mod hc_cuda;
 pub use hc_cuda::{HC_CUDA_DEFAULT_MAX_M, HC_CUDA_MAX_M, QwenHcCudaMode};
 mod manifest;
 pub(crate) use manifest::StartupCubins;
-mod marlin;
+pub(crate) mod marlin;
 pub(crate) mod marlin_dense;
 pub(crate) use marlin_dense::DenseFormat;
-mod marlin_fast;
+pub(crate) mod marlin_fast;
 pub use marlin_dense::{
     MarlinDenseTiles, validate_decode_config as validate_marlin_dense_decode_config,
 };
@@ -10603,8 +10603,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         } else {
             tokens
         };
-        if topk_cuda::TopkCudaBackend::splits_for_step(head_tokens, self.head_vocab_rows())
-            .is_none()
+        if topk_cuda::TopkCudaBackend::splits_for_step_with_sms(
+            head_tokens,
+            self.head_vocab_rows(),
+            self.context.sm_count(),
+        )
+        .is_none()
         {
             return false;
         }
@@ -10649,8 +10653,12 @@ impl<'ctx> Layer0Executor<'ctx> {
         {
             return false;
         }
-        if topk_cuda::TopkCudaBackend::splits_for_step(tokens as u32, self.head_vocab_rows())
-            .is_none()
+        if topk_cuda::TopkCudaBackend::splits_for_step_with_sms(
+            tokens as u32,
+            self.head_vocab_rows(),
+            self.context.sm_count(),
+        )
+        .is_none()
         {
             return false;
         }
@@ -10727,9 +10735,10 @@ impl<'ctx> Layer0Executor<'ctx> {
         if batch.len() == 1 && total_tokens <= topk_cuda::MAX_PRESENCE_STEP_TOKENS {
             return false;
         }
-        if topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
+        if topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
             total_tokens as u32,
             self.head_vocab_rows(),
+            self.context.sm_count(),
             self.batch_topk_splits_override,
         )
         .is_none()
@@ -11350,12 +11359,13 @@ impl<'ctx> Layer0Executor<'ctx> {
         max_position: u32,
         partial_slots: usize,
     ) -> u32 {
+        let sm_count = self.context.sm_count();
         if self.qsa_stable_splits && max_position < qsa_prefill_cuda::DECODE_CUDA_MIN_POS {
             // Each split writes one partial slot per token. Direct attention needs none.
             let cap = (partial_slots / tokens as usize).clamp(1, qsa::MAX_SPLITS as usize);
-            qsa::stable_splits(tokens).min(cap as u32)
+            qsa::stable_splits_for_sms(tokens, sm_count).min(cap as u32)
         } else {
-            qsa::default_splits(tokens, max_position)
+            qsa::default_splits_for_sms(tokens, max_position, sm_count)
         }
     }
 
@@ -11450,9 +11460,10 @@ impl<'ctx> Layer0Executor<'ctx> {
             fast_batch_argmax: self.fast_batch_topk
                 && !self.head_topk.get()
                 && tokens > 16
-                && topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
+                && topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
                     tokens,
                     self.head_vocab_rows(),
+                    self.context.sm_count(),
                     self.batch_topk_splits_override,
                 )
                 .is_some()
@@ -13660,9 +13671,10 @@ impl<'ctx> Layer0Executor<'ctx> {
                 &self.topk,
                 &self.topk_cuda,
                 &self.batch_presence_topk,
-                topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
+                topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
                     tokens,
                     head_rows,
+                    self.context.sm_count(),
                     self.batch_topk_splits_override,
                 ),
             )
@@ -13713,7 +13725,11 @@ impl<'ctx> Layer0Executor<'ctx> {
             && let (Some(topk), Some(topk_cuda), Some(splits)) = (
                 &self.topk,
                 &self.topk_cuda,
-                topk_cuda::TopkCudaBackend::splits_for_step(tokens, head_rows),
+                topk_cuda::TopkCudaBackend::splits_for_step_with_sms(
+                    tokens,
+                    head_rows,
+                    self.context.sm_count(),
+                ),
             )
         {
             if self.head_topk_presence20.get()
@@ -13814,23 +13830,29 @@ impl<'ctx> Layer0Executor<'ctx> {
             )?;
             return Ok(());
         }
+        let sm_count = self.context.sm_count();
         let argmax_splits = if !self.head_topk.get() {
             if self.fast_argmax_cuda {
-                topk_cuda::TopkCudaBackend::splits_for_step(tokens, head_rows).or_else(|| {
+                topk_cuda::TopkCudaBackend::argmax_splits_for_step_with_sms(
+                    tokens, head_rows, sm_count,
+                )
+                .or_else(|| {
                     self.fast_batch_topk
                         .then(|| {
-                            topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
+                            topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
                                 tokens,
                                 head_rows,
+                                sm_count,
                                 self.batch_topk_splits_override,
                             )
                         })
                         .flatten()
                 })
             } else if self.fast_batch_topk && tokens > 16 {
-                topk_cuda::TopkCudaBackend::batch_splits_for_step_with_override(
+                topk_cuda::TopkCudaBackend::batch_splits_for_step_with_sms(
                     tokens,
                     head_rows,
+                    sm_count,
                     self.batch_topk_splits_override,
                 )
             } else {
@@ -15542,7 +15564,7 @@ impl<'ctx> Layer0Executor<'ctx> {
             max_position: scratch.max_position,
             max_context: scratch.max_context as u32,
             splits: if prefill {
-                qsa::default_splits(tokens, scratch.max_position)
+                qsa::default_splits_for_sms(tokens, scratch.max_position, self.context.sm_count())
             } else {
                 self.qsa_triton_decode_splits(tokens, scratch.max_position, scratch.partial_slots)
             },
@@ -15707,7 +15729,7 @@ impl<'ctx> Layer0Executor<'ctx> {
                 let caches = self.states[position].qsa().expect("a QSA layer");
                 let score_stride = (scratch.max_context / COMPRESS_RATIO) as i32;
                 if let Some(split_scratch) = split_scratch {
-                    let splits = qsa_cuda::split_count(m);
+                    let splits = qsa_cuda::split_count_for_sms(m, self.context.sm_count());
                     let hist_args = [
                         caches.scores.as_arg(),
                         score_stride.into(),

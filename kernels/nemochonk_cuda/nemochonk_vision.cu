@@ -109,83 +109,250 @@ extern "C" __global__ __launch_bounds__(64) void nemochonk_vit_rope_interleaved_
   k[base + 1] = f32_to_bf16(k0 * sn + k1 * cs);
 }
 
-// Bidirectional single-image ViT Flash-style attention (16 heads, head_dim=128).
-// Grid: (ceil(N/4), n_heads=16), blockDim: 128 (4 warps, 1 query token per warp).
-// Each warp (32 lanes) owns 4 elements of head_dim=128 in registers -> 0 spills!
-extern "C" __global__ __launch_bounds__(128) void nemochonk_vit_attn_bf16(
-    const uint16_t* __restrict__ q, // [N, 16, 128]
-    const uint16_t* __restrict__ k, // [N, 16, 128]
-    const uint16_t* __restrict__ v, // [N, 16, 128]
-    uint16_t* __restrict__ out,     // [N, 16, 128]
+__device__ __forceinline__ uint32_t vit_smem_u32(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ int vit_swz128_bf16_c8(int row, int c8) {
+  return c8 ^ (row & 7);
+}
+
+__device__ __forceinline__ void vit_cp16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+               :: "r"(vit_smem_u32(dst)), "l"(src) : "memory");
+}
+
+__device__ __forceinline__ void vit_cp_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void vit_cp_wait0() {
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void vit_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__device__ __forceinline__ void vit_ldmatrix_x4_trans(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__device__ __forceinline__ void vit_mma_m16n8k16_bf16(
+    float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+        "f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3]));
+}
+
+__device__ __forceinline__ uint32_t vit_pack_bf16x2_rn(float a, float b) {
+  uint32_t r;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(b), "f"(a));
+  return r;
+}
+
+struct alignas(16) Vit64Smem {
+  __nv_bfloat16 k[64 * 128];
+  __nv_bfloat16 v[64 * 128];
+};
+
+// Bidirectional single-image ViT Tensor-Core FlashAttention (64x64 tiles, 16 heads, head_dim=128).
+// Grid: (ceil(N/64), n_heads=16), blockDim: 128 (4 warps x 16 Q rows, 2 CTAs/SM, 32 KiB SMEM, 0 spills).
+// Double-buffers K and V tiles via cp.async.cg while P stays in registers (no P SMEM round-trip).
+extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_vit_attn_bf16(
+    const uint16_t* __restrict__ q_u16, // [N, 16, 128]
+    const uint16_t* __restrict__ k_u16, // [N, 16, 128]
+    const uint16_t* __restrict__ v_u16, // [N, 16, 128]
+    uint16_t* __restrict__ out_u16,     // [N, 16, 128]
     int num_tokens,
     int n_heads) {
-  const int warp_id = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int qi = blockIdx.x * 4 + warp_id;
-  const int head = blockIdx.y;
-  if (head >= n_heads) return;
+  const int t0 = blockIdx.x * 64;
+  const int h = blockIdx.y;
+  if (t0 >= num_tokens || h >= n_heads) return;
 
-  constexpr float SCALE = 0.08838834764831845f; // 1 / sqrt(128)
-  constexpr int TILE_K = 32;
+  const __nv_bfloat16* q = reinterpret_cast<const __nv_bfloat16*>(q_u16);
+  const __nv_bfloat16* k_in = reinterpret_cast<const __nv_bfloat16*>(k_u16);
+  const __nv_bfloat16* v_in = reinterpret_cast<const __nv_bfloat16*>(v_u16);
+  __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(out_u16);
 
-  float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
-  if (qi < num_tokens) {
-    const uint16_t* qr = q + (static_cast<size_t>(qi) * n_heads + head) * 128;
-    q0 = bf16_to_f32(qr[lane]);
-    q1 = bf16_to_f32(qr[lane + 32]);
-    q2 = bf16_to_f32(qr[lane + 64]);
-    q3 = bf16_to_f32(qr[lane + 96]);
-  }
+  const int tid = threadIdx.x;
+  const int w = tid >> 5;
+  const int lane = tid & 31;
+  const int group = lane >> 2;
+  const int tg = lane & 3;
+  const int ld_mat = lane >> 3;
+  const int ld_row = lane & 7;
+  // (1 / sqrt(128)) * log2(e)
+  constexpr float SC_LOG2E = 0.08838834764831845f * 1.4426950408889634f;
+  const size_t row_stride = static_cast<size_t>(n_heads) * 128;
 
-  float m_i = -INFINITY;
-  float l_i = 0.0f;
-  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+  __shared__ Vit64Smem sm;
 
-  // Tile K and V in SMEM: 32 tokens x 128 BF16 x 2 = 16 KiB
-  __shared__ uint16_t sh_k[TILE_K][128];
-  __shared__ uint16_t sh_v[TILE_K][128];
-
-  for (int kb = 0; kb < num_tokens; kb += TILE_K) {
-    const int tile_len = min(TILE_K, num_tokens - kb);
-    // Cooperative load of K and V tiles (4096 uint16s / 128 threads = 32 elements/thread)
-    for (int idx = threadIdx.x; idx < tile_len * 128; idx += 128) {
-      int tk = idx >> 7;
-      int d = idx & 127;
-      size_t off = (static_cast<size_t>(kb + tk) * n_heads + head) * 128 + d;
-      sh_k[tk][d] = k[off];
-      sh_v[tk][d] = v[off];
-    }
-    __syncthreads();
-
-    if (qi < num_tokens) {
-      for (int tk = 0; tk < tile_len; ++tk) {
-        float dot = q0 * bf16_to_f32(sh_k[tk][lane]) +
-                    q1 * bf16_to_f32(sh_k[tk][lane + 32]) +
-                    q2 * bf16_to_f32(sh_k[tk][lane + 64]) +
-                    q3 * bf16_to_f32(sh_k[tk][lane + 96]);
-        dot = warp_reduce_sum(dot) * SCALE;
-
-        float m_new = fmaxf(m_i, dot);
-        float alpha = (m_i == -INFINITY) ? 0.0f : __expf(m_i - m_new);
-        float w = __expf(dot - m_new);
-        l_i = l_i * alpha + w;
-        o0 = o0 * alpha + w * bf16_to_f32(sh_v[tk][lane]);
-        o1 = o1 * alpha + w * bf16_to_f32(sh_v[tk][lane + 32]);
-        o2 = o2 * alpha + w * bf16_to_f32(sh_v[tk][lane + 64]);
-        o3 = o3 * alpha + w * bf16_to_f32(sh_v[tk][lane + 96]);
-        m_i = m_new;
+  auto load_tile = [&](const __nv_bfloat16* src, __nv_bfloat16* dst, int k0) {
+    const __nv_bfloat16* base = src + static_cast<size_t>(k0) * row_stride + static_cast<size_t>(h) * 128;
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+      const int r = it * 8 + (tid >> 4);
+      const int c8 = tid & 15;
+      __nv_bfloat16* d = dst + r * 128 + vit_swz128_bf16_c8(r, c8) * 8;
+      if (k0 + r < num_tokens) {
+        vit_cp16(d, base + static_cast<size_t>(r) * row_stride + c8 * 8);
+      } else {
+        *reinterpret_cast<uint4*>(d) = make_uint4(0, 0, 0, 0);
       }
     }
+  };
+
+  // Stage Q tile into sm.k temporarily, load into warp fragments, then prefetch K[0]
+  load_tile(q, sm.k, t0);
+  vit_cp_commit();
+  vit_cp_wait0();
+  __syncthreads();
+
+  uint32_t qf[8][4];
+  const int a_row = w * 16 + (ld_mat & 1) * 8 + ld_row;
+#pragma unroll
+  for (int kt = 0; kt < 8; ++kt) {
+    vit_ldmatrix_x4(
+        qf[kt][0], qf[kt][1], qf[kt][2], qf[kt][3],
+        vit_smem_u32(&sm.k[a_row * 128 + vit_swz128_bf16_c8(a_row, kt * 2 + (ld_mat >> 1)) * 8]));
+  }
+  __syncthreads();
+
+  load_tile(k_in, sm.k, 0);
+  vit_cp_commit();
+
+  float o[16][4];
+#pragma unroll
+  for (int nt = 0; nt < 16; ++nt) {
+    o[nt][0] = 0.0f;
+    o[nt][1] = 0.0f;
+    o[nt][2] = 0.0f;
+    o[nt][3] = 0.0f;
+  }
+  float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+
+  for (int k0 = 0; k0 < num_tokens; k0 += 64) {
+    vit_cp_wait0();
     __syncthreads();
+    load_tile(v_in, sm.v, k0);
+    vit_cp_commit();
+
+    float s[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      s[nt][0] = 0.0f;
+      s[nt][1] = 0.0f;
+      s[nt][2] = 0.0f;
+      s[nt][3] = 0.0f;
+    }
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+      for (int np = 0; np < 4; ++np) {
+        const int br = np * 16 + (ld_mat >> 1) * 8 + ld_row;
+        uint32_t x0, x1, x2, x3;
+        vit_ldmatrix_x4(
+            x0, x1, x2, x3,
+            vit_smem_u32(&sm.k[br * 128 + vit_swz128_bf16_c8(br, kt * 2 + (ld_mat & 1)) * 8]));
+        vit_mma_m16n8k16_bf16(s[np * 2], qf[kt], x0, x1);
+        vit_mma_m16n8k16_bf16(s[np * 2 + 1], qf[kt], x2, x3);
+      }
+    }
+
+    const int n_rem = num_tokens - k0;
+    float a = m0, c = m1;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const int col = nt * 8 + tg * 2;
+      const bool c0 = col < n_rem;
+      const bool c1 = col + 1 < n_rem;
+      s[nt][0] = c0 ? s[nt][0] * SC_LOG2E : -INFINITY;
+      s[nt][1] = c1 ? s[nt][1] * SC_LOG2E : -INFINITY;
+      s[nt][2] = c0 ? s[nt][2] * SC_LOG2E : -INFINITY;
+      s[nt][3] = c1 ? s[nt][3] * SC_LOG2E : -INFINITY;
+      a = fmaxf(a, fmaxf(s[nt][0], s[nt][1]));
+      c = fmaxf(c, fmaxf(s[nt][2], s[nt][3]));
+    }
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+    c = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
+    c = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 2));
+
+    const float al0 = (m0 == -INFINITY) ? 0.0f : exp2f(m0 - a);
+    const float al1 = (m1 == -INFINITY) ? 0.0f : exp2f(m1 - c);
+    float p0 = 0.0f, p1 = 0.0f;
+    uint32_t pf[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+      const float w00 = exp2f(s[nt][0] - a);
+      const float w01 = exp2f(s[nt][1] - a);
+      const float w10 = exp2f(s[nt][2] - c);
+      const float w11 = exp2f(s[nt][3] - c);
+      p0 += w00 + w01;
+      p1 += w10 + w11;
+      pf[nt >> 1][(nt & 1) * 2] = vit_pack_bf16x2_rn(w00, w01);
+      pf[nt >> 1][(nt & 1) * 2 + 1] = vit_pack_bf16x2_rn(w10, w11);
+    }
+    p0 += __shfl_xor_sync(0xffffffffu, p0, 1);
+    p0 += __shfl_xor_sync(0xffffffffu, p0, 2);
+    p1 += __shfl_xor_sync(0xffffffffu, p1, 1);
+    p1 += __shfl_xor_sync(0xffffffffu, p1, 2);
+    l0 = fmaf(l0, al0, p0);
+    l1 = fmaf(l1, al1, p1);
+    m0 = a;
+    m1 = c;
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+      o[nt][0] *= al0;
+      o[nt][1] *= al0;
+      o[nt][2] *= al1;
+      o[nt][3] *= al1;
+    }
+
+    vit_cp_wait0();
+    __syncthreads();
+    if (k0 + 64 < num_tokens) {
+      load_tile(k_in, sm.k, k0 + 64);
+    }
+    vit_cp_commit();
+
+#pragma unroll
+    for (int kt = 0; kt < 4; ++kt) {
+      const int vr = kt * 16 + (ld_mat & 1) * 8 + ld_row;
+#pragma unroll
+      for (int np = 0; np < 8; ++np) {
+        uint32_t x0, x1, x2, x3;
+        vit_ldmatrix_x4_trans(
+            x0, x1, x2, x3,
+            vit_smem_u32(&sm.v[vr * 128 + vit_swz128_bf16_c8(vr, np * 2 + (ld_mat >> 1)) * 8]));
+        vit_mma_m16n8k16_bf16(o[np * 2], pf[kt], x0, x1);
+        vit_mma_m16n8k16_bf16(o[np * 2 + 1], pf[kt], x2, x3);
+      }
+    }
   }
 
-  if (qi < num_tokens) {
-    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-    uint16_t* dst = out + (static_cast<size_t>(qi) * n_heads + head) * 128;
-    dst[lane] = f32_to_bf16(o0 * inv_l);
-    dst[lane + 32] = f32_to_bf16(o1 * inv_l);
-    dst[lane + 64] = f32_to_bf16(o2 * inv_l);
-    dst[lane + 96] = f32_to_bf16(o3 * inv_l);
+  const float i0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+  const float i1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+  const int r = t0 + w * 16 + group;
+#pragma unroll
+  for (int nt = 0; nt < 16; ++nt) {
+    const int c = nt * 8 + tg * 2;
+    if (r < num_tokens) {
+      *reinterpret_cast<uint32_t*>(out + static_cast<size_t>(r) * row_stride + static_cast<size_t>(h) * 128 + c) =
+          vit_pack_bf16x2_rn(o[nt][0] * i0, o[nt][1] * i0);
+    }
+    if (r + 8 < num_tokens) {
+      *reinterpret_cast<uint32_t*>(out + static_cast<size_t>(r + 8) * row_stride + static_cast<size_t>(h) * 128 + c) =
+          vit_pack_bf16x2_rn(o[nt][2] * i1, o[nt][3] * i1);
+    }
   }
 }
 

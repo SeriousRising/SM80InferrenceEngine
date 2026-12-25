@@ -43,6 +43,18 @@ const PENALIZED_TOPK20_KERNEL_NAMES: [&str; 2] =
     [SPLIT20_PENALIZED_KERNEL, MERGE20_PENALIZED_KERNEL];
 const ARGMAX_KERNEL_NAMES: [&str; 2] = [ARGMAX_SPLIT_KERNEL, ARGMAX_MERGE_KERNEL];
 pub(crate) const MAX_SPLITS: usize = 64;
+// The fixed-width kernels in lm_topk_splitv.cu read 16 logits per thread.
+const LOGITS_PER_SPLIT: usize = 256 * 16;
+
+pub(crate) fn fixed_topk_splits(vocab_rows: usize, target: u32) -> u32 {
+    debug_assert!((1..=MAX_SPLITS * LOGITS_PER_SPLIT).contains(&vocab_rows));
+    let required = vocab_rows.div_ceil(LOGITS_PER_SPLIT) as u32;
+    if target >= required {
+        target
+    } else {
+        required.next_power_of_two()
+    }
+}
 
 const SPLIT_ARGS: &[(&str, &str)] = &[
     ("logits_ptr", "*bf16"),
@@ -344,16 +356,45 @@ impl<'ctx> TopkCudaBackend<'ctx> {
 
     /// Select the Split-V factor for a sampled head step, or `None` when
     /// Triton's single-CTA-per-row kernel is already GPU-saturated.
-    ///
-    /// At `tokens <= 16` (every `c1..c16` 1-row-per-request draft step and
-    /// small-batch verify `c1..c3`), Split-V saturates all 74 SMs and fuses
-    /// `lm_argmax`. Above 16 rows on the 248k target head (`c8` M=40, `c16`
-    /// M=80), 64-split launches 2560–5120 CTAs and is slower than Triton.
+    #[cfg(test)]
     pub fn splits_for_step(tokens: u32, vocab_rows: usize) -> Option<u32> {
-        if tokens == 0 || tokens > 16 || vocab_rows == 0 || vocab_rows > MAX_SPLITS * 4096 {
+        Self::splits_for_step_with_sms(tokens, vocab_rows, 74)
+    }
+
+    /// Cover every vocabulary entry even when fewer blocks would fill the GPU.
+    pub fn splits_for_step_with_sms(
+        tokens: u32,
+        vocab_rows: usize,
+        sm_count: u32,
+    ) -> Option<u32> {
+        let target = Self::argmax_splits_for_step_with_sms(tokens, vocab_rows, sm_count)?;
+        Some(fixed_topk_splits(vocab_rows, target))
+    }
+
+    /// Argmax scans its entire split in a loop. Preserve its SM-aware grid
+    /// even when more than 4096 entries belong to one block.
+    pub fn argmax_splits_for_step_with_sms(
+        tokens: u32,
+        vocab_rows: usize,
+        sm_count: u32,
+    ) -> Option<u32> {
+        let max_rows = if sm_count <= 80 {
+            16
+        } else {
+            (sm_count / 4).clamp(16, MAX_BATCH_TOPK_ROWS as u32)
+        };
+        if tokens == 0
+            || tokens > max_rows
+            || !(1..=MAX_SPLITS * LOGITS_PER_SPLIT).contains(&vocab_rows)
+        {
             return None;
         }
-        Some(if vocab_rows <= 131_072 { 32 } else { 64 })
+        if sm_count <= 80 {
+            return Some(if vocab_rows <= 131_072 { 32 } else { 64 });
+        }
+        let max_useful = (vocab_rows.div_ceil(2048) as u32).clamp(2, MAX_SPLITS as u32);
+        let raw = sm_count.saturating_mul(2).div_ceil(tokens).clamp(2, max_useful);
+        Some(raw.next_power_of_two().min(MAX_SPLITS as u32))
     }
 
     /// Wave P4b (`--fast-batch-topk`): adaptive Split-V factor for `M = 1..=64`
@@ -366,37 +407,56 @@ impl<'ctx> TopkCudaBackend<'ctx> {
 
     /// Wave v16 (`--batch-topk-splits N`): same as [`Self::batch_splits_for_step`]
     /// with an optional explicit split count override in `1..=MAX_SPLITS`.
+    #[cfg(test)]
     pub fn batch_splits_for_step_with_override(
         tokens: u32,
         vocab_rows: usize,
         splits_override: Option<u32>,
     ) -> Option<u32> {
+        Self::batch_splits_for_step_with_sms(tokens, vocab_rows, 74, splits_override)
+    }
+
+    /// Dynamic SM-aware adaptive Split-V factor for `M = 1..=64`.
+    /// Preserves the exact 74-SM buckets on `<= 80` SMs and targets `sm_count * 2` CTAs
+    /// (power-of-2 splits clamped to `1..=MAX_SPLITS`) on `108/122/126`-SM A100s.
+    pub fn batch_splits_for_step_with_sms(
+        tokens: u32,
+        vocab_rows: usize,
+        sm_count: u32,
+        splits_override: Option<u32>,
+    ) -> Option<u32> {
         if tokens == 0
             || tokens > MAX_BATCH_TOPK_ROWS as u32
             || vocab_rows == 0
-            || vocab_rows > MAX_SPLITS * 4096
+            || vocab_rows > MAX_SPLITS * LOGITS_PER_SPLIT
         {
             return None;
         }
         if let Some(custom) = splits_override {
             return (1..=MAX_SPLITS as u32).contains(&custom).then_some(custom);
         }
-        let splits = match tokens {
-            1 => {
-                if vocab_rows <= 131_072 {
-                    32
-                } else {
-                    64
+        if sm_count <= 80 {
+            let splits = match tokens {
+                1 => {
+                    if vocab_rows <= 131_072 {
+                        32
+                    } else {
+                        64
+                    }
                 }
-            }
-            2..=4 => 32,
-            5..=8 => 16,
-            9..=16 => 8,
-            17..=40 => 4,
-            41..=64 => 2,
-            _ => unreachable!(),
-        };
-        Some(splits)
+                2..=4 => 32,
+                5..=8 => 16,
+                9..=16 => 8,
+                17..=40 => 4,
+                41..=64 => 2,
+                _ => unreachable!(),
+            };
+            return Some(splits);
+        }
+        let max_useful = (vocab_rows.div_ceil(2048) as u32).clamp(2, MAX_SPLITS as u32);
+        let target = sm_count.saturating_mul(2);
+        let needed = target.div_ceil(tokens).clamp(2, max_useful);
+        Some(needed.next_power_of_two().min(MAX_SPLITS as u32))
     }
 
     pub fn split_function(&self) -> &Function<'ctx> {
@@ -1536,5 +1596,43 @@ mod tests {
             TopkCudaBackend::load(&ctx, &bad_cb.0),
             Err(ExecutorError::Manifest(msg)) if msg.contains(CHAIN_LINK_BATCH_KERNEL)
         ));
+    }
+
+    #[test]
+    fn sampled_topk_covers_the_last_logit_on_every_verify_row() {
+        for sm in [70, 74, 80, 81, 108, 122, 126] {
+            for rows in 1..=64 {
+                for vocab in [1, 2048, 4096, 4097, 131072, 131073, 248320, 262144] {
+                    if let Some(n) = TopkCudaBackend::splits_for_step_with_sms(rows, vocab, sm) {
+                        assert!((n as usize) <= MAX_SPLITS && n.is_power_of_two());
+                        // The presence kernel rounds partition boundaries to 32-token words.
+                        assert!(vocab.div_ceil(32).div_ceil(n as usize) * 32 <= 4096);
+                    }
+                }
+            }
+        }
+        for sm in [108, 122, 126] {
+            assert_eq!(TopkCudaBackend::batch_splits_for_step_with_sms(1, 1, sm, None), Some(2));
+            assert_eq!(TopkCudaBackend::splits_for_step_with_sms(8, 248320, sm), Some(64));
+            assert_eq!(TopkCudaBackend::argmax_splits_for_step_with_sms(8, 248320, sm), Some(32));
+            assert_eq!(TopkCudaBackend::splits_for_step_with_sms(8, 262145, sm), None);
+        }
+    }
+
+    #[test]
+    fn topk_splits_scale_dynamically_across_70_to_126_sms() {
+        for sms in [70, 74, 80] {
+            assert_eq!(TopkCudaBackend::splits_for_step_with_sms(16, 248_320, sms), Some(64));
+            assert_eq!(TopkCudaBackend::splits_for_step_with_sms(17, 248_320, sms), None);
+            assert_eq!(TopkCudaBackend::batch_splits_for_step_with_sms(16, 248_320, sms, None), Some(8));
+            assert_eq!(TopkCudaBackend::batch_splits_for_step_with_sms(41, 248_320, sms, None), Some(2));
+        }
+        for sms in [108, 122, 126] {
+            // High-SM GPUs extend Split-V cutoff past 16 rows and target 2*sms CTAs.
+            assert!(TopkCudaBackend::splits_for_step_with_sms(24, 248_320, sms).is_some());
+            assert_eq!(TopkCudaBackend::batch_splits_for_step_with_sms(1, 248_320, sms, None), Some(64));
+            assert_eq!(TopkCudaBackend::batch_splits_for_step_with_sms(16, 248_320, sms, None), Some(16));
+            assert_eq!(TopkCudaBackend::batch_splits_for_step_with_sms(41, 248_320, sms, None), Some(8));
+        }
     }
 }

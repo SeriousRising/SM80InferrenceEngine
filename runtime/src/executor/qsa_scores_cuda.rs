@@ -189,7 +189,11 @@ impl<'ctx> QsaScoresCudaBackend<'ctx> {
         }
 
         let wave_ctas = if persistent {
-            ctx.multi_processor_count()?.max(1) as u32 * 3
+            let sms = ctx.sm_count();
+            // Persistent QSA score kernels declare `__launch_bounds__(128, 4)` (~17 KiB SMEM).
+            // Preserve `sms * 3` on <= 80-SM GPUs; scale to `sms * 4` on 108/122/126-SM A100s.
+            let mult = if sms <= 80 { 3 } else { 4 };
+            sms.saturating_mul(mult)
         } else {
             0
         };

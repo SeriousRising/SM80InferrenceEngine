@@ -2370,6 +2370,74 @@ mod blas {
     }
 
     #[test]
+    fn cublaslt_tuning_validates_sm_count_and_rejects_legacy_74sm_on_a100() {
+        use super::super::{CublasLtAlgoEntry, CublasLtTuning};
+
+        for sms in [70, 74, 80, 108, 122, 126] {
+            mock::reset();
+            mock::set_multiprocessor_count(sms);
+            let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+            assert_eq!(ctx.sm_count(), sms as u32);
+        }
+
+        // Export a table from a 122-SM card0 context.
+        mock::reset();
+        mock::set_multiprocessor_count(122);
+        blas_mock::reset();
+        blas_mock::set_algo_check_workspace(8192);
+        let ctx122 = Context::with_driver(mock::driver(), 0).unwrap();
+        let stream122 = ctx122.stream().unwrap();
+        let blas122 = Blas::with_library(&ctx122, blas_mock::library()).unwrap();
+        let buffers = buffers(&ctx122, 5, 512, 2560);
+        gemm(&blas122, &stream122, &buffers, [5, 512, 2560]).unwrap();
+        let exported122 = blas122.export_tuning();
+        assert_eq!(exported122.entries.len(), 1);
+        assert_eq!(exported122.entries[0].sm_count, Some(122));
+        let roundtrip = CublasLtTuning::parse(&exported122.to_json()).unwrap();
+        assert_eq!(roundtrip, exported122);
+
+        // Reloading on 122 SMs succeeds.
+        let mut blas122_reload = Blas::with_library(&ctx122, blas_mock::library()).unwrap();
+        let rep122 = blas122_reload.load_tuning(&roundtrip, WORKSPACE).unwrap();
+        assert_eq!(rep122.loaded, 1);
+        assert_eq!(rep122.skipped_metadata, 0);
+
+        // Loading a 122-SM table on 126-SM card1 skips metadata mismatch instead of reusing stale tiles.
+        mock::reset();
+        mock::set_multiprocessor_count(126);
+        blas_mock::reset();
+        blas_mock::set_algo_check_workspace(8192);
+        let ctx126 = Context::with_driver(mock::driver(), 0).unwrap();
+        let mut blas126 = Blas::with_library(&ctx126, blas_mock::library()).unwrap();
+        let rep126 = blas126.load_tuning(&roundtrip, WORKSPACE).unwrap();
+        assert_eq!(rep126.loaded, 0);
+        assert_eq!(rep126.skipped_metadata, 1);
+
+        // Legacy table (sm_count: None) loads on 74-SM CMP 170HX but is rejected on 126-SM A100.
+        let legacy = CublasLtTuning {
+            entries: vec![CublasLtAlgoEntry {
+                sm_count: None,
+                ..exported122.entries[0].clone()
+            }],
+        };
+        let legacy_parsed = CublasLtTuning::parse(&legacy.to_json()).unwrap();
+        assert_eq!(legacy_parsed.entries[0].sm_count, None);
+        let rep_legacy_126 = blas126.load_tuning(&legacy_parsed, WORKSPACE).unwrap();
+        assert_eq!(rep_legacy_126.loaded, 0);
+        assert_eq!(rep_legacy_126.skipped_metadata, 1);
+
+        mock::reset();
+        mock::set_multiprocessor_count(74);
+        blas_mock::reset();
+        blas_mock::set_algo_check_workspace(8192);
+        let ctx74 = Context::with_driver(mock::driver(), 0).unwrap();
+        let mut blas74 = Blas::with_library(&ctx74, blas_mock::library()).unwrap();
+        let rep_legacy_74 = blas74.load_tuning(&legacy_parsed, WORKSPACE).unwrap();
+        assert_eq!(rep_legacy_74.loaded, 1);
+        assert_eq!(rep_legacy_74.skipped_metadata, 0);
+    }
+
+    #[test]
     #[ignore = "set SM80_CUBLASLT_LIBRARY to a real libcublasLt.so to check symbol names"]
     fn real_library_exports_every_symbol() {
         let path = std::env::var_os("SM80_CUBLASLT_LIBRARY").expect("SM80_CUBLASLT_LIBRARY");

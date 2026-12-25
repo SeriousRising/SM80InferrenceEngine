@@ -117,6 +117,7 @@ impl SmallGemmTile {
 }
 
 pub(crate) struct SmallGemmCudaBackend<'ctx> {
+    sm_count: u32,
     specs: HashMap<String, KernelSpec>,
     functions: HashMap<String, Function<'ctx>>,
 }
@@ -165,7 +166,11 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
             functions.insert(spec.name.clone(), function);
         }
 
-        Ok(Self { specs, functions })
+        Ok(Self {
+            sm_count: ctx.sm_count(),
+            specs,
+            functions,
+        })
     }
 
     pub fn has_fused_shared_down(&self) -> bool {
@@ -199,25 +204,10 @@ impl<'ctx> SmallGemmCudaBackend<'ctx> {
     /// `8 <= N <= 512`, `N % 8 == 0`, `K >= 64`, `K % 64 == 0`), or `None`
     /// when the shape should stay on the existing GEMM path.
     pub fn select_small_n_split_k(&self, m: u32, n: u32, k: u32) -> Option<u32> {
-        if !(1..=TC_M8_MAX_M).contains(&m)
-            || n < TC_M8_N_ALIGN
-            || n > TC_M8_SMALL_N_MAX_N
-            || !n.is_multiple_of(TC_M8_N_ALIGN)
-            || k < TC_M8_K_ALIGN
-            || !k.is_multiple_of(TC_M8_K_ALIGN)
-            || !self.has_small_n_sk()
-        {
+        if !self.has_small_n_sk() {
             return None;
         }
-        let target = if n <= 128 {
-            8
-        } else if n <= 256 {
-            4
-        } else {
-            2
-        };
-        let max_by_k = (k / TC_M8_K_ALIGN).max(1);
-        Some(target.min(max_by_k).min(TC_M8_SMALL_N_MAX_SPLIT_K))
+        select_small_n_split_k_for_sms(m, n, k, self.sm_count)
     }
 
     /// Selects the default SM80 tile for `(m, n, k)`, or `None` when the shape
@@ -1161,4 +1151,56 @@ mod tests {
         assert_eq!(launches[2].name, TC_M8_SILU_MUL_N16_PREPACKED_KERNEL);
         assert_eq!(launches[2].grid, [160, 1, 1]);
     }
+
+    #[test]
+    fn small_n_split_k_scales_across_70_to_126_sms() {
+        // <= 80 SMs preserve exact 74-SM table.
+        for sms in [70, 74, 80] {
+            assert_eq!(select_small_n_split_k_for_sms(5, 96, 2560, sms), Some(8));
+            assert_eq!(select_small_n_split_k_for_sms(5, 256, 2560, sms), Some(4));
+            assert_eq!(select_small_n_split_k_for_sms(5, 512, 2560, sms), Some(2));
+        }
+        // 108/122/126 SMs target 2*sms CTAs (up to TC_M8_SMALL_N_MAX_SPLIT_K = 8),
+        // lifting N=256 (32 tiles -> 224/256 CTAs) and N=512 (64 tiles -> 256 CTAs) past the 128-CTA tail.
+        for (sms, exp_n256) in [(108, 7), (122, 8), (126, 8)] {
+            assert_eq!(select_small_n_split_k_for_sms(5, 96, 2560, sms), Some(8));
+            assert_eq!(select_small_n_split_k_for_sms(5, 256, 2560, sms), Some(exp_n256));
+            assert_eq!(select_small_n_split_k_for_sms(5, 512, 2560, sms), Some(4));
+        }
+    }
+}
+
+/// Pure SM-aware Split-K selector for `bf16_gemm_tc_m8_small_n_sk`.
+pub(crate) fn select_small_n_split_k_for_sms(
+    m: u32,
+    n: u32,
+    k: u32,
+    sm_count: u32,
+) -> Option<u32> {
+    if !(1..=TC_M8_MAX_M).contains(&m)
+        || n < TC_M8_N_ALIGN
+        || n > TC_M8_SMALL_N_MAX_N
+        || !n.is_multiple_of(TC_M8_N_ALIGN)
+        || k < TC_M8_K_ALIGN
+        || !k.is_multiple_of(TC_M8_K_ALIGN)
+    {
+        return None;
+    }
+    let target = if sm_count <= 80 {
+        if n <= 128 {
+            8
+        } else if n <= 256 {
+            4
+        } else {
+            2
+        }
+    } else {
+        let n_tiles = (n / TC_M8_N_ALIGN).max(1);
+        sm_count
+            .saturating_mul(2)
+            .div_ceil(n_tiles)
+            .clamp(2, TC_M8_SMALL_N_MAX_SPLIT_K)
+    };
+    let max_by_k = (k / TC_M8_K_ALIGN).max(1);
+    Some(target.min(max_by_k).min(TC_M8_SMALL_N_MAX_SPLIT_K))
 }

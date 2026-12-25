@@ -134,19 +134,29 @@ pub(crate) fn capped_decode_cuda_splits(
 }
 
 /// Wave D3 (`--qsa-decode-splits-v2`): balanced split-K heuristic for deep-context
-/// QSA decode on GA100 (74 SMs):
-/// - `tokens == 1`      -> `32` splits (`64/74` SMs = `86%`, vs `16/74` at `8` splits)
-/// - `2 <= tokens <= 8` -> `16` splits (`224` CTAs = `3.03x74` balanced waves at `M=7`)
-/// - `tokens > 8`       -> identical to [`decode_splits`]
+/// QSA decode, scaling dynamically with `sm_count`:
+/// - `sm_count <= 80` (70/74-SM CMP 170HX, 80-SM RTX 3080 Ti): `M=1 -> 32`, `M=2..=8 -> 16`
+/// - `sm_count > 80` (108/122/126-SM A100s): targets `>= 2 * sm_count` CTAs across `M=1..=8`
+///   (`M=1..=4 -> 32` [64..256 CTAs], `M=5..=8 -> 16` [160..256 CTAs]), avoiding 51% GPU underfill at M=2..3
+/// - `tokens > 8` -> identical to [`decode_splits`]
 ///
 /// Clamped to `1..=max_splits` so legacy `MAX_SPLITS = 16` packs cleanly clamp at `16`.
 pub fn decode_splits_v2(tokens: u32, sm_count: u32, max_splits: u32) -> u32 {
     let tokens = tokens.max(1);
+    let sm_count = sm_count.max(1);
     let max_s = max_splits.clamp(1, CUDA_MAX_SPLITS);
-    let raw = match tokens {
-        1 => 32,
-        2..=8 => 16,
-        _ => decode_splits(tokens, sm_count),
+    let raw = if sm_count <= 80 {
+        match tokens {
+            1 => 32,
+            2..=8 => 16,
+            _ => decode_splits(tokens, sm_count),
+        }
+    } else {
+        match tokens {
+            1..=4 => 32,
+            5..=8 => 16,
+            _ => decode_splits(tokens, sm_count),
+        }
     };
     raw.clamp(1, max_s)
 }
@@ -823,5 +833,27 @@ mod tests {
                 .iter()
                 .all(|name| backend.functions.contains_key(*name))
         );
+    }
+
+    #[test]
+    fn qsa_decode_and_select_splits_scale_across_70_to_126_sms() {
+        for sms in [70, 74, 80] {
+            assert_eq!(decode_splits_v2(1, sms, CUDA_MAX_SPLITS), 32);
+            assert_eq!(decode_splits_v2(2, sms, CUDA_MAX_SPLITS), 16);
+            assert_eq!(decode_splits_v2(4, sms, CUDA_MAX_SPLITS), 16);
+            assert_eq!(super::super::qsa_cuda::split_count_for_sms(1, sms), 32);
+            assert_eq!(super::super::qsa::stable_splits_for_sms(16, sms), 1);
+        }
+        for sms in [108, 122, 126] {
+            assert_eq!(decode_splits_v2(1, sms, CUDA_MAX_SPLITS), 32);
+            assert_eq!(decode_splits_v2(2, sms, CUDA_MAX_SPLITS), 32);
+            assert_eq!(decode_splits_v2(4, sms, CUDA_MAX_SPLITS), 32);
+            assert_eq!(decode_splits_v2(5, sms, CUDA_MAX_SPLITS), 16);
+            assert_eq!(super::super::qsa_cuda::split_count_for_sms(1, sms), 64);
+            assert_eq!(super::super::qsa_cuda::split_count_for_sms(2, sms), sms / 2);
+            // At tokens=16 (32 programs < 108..126 SMs), stable_splits stays > 1 instead of 25% underfill.
+            assert!(super::super::qsa::stable_splits_for_sms(16, sms) >= 7);
+            assert!(super::super::qsa::default_splits_for_sms(16, 8192, sms) >= 7);
+        }
     }
 }

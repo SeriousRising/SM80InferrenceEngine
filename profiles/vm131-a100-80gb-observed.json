@@ -1,0 +1,44 @@
+{
+  "captured_at_utc": "2026-12-22T06:53:41.272771+00:00",
+  "hostname": "cmp-dual-qwen",
+  "driver_version": "610.43.02",
+  "gpus": [
+    {
+      "index": "0",
+      "name": "NVIDIA A100 80GB PCIe",
+      "pci_bus_id": "00000000:01:00.0",
+      "pci_device_id": "0x20B510DE",
+      "vbios_version": "92.00.A0.00.03",
+      "total_mib": "81920",
+      "used_mib": "0",
+      "compute_capability": "8.0",
+      "pcie_generation": "3",
+      "pcie_width": "4",
+      "power_limit_w": "225.00",
+      "power_max_limit_w": "300.00",
+      "max_sm_mhz": "1410",
+      "max_mem_mhz": "1512",
+      "ecc_mode": "Enabled"
+    },
+    {
+      "index": "1",
+      "name": "NVIDIA A100 80GB PCIe",
+      "pci_bus_id": "00000000:02:00.0",
+      "pci_device_id": "0x20B510DE",
+      "vbios_version": "92.00.A0.00.03",
+      "total_mib": "81920",
+      "used_mib": "0",
+      "compute_capability": "8.0",
+      "pcie_generation": "3",
+      "pcie_width": "8",
+      "power_limit_w": "225.00",
+      "power_max_limit_w": "300.00",
+      "max_sm_mhz": "1410",
+      "max_mem_mhz": "1512",
+      "ecc_mode": "Enabled"
+    }
+  ],
+  "compute_pids": [],
+  "memory_total_kib": 109127584,
+  "memory_available_kib": 99845680
+}

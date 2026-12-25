@@ -1,0 +1,76 @@
+{
+  "schema": "qwen38-27b-a100-80gb-champion/v1",
+  "date": "2026-12-22",
+  "hardware": {
+    "host": "vm131",
+    "gpu": "1x Unlocked Native NVIDIA A100 80GB PCIe (GA100, SM80, 126 SMs, 40 MiB L2, 80 GiB HBM2e, PCIe 10de:20b5:10de:1533, GPU 0)",
+    "driver": "nvidia-dkms-610-open 610.43.02 (HPE VBIOS 92.00.A0.00.03, HW HBM2e ECC active)",
+    "power_limit_w": 300,
+    "peak_power_w": 289.33,
+    "peak_sm_mhz": 1410,
+    "max_gpu_temp_c": 55,
+    "max_hbm_temp_c": 63,
+    "volatile_ecc_errors": {
+      "corrected": 0,
+      "uncorrected": 0
+    }
+  },
+  "model": {
+    "target_repo": "unsloth/Qwen3.8-27B-NVFP4",
+    "drafter_repo": "z-lab/Qwen3.8-27B-DFlash2",
+    "architecture": "64L hybrid dense (48 GDN + 16 Gated GQA, H=5120, I=17408, V=248320); Unsloth Dynamic V3.0 (layers 0..55 NVFP4 MLP, layers 56..63 per-row FP8 MLP, all attn/GDN/lm_head FP8) + 5L SWA DFlash2 block-8 drafter",
+    "serving_engine": "sm80-qwen38-27b-serve",
+    "sm_count_scaling": "dynamic CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT (126 SMs)",
+    "custom_sm80_kernels": 31,
+    "ptxas_stack_and_spill_bytes": 0,
+    "gpu_parity_gpu0_126sm": "ALL_PASS (10/10 groups)",
+    "gpu_parity_gpu1_122sm": "ALL_PASS (10/10 groups)",
+    "marlin_acceleration": {
+      "nvfp4_mlp_56l": "marlin_moe_fast_v17 (100% lossless NVFP4 repack, dual_scale=true, fused_swiglu=true)",
+      "dense_fp8_64l": "marlin_dense_v17 W8A16 (StreamK4 / SK4Wide)",
+      "dflash2_5l": "marlin_dense_v17 W4G128 (U4G128)",
+      "cuda_graphs": true
+    }
+  },
+  "memory_and_startup": {
+    "load_time_s": 30.25,
+    "wall_ready_s": 32.07,
+    "measured_vram_mib": 59254,
+    "measured_vram_gib": 57.87,
+    "free_vram_gib": 22.13,
+    "max_context": 262144
+  },
+  "qualification_metrics_300w": {
+    "standalone_lm_head_fp8_m1_gb_s_gpu0": 1657.23,
+    "standalone_lm_head_fp8_m1_gb_s_gpu1": 1651.72,
+    "standalone_nvfp4_direct_hmma_prefill_tflops_gpu0": 137.12,
+    "standalone_nvfp4_direct_hmma_prefill_tflops_gpu1": 139.4,
+    "prefill_2k_tok_s_median_n6": 3281.9,
+    "prefill_2k_ms_median_n6": 586.87,
+    "prefill_2k_vs_cmp170hx_speedup": 1.392,
+    "prefill_3_5k_tok_s_median_n3": 3197.6,
+    "prefill_3_5k_ms_median_n3": 1004.81,
+    "prefill_3_5k_vs_cmp170hx_speedup": 1.432,
+    "prefill_16k_tok_s_median_n3": 2934.9,
+    "prefill_16k_ms_median_n3": 4792.98,
+    "decode_math_k0_tok_s": 59.03,
+    "decode_math_k7_tok_s_median_n6": 271.0,
+    "decode_math_ms_per_round": 22.42,
+    "decode_math_accept_len": 6.05,
+    "decode_math_k0_vs_k7_parity": "exact_match (sha16=28b3acf1eb0d0ce4)",
+    "decode_code_k0_tok_s": 59.0,
+    "decode_code_k7_tok_s_median_n6": 121.41,
+    "decode_code_ms_per_round": 22.12,
+    "decode_code_accept_len": 2.72,
+    "decode_code_k0_vs_k7_parity": "exact_match (sha16=4b74b1cdd127782c)",
+    "decode_json_k7_tok_s_median_n6": 276.63,
+    "decode_json_ms_per_round": 21.95,
+    "decode_json_accept_len": 6.1,
+    "decode_ctx2k_k7_tok_s_median_n6": 205.8,
+    "decode_ctx3_5k_k7_tok_s_median_n3": 187.19,
+    "round_latency_vs_cmp170hx_pct": -15.4,
+    "dual_needle_2k": "PASS (SOLAR-7319, LUNAR-4821)",
+    "dual_needle_3_5k": "PASS (DELTA-5192, SIGMA-8374)",
+    "dual_needle_16k": "PASS (ZENITH-6184, VORTEX-3907)"
+  }
+}

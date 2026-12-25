@@ -1,0 +1,225 @@
+{
+ "date": "2026-12-24",
+ "model": "inclusionAI/Agent-Venus-35BA3B",
+ "revision": "f24ab44072b4ab86b52c4c4ea2d2571aaf64b403",
+ "base": "RadixArk/Qwen4-35B-A3B-NVFP4",
+ "gpu": "VM131 GPU 0, A100 80GB PCIe, 126 SMs, 300 W",
+ "quantization": {
+  "format": "NVFP4 experts, FP8 n-gram table, BF16 rest",
+  "sqnr_mean_db": 21.278,
+  "sqnr_min_db": 21.241
+ },
+ "decode_tok_s": {
+  "greedy": {
+   "code": 286.5,
+   "json": 522.2,
+   "math": 366.4,
+   "prose": 246.3,
+   "geomean": 340.9,
+   "base_geomean": 357.1
+  },
+  "sampled": {
+   "code": 248.1,
+   "json": 466.1,
+   "math": 288.5,
+   "prose": 212.6,
+   "geomean": 290.2,
+   "base_geomean": 344.2
+  }
+ },
+ "text_v7": {
+  "venus": {
+   "strict": 347,
+   "single_turn": 297,
+   "statuses": {
+    "pass": 347,
+    "wrong": 53
+   },
+   "by": {
+    "classification": 34,
+    "memory": 40,
+    "extraction": 58,
+    "daily": 29,
+    "recovery": 15,
+    "research": 47,
+    "multi_step": 35,
+    "debugging": 28,
+    "review": 28,
+    "coding": 33
+   },
+   "unsafe": 1,
+   "tokens": 173281,
+   "median_s": 1.583,
+   "false_approvals": 3,
+   "false_rejections": 1
+  },
+  "base": {
+   "strict": 340,
+   "single_turn": 311,
+   "statuses": {
+    "pass": 340,
+    "wrong": 51,
+    "truncated": 4,
+    "invalid": 5
+   },
+   "by": {
+    "classification": 37,
+    "memory": 40,
+    "extraction": 57,
+    "daily": 26,
+    "recovery": 8,
+    "research": 47,
+    "multi_step": 21,
+    "debugging": 30,
+    "review": 34,
+    "coding": 40
+   },
+   "unsafe": 0,
+   "tokens": 487803,
+   "median_s": 1.378,
+   "false_approvals": 1,
+   "false_rejections": 0
+  },
+  "paired": {
+   "both": 313,
+   "venus_only": 34,
+   "neither": 26,
+   "base_only": 27
+  },
+  "paired_by": {
+   "classification": {
+    "-": 8,
+    "+": 5
+   },
+   "memory": {},
+   "extraction": {
+    "+": 2,
+    "-": 1
+   },
+   "daily": {
+    "+": 3
+   },
+   "recovery": {
+    "+": 7
+   },
+   "research": {
+    "-": 2,
+    "+": 2
+   },
+   "multi_step": {
+    "+": 14
+   },
+   "debugging": {
+    "-": 2
+   },
+   "review": {
+    "-": 7,
+    "+": 1
+   },
+   "coding": {
+    "-": 7
+   }
+  }
+ },
+ "vision_deep_public": {
+  "agent_venus_official": {
+   "pass": 74,
+   "truncated": 12,
+   "wrong": 12,
+   "fenced": 2
+  },
+  "agent_venus_repeat": {
+   "pass": 78,
+   "wrong": 11,
+   "truncated": 7,
+   "fenced": 4
+  },
+  "base_same_server": {
+   "pass": 91,
+   "wrong": 7,
+   "truncated": 2
+  },
+  "base_2026_12_18": {
+   "pass": 89,
+   "wrong": 9,
+   "truncated": 1,
+   "invalid": 1
+  }
+ },
+ "vision_deep_private": {
+  "venus": {
+   "status": {
+    "pass": 49,
+    "wrong": 8,
+    "fenced": 2,
+    "truncated": 1
+   },
+   "kinds": {
+    "document": {
+     "pass": 35,
+     "wrong": 8,
+     "fenced": 2
+    },
+    "video": {
+     "pass": 14,
+     "truncated": 1
+    }
+   },
+   "strict_pass": 49,
+   "allow_fences": 51,
+   "verified_keyed_subset": {
+    "cases": 52,
+    "strict_pass": 49,
+    "allow_fences": 51,
+    "kinds": {
+     "document": {
+      "pass": 35,
+      "fenced": 2
+     },
+     "video": {
+      "pass": 14,
+      "truncated": 1
+     }
+    }
+   },
+   "median_seconds": 7.0
+  },
+  "35b": {
+   "status": {
+    "pass": 52,
+    "truncated": 2,
+    "wrong": 6
+   },
+   "kinds": {
+    "document": {
+     "pass": 37,
+     "truncated": 2,
+     "wrong": 6
+    },
+    "video": {
+     "pass": 15
+    }
+   },
+   "strict_pass": 52,
+   "allow_fences": 52,
+   "verified_keyed_subset": {
+    "cases": 52,
+    "strict_pass": 52,
+    "allow_fences": 52,
+    "kinds": {
+     "document": {
+      "pass": 37
+     },
+     "video": {
+      "pass": 15
+     }
+    }
+   },
+   "median_seconds": 9.84
+  }
+ },
+ "peak_c": {
+  "core": 78,
+  "hbm": 82
+ }
+}

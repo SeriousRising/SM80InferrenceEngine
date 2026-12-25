@@ -19,7 +19,7 @@ pub use config::{
     parse_hybrid_pattern,
 };
 pub use engine::{
-    DensePrecision, GenerateRequest, GenerateStats, ImageInput, NemoChonkEngine,
-    NemoChonkEngineConfig,
+    DensePrecision, EmbeddingsPlacement, GenerateRequest, GenerateStats, ImageInput,
+    NemoChonkEngine, NemoChonkEngineConfig,
 };
 pub use tekken::{ChatMessage, ReasoningEffort, TekkenTokenizer, ToolCallSpec};

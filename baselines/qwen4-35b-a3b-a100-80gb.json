@@ -1,0 +1,121 @@
+{
+  "schema": "qwen4-35b-a100-80gb-champion/v1",
+  "date": "2026-12-22",
+  "environment_scope": "vm131_single_a100_126sm_and_dp2_248sm_qualification",
+  "hardware": {
+    "gpu0": "1x Unlocked Native NVIDIA A100 80GB PCIe (GA100, SM80, 126 SMs, 40 MiB L2, 80 GiB HBM2e, PCIe 10de:20b5:10de:1533, Gen3 x4)",
+    "gpu1": "1x Unlocked Native NVIDIA A100 80GB PCIe (GA100, SM80, 122 SMs, 40 MiB L2, 80 GiB HBM2e, PCIe 10de:20b5:10de:1533, Gen3 x8)",
+    "dp2_pool": "248 SMs, 160 GiB HBM2e (80 GiB per replica)",
+    "driver": "nvidia-dkms-610-open 610.43.02 (HPE VBIOS 92.00.A0.00.03, HW HBM2e ECC active)",
+    "power_limit_w": 300.0
+  },
+  "model": {
+    "target_repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "drafter_checkpoint": "Qwen4-35B-A3B-Dflash2-QSA (production Dec 15 QSA drafter, --dflash2-qsa-min-ctx 8192 --thinking on --model-card-sampling)",
+    "engine": "sm80-serve (Phase 1 dynamic SM scaling; legacy 74-SM cublaslt_qwen4_35b.json entries cleanly skipped on 126/122-SM GPUs)",
+    "honest_comparison_note": "Uses the current production Dflash2-QSA drafter + --thinking on + --model-card-sampling from serve-18420.sh (whereas the Dec 4 CMP 170HX baseline used the older non-QSA Dflash2 drafter). Per-round GPU latency (verify 7.24 ms vs 7.93 ms, total 8.34 ms vs 8.97 ms) and 44.5K cold prefill (13,412.6 tok/s vs 9,442.2 tok/s) are direct hardware apples-to-apples comparisons; concurrency aggregate tok/s differs because Dflash2-QSA accepts fewer tokens (~0.67/round) on the non-thinking concurrency prompt."
+  },
+  "profiles": {
+    "profile_a_single_card_262k5": {
+      "description": "Single unlocked A100 80GB (GPU 0, 126 SMs, 300 W), 262,144 context x 5 slots (max-batch 3, prefix-cache 2), 24.15 GiB free VRAM",
+      "load_time_s": 38.08,
+      "vram_mib": 57192,
+      "vram_gib": 55.85,
+      "free_vram_gib": 24.15,
+      "gpu1_vram_mib": 6,
+      "round_timing_ms": {
+        "verify": 7.24,
+        "accept": 0.00,
+        "commit": 0.02,
+        "project": 0.01,
+        "draft": 1.07,
+        "total": 8.34,
+        "verify_vs_cmp170hx_pct": -8.7,
+        "total_vs_cmp170hx_pct": -7.0
+      },
+      "c1_greedy_4rep_median_tok_s": {
+        "json": 504.65,
+        "math": 469.36,
+        "code": 352.33,
+        "prose": 289.29,
+        "ttft_ms_range": [19.05, 22.95],
+        "deterministic": true
+      },
+      "c1_sampled_4rep_median_tok_s": {
+        "json": 415.35,
+        "math": 308.81,
+        "code": 211.91,
+        "prose": 169.71,
+        "deterministic_with_seed": true
+      },
+      "long_context": {
+        "depth_44451": {
+          "cold_prefill_tok_s": 13412.61,
+          "cold_ttft_ms": 3314.12,
+          "cold_prefill_vs_cmp170hx_speedup": 1.420,
+          "cold_needles_exact": true,
+          "warm_cached_tokens": 44416,
+          "warm_prefix_ttft_ms": 24.53,
+          "deep_decode_tok_s": 510.76,
+          "warm_needles_exact": true
+        }
+      },
+      "concurrency_c3_agg_tok_s": 402.03,
+      "gates": {
+        "warmup": "READY",
+        "think_17x23": "391 (598.07 tok/s, PASS)",
+        "utf8_accents": "exact (892.85 tok/s, PASS)"
+      },
+      "telemetry": {
+        "max_gpu_c": 45,
+        "max_mem_c": 54,
+        "max_power_w": 288.73,
+        "max_sm_mhz": 1410,
+        "ecc_corr_max": 0,
+        "ecc_uncorr_max": 0
+      }
+    },
+    "profile_b_single_card_16k16_k3": {
+      "description": "Single unlocked A100 80GB (GPU 0, 126 SMs, 300 W), 16K context x 16 slots (max-batch 16, dflash2-draft-steps 3, prefix-cache 0)",
+      "load_time_s": 23.06,
+      "vram_mib": 37034,
+      "vram_gib": 36.17,
+      "c4_agg_tok_s": 574.29,
+      "c8_agg_tok_s": 927.66,
+      "c16_agg_tok_s": 1257.82,
+      "all_ok": true,
+      "telemetry": {
+        "max_gpu_c": 41,
+        "max_mem_c": 53,
+        "max_power_w": 259.94,
+        "max_sm_mhz": 1410,
+        "ecc_corr_max": 0,
+        "ecc_uncorr_max": 0
+      }
+    },
+    "profile_c_dp2_dual_card_262k5": {
+      "description": "2x Unlocked A100 80GB (--dp 2, GPU 0 126 SMs + GPU 1 122 SMs = 248 SMs / 160 GiB, 300 W each, 262K x 5 per replica)",
+      "load_time_s": 42.55,
+      "gpu0_vram_mib": 57192,
+      "gpu1_vram_mib": 57178,
+      "c1_greedy_json_tok_s": 504.49,
+      "c1_greedy_math_tok_s": 469.40,
+      "c2_agg_tok_s": 474.49,
+      "c4_agg_tok_s": 694.30,
+      "c6_agg_tok_s": 854.79,
+      "all_ok": true,
+      "telemetry": {
+        "gpu0_max_gpu_c": 39,
+        "gpu0_max_mem_c": 52,
+        "gpu0_max_power_w": 242.95,
+        "gpu0_max_sm_mhz": 1410,
+        "gpu1_max_gpu_c": 30,
+        "gpu1_max_mem_c": 44,
+        "gpu1_max_power_w": 244.54,
+        "gpu1_max_sm_mhz": 1410,
+        "ecc_corr_max": 0,
+        "ecc_uncorr_max": 0
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "temperature": 0,
+  "max_tokens": 32768,
+  "reasoning_effort": "high",
+  "chat_template_kwargs": {
+    "enable_thinking": true,
+    "reasoning_effort": "high"
+  },
+  "thinking_budget": 4096
+}

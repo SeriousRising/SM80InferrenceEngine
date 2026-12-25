@@ -683,7 +683,11 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             // 439 us on w13 and 216 us vs 235 us on w2 on A100 SM80).
             let no_tb_reduce = threads < thread_n;
             let dense_prefill = moe_block_size >= 16 && prob_m.saturating_mul(top_k) >= 1536;
-            let prefer_n256 = !dense_prefill && no_tb_reduce;
+            // On high-SM GPUs (> 80 SMs, e.g. 108/122/126-SM A100s), do not force n256
+            // when est_mn_tiles < sms (e.g. M=1 w2 = 64/100 tiles leaving 22-62 SMs idle);
+            // fall through to n128/n64 so all SMs stay active.
+            let fills_gpu = est_mn_tiles >= self.sms as u32;
+            let prefer_n256 = !dense_prefill && no_tb_reduce && (self.sms <= 80 || fills_gpu);
             let n_rank = if dense_prefill {
                 u32::MAX - thread_n
             } else {
@@ -819,6 +823,160 @@ impl<'ctx> MarlinFastBackend<'ctx> {
             // alongside resident CTAs for A-row reuse across contiguous N-tiles.
             shared_memory: cache,
         })
+    }
+
+    /// Selects the optimal `m8` Stream-K NVFP4 kernel for a dense 1-expert MLP (`num_experts=1`,
+    /// `top_k=1`, `prob_m <= 8`), sizing CTAs/SM from `(prob_n / thread_n) * (prob_k / thread_k)`
+    /// and avoiding high Stream-K lock contention on narrow-N / deep-K matrices (`down_proj`).
+    pub fn select_for_dense(
+        &self,
+        prob_m: u32,
+        prob_n: u32,
+        prob_k: u32,
+        fuse_swiglu: bool,
+    ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        if prob_m == 0 || prob_m > 16 || prob_n == 0 || prob_k == 0 {
+            return Err(ExecutorError::Manifest(format!(
+                "invalid dense marlin_moe_fast shape M={prob_m} N={prob_n} K={prob_k}"
+            )));
+        }
+        let target_moe_block: u32 = if prob_m <= 8 { 8 } else { 16 };
+        let sms_u32 = self.sms as u32;
+        if target_moe_block == 8
+            && self.forced_config.is_none()
+            && self.dp_v2
+            && fuse_swiglu
+            && self.has_dp_v2()
+            && prob_n.is_multiple_of(128)
+            && prob_k.is_multiple_of(128)
+            && prob_n / 128 >= sms_u32.saturating_mul(2)
+            && let Some(config) = self
+                .gemms
+                .iter()
+                .find(|cfg| cfg.spec.name == M8_DP_V2_KERNEL_NAME)
+        {
+            let threads = config.spec.constexprs["THREADS"];
+            let cache = config.spec.shared_memory_bytes;
+            if cache <= self.max_shared as u32 {
+                let registers_per_thread = (config.registers.max(1) as u32).next_multiple_of(8);
+                let register_limit = 65_536 / (registers_per_thread * threads);
+                let smem_limit = self.max_shared as u32 / (cache + 1536);
+                let mut allow = register_limit.min(smem_limit).clamp(1, 4);
+                while allow > 1
+                    && cache > (self.max_shared as u32 / allow).saturating_sub(1024)
+                {
+                    allow -= 1;
+                }
+                let n_tiles = prob_n / 128;
+                let grid = (sms_u32 * allow).min(n_tiles).max(1);
+                return Ok(MarlinLaunch {
+                    spec: &config.spec,
+                    function: &self.functions[&config.spec.name],
+                    grid,
+                    shared_memory: cache,
+                });
+            }
+        }
+        let mut best = None;
+        for config in &self.gemms {
+            if config.spec.constexprs["MOE_BLOCK_SIZE"] != target_moe_block
+                || config.spec.constexprs.get("ZERO_LOCK_DP") == Some(&1)
+                || (config.spec.constexprs.get("FUSE_SWIGLU") == Some(&1)) != fuse_swiglu
+                || self
+                    .forced_config
+                    .as_ref()
+                    .is_some_and(|forced| *forced != config.spec.name)
+            {
+                continue;
+            }
+            let thread_k = config.spec.constexprs["THREAD_K"];
+            let thread_n = config.spec.constexprs["THREAD_N"];
+            let threads = config.spec.constexprs["THREADS"];
+            let stages = config.spec.constexprs["STAGES"];
+            if !prob_k.is_multiple_of(thread_k) || !prob_n.is_multiple_of(thread_n) {
+                continue;
+            }
+            let cache = config.spec.shared_memory_bytes;
+            let single_k_warp = thread_n == 256 && threads == 128;
+            let max_ctas_per_sm = if single_k_warp {
+                if self.m8_grid4 { 4 } else { 3 }
+            } else {
+                4
+            };
+            let registers_per_thread = (config.registers.max(1) as u32).next_multiple_of(8);
+            let register_limit = 65_536 / (registers_per_thread * threads);
+            let smem_limit = self.max_shared as u32 / (cache + 1536);
+            let mut allow = register_limit.min(smem_limit).clamp(1, max_ctas_per_sm);
+            let n_tiles = prob_n / thread_n;
+            let total_tiles = n_tiles.saturating_mul(prob_k / thread_k);
+            let work_allow = (total_tiles / (4 * sms_u32)).max(1);
+            allow = allow.min(work_allow).max(1);
+            while allow > 1 && cache > (self.max_shared as u32 / allow).saturating_sub(1024) {
+                allow -= 1;
+            }
+            if cache > self.max_shared as u32 {
+                continue;
+            }
+            let grid = sms_u32 * allow;
+            let max_split = grid.div_ceil(n_tiles);
+            let no_tb_reduce = threads < thread_n;
+            let active_threads = allow * threads;
+            let key = (
+                stages == 3,
+                u32::MAX - max_split.max(7),
+                no_tb_reduce,
+                allow,
+                u32::MAX - max_split,
+                active_threads,
+                thread_n,
+                thread_k,
+            );
+            let launch = MarlinLaunch {
+                spec: &config.spec,
+                function: &self.functions[&config.spec.name],
+                grid,
+                shared_memory: cache,
+            };
+            if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+                best = Some((key, launch));
+            }
+        }
+        best.map(|(_, launch)| launch).ok_or_else(|| {
+            ExecutorError::Manifest(format!(
+                "no dense marlin_moe_fast config supports M={prob_m} N={prob_n} K={prob_k} FUSE_SWIGLU={}",
+                u32::from(fuse_swiglu)
+            ))
+        })
+    }
+
+    /// Selects a specific loaded `marlin_moe_fast` kernel by exact symbol name and grid size.
+    pub fn select_exact_dense(
+        &self,
+        name: &str,
+        grid: u32,
+    ) -> Result<MarlinLaunch<'_, 'ctx>, ExecutorError> {
+        let config = self
+            .gemms
+            .iter()
+            .find(|cfg| cfg.spec.name == name)
+            .ok_or_else(|| ExecutorError::Manifest(format!("marlin_moe_fast missing `{name}`")))?;
+        let cache = config.spec.shared_memory_bytes;
+        if cache > self.max_shared as u32 {
+            return Err(ExecutorError::Manifest(format!(
+                "marlin_moe_fast `{name}` smem {cache} exceeds device max {}",
+                self.max_shared
+            )));
+        }
+        Ok(MarlinLaunch {
+            spec: &config.spec,
+            function: &self.functions[&config.spec.name],
+            grid: grid.max(1),
+            shared_memory: cache,
+        })
+    }
+
+    pub fn sms(&self) -> u32 {
+        self.sms as u32
     }
 }
 
@@ -2089,5 +2247,143 @@ mod tests {
             .err()
             .expect("sm_86 pack must be rejected on SM80 device");
         assert!(err.to_string().contains("sm_86"), "{err}");
+    }
+
+    #[test]
+    fn select_for_dense_qwen38_27b_avoids_down_proj_lock_contention() {
+        mock::reset();
+        let pack = TempDir::new("marlin_fast_dense_27b");
+        write_mock_m8_dp_pack(&pack.0);
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        for sms in [74i32, 108i32] {
+            let manifest = KernelManifest::read_native(&pack.0, "marlin_moe_fast").unwrap();
+            let prepared = MarlinFastBackend::prepare(&pack.0, None, manifest, 166_912).unwrap();
+            let mut backend = MarlinFastBackend::load_prepared_with_spec(
+                &ctx,
+                prepared,
+                sms,
+                QwenModelSpec::QWEN38_FLASH_NEXT,
+            )
+            .unwrap();
+            backend.m8_grid4 = true;
+
+            for m in [1u32, 8u32] {
+                // Fused W13 [34816, 5120] -> single-K-warp n256_t128_s3_swiglu at full multi-CTA grid
+                let w13 = backend.select_for_dense(m, 34_816, 5_120, true).unwrap();
+                assert_eq!(w13.spec.name, "marlin_nvfp4_fast_m8_k64_n256_t128_s3_swiglu");
+                assert!(w13.grid >= sms as u32 * 3, "sms={sms} w13 grid={}", w13.grid);
+                assert!(w13.grid <= sms as u32 * 4);
+
+                // Separate gate/up [17408, 5120] -> single-K-warp n256_t128_s3
+                let gu = backend.select_for_dense(m, 17_408, 5_120, false).unwrap();
+                assert_eq!(gu.spec.name, "marlin_nvfp4_fast_m8_k64_n256_t128_s3");
+                assert!(gu.grid >= sms as u32 * 3);
+
+                // Narrow-N deep-K down_proj [5120, 17408] -> avoids 15-way n256 lock contention
+                let down = backend.select_for_dense(m, 5_120, 17_408, false).unwrap();
+                let down_tn = down.spec.constexprs["THREAD_N"];
+                let down_n_tiles = 5_120 / down_tn;
+                assert!(
+                    down.grid.div_ceil(down_n_tiles) <= 6,
+                    "sms={sms} down_proj {} had high lock contention (grid={} n_tiles={})",
+                    down.spec.name,
+                    down.grid,
+                    down_n_tiles
+                );
+                assert_eq!(
+                    down.spec.name,
+                    "marlin_nvfp4_fast_m8_k128_n64_t128_s3",
+                    "expected 4-CTA/SM 80-N-tile k128_n64_t128_s3 for down_proj, got {}",
+                    down.spec.name
+                );
+                assert_eq!(down.grid, sms as u32 * 4);
+            }
+        }
+    }
+
+    #[test]
+    fn select_for_dense_qwen38_27b_uses_dp_v2_for_fused_w13_when_enabled() {
+        mock::reset();
+        let pack = TempDir::new("marlin_fast_dense_27b_dp_v2");
+        let names = [
+            KERNEL_NAMES.as_slice(),
+            SWIGLU_KERNEL_NAMES.as_slice(),
+            M32_KERNEL_NAMES.as_slice(),
+            M32_N256_KERNEL_NAMES.as_slice(),
+            M64_KERNEL_NAMES.as_slice(),
+            M8_DP_KERNEL_NAMES.as_slice(),
+            &[M8_DP_V2_KERNEL_NAME],
+            INTERLEAVED_REPACK_KERNEL_NAMES.as_slice(),
+        ]
+        .concat();
+        write_mock_pack_with_names(&pack.0, &names);
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+
+        let manifest = KernelManifest::read_native(&pack.0, "marlin_moe_fast").unwrap();
+        let prepared = MarlinFastBackend::prepare(&pack.0, None, manifest, 166_912).unwrap();
+        let mut backend = MarlinFastBackend::load_prepared_with_spec(
+            &ctx,
+            prepared,
+            74,
+            QwenModelSpec::QWEN38_FLASH_NEXT,
+        )
+        .unwrap();
+        backend.m8_grid4 = true;
+        backend.dp_v2 = true;
+
+        for m in [1u32, 8u32] {
+            let w13 = backend.select_for_dense(m, 34_816, 5_120, true).unwrap();
+            assert_eq!(w13.spec.name, M8_DP_V2_KERNEL_NAME);
+            assert_eq!(w13.grid, 272);
+
+            let down = backend.select_for_dense(m, 5_120, 17_408, false).unwrap();
+            assert_eq!(down.spec.name, "marlin_nvfp4_fast_m8_k128_n64_t128_s3");
+            assert_eq!(down.grid, 74 * 4);
+        }
+    }
+
+    #[test]
+    fn m1_w2_avoids_n256_underfill_on_122_and_126_sms() {
+        mock::reset();
+        let pack = TempDir::new("marlin_fast_a100_w2_scaling");
+        let names = [
+            KERNEL_NAMES.as_slice(),
+            SWIGLU_KERNEL_NAMES.as_slice(),
+            M32_KERNEL_NAMES.as_slice(),
+            M32_N256_KERNEL_NAMES.as_slice(),
+            M64_KERNEL_NAMES.as_slice(),
+            M8_DP_KERNEL_NAMES.as_slice(),
+        ]
+        .concat();
+        write_mock_pack_with_names(&pack.0, &names);
+        let ctx = Context::with_driver(mock::driver(), 0).unwrap();
+        let manifest = KernelManifest::read_native(&pack.0, "marlin_moe_fast").unwrap();
+
+        // Qwen4-35B M=1 W2 (N=2048, top_k=8 -> 64 n256 tiles vs 128 n128 / 256 n64 tiles):
+        // On 122/126 SMs, n256 leaves 58-62 SMs idle, so select_impl picks a finer tile filling the GPU.
+        for sms in [108, 122, 126] {
+            let prepared =
+                MarlinFastBackend::prepare(&pack.0, None, manifest.clone(), 166_912).unwrap();
+            let backend = MarlinFastBackend::load_prepared_with_spec(
+                &ctx,
+                prepared,
+                sms,
+                QwenModelSpec::QWEN4_35B_A3B,
+            )
+            .unwrap();
+            let w2 = backend.select(1, 2_048, 512, 8).unwrap();
+            assert_ne!(
+                w2.spec.name,
+                "marlin_nvfp4_fast_m8_k64_n256_t128_s3",
+                "sms={sms} must not pick single-K-warp n256_t128 clamped to 64 CTAs"
+            );
+            assert!(
+                w2.grid >= sms as u32,
+                "sms={sms} expected grid >= sms (zero idle SMs), got {} ({})",
+                w2.grid,
+                w2.spec.name
+            );
+        }
     }
 }

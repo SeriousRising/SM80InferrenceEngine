@@ -1,0 +1,917 @@
+{
+  "model": "Mistral 5 NemoChonk Nano (NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL)",
+  "branch": "t3/nemochonk-sm80",
+  "date": "2026-12-21",
+  "hardware": {
+    "host": "vm131",
+    "driver": "nvidia-dkms-610-open 610.43.02 (unmodified stock Ubuntu DKMS, 0 Xids)",
+    "vbios": "92.00.A0.00.03 (signed HPE A100 80GB PCIe 10de:20b5:10de:1533, HW ECC enabled)",
+    "gpu0": {
+      "name": "NVIDIA A100 80GB PCIe",
+      "pci_bus_id": "0000:01:00.0",
+      "sm_count": 126,
+      "vram_mib": 81920,
+      "pcie": "Gen3 x4",
+      "stock_hbm2e_mhz": 1512,
+      "bus_width_bits": 5120,
+      "theoretical_hbm2e_gb_s": 1935.36,
+      "measured_mem_probe_read_gb_s": 1719.1,
+      "measured_mem_probe_dram_latency_ns": 267.57,
+      "measured_nvidia_bench_read_gb_s": 1743.43,
+      "measured_nvidia_bench_write_gb_s": 1756.87,
+      "measured_nvidia_bench_copy_gb_s": 1629.47,
+      "measured_nvidia_bench_d2d_gb_s": 1660.11,
+      "measured_bf16_tensor_tflops_225w": 344.32,
+      "measured_int8_tensor_tops_225w": 700.33
+    },
+    "gpu1": {
+      "name": "NVIDIA A100 80GB PCIe",
+      "pci_bus_id": "0000:02:00.0",
+      "sm_count": 122,
+      "vram_mib": 81920,
+      "pcie": "Gen3 x8",
+      "stock_hbm2e_mhz": 1512,
+      "bus_width_bits": 5120,
+      "theoretical_hbm2e_gb_s": 1935.36,
+      "measured_mem_probe_read_gb_s": 1710.7,
+      "measured_mem_probe_dram_latency_ns": 267.0,
+      "measured_nvidia_bench_read_gb_s": 1739.42,
+      "measured_nvidia_bench_write_gb_s": 1769.77,
+      "measured_nvidia_bench_copy_gb_s": 1630.44,
+      "measured_nvidia_bench_d2d_gb_s": 1663.12,
+      "measured_bf16_tensor_tflops_225w": 333.36,
+      "measured_int8_tensor_tops_225w": 678.1
+    },
+    "hbm2e_oc_status": "blocked_on_stock_nvidia_open: unmodified nvidia-dkms-610-open has no RmVbiosOverride hook (verified in nv.c:4114, kernel_gsp_vbios_tu102.c:442, gsp_ga10x.bin), NVML GPC/MEM VF offset range is [0..0] MHz, and FBPA PLL PLM is locked 0xffffffcf; stock driver kept unmodified per AGENTS.md"
+  },
+  "configuration": {
+    "dense_precision": "w8a16 (rowmajor PRMT+HFMA2 decode, m1_2row gated to N>=8192 on >80 SMs, 2D vec8 dequant + cuBLASLt BF16 prefill)",
+    "lm_head_precision": "w8a16 (grid=sm_count*8: 1008 on GPU 0 / 976 on GPU 1) + W4G32 draft_lm_head",
+    "embeddings_placement": "auto -> gpu (1.50 GiB VRAM via nemochonk_embed_lookup_bf16 when >=3.50 GiB free; auto-stays host on 64 GiB)",
+    "dsa_decode_splits": "120 constant across m=1..4 on >=120 SMs (zero wave-tail & bit-exact k=0==k=1==k=2 across GPU 0 and GPU 1)",
+    "gdp_wy_scan": "Phase 3 double-buffered cp.async XOR-swizzled SMEM: 96-CTA (128t, 63.5 KiB dyn SMEM) on >=96 SMs (2.934x faster, 55.0 -> 18.7 ms) and 48-CTA (256t, 66.6 KiB dyn SMEM) on <96 SMs (2.286x faster, 55.0 -> 24.1 ms); 0.00e+00 bit-exact",
+    "prefill_bf16_cache": "auto-enabled on 80 GiB A100 (+6.13 GiB, leaves 7.66 GiB free at c8192; auto-off on 64 GiB CMP 170HX); pre-dequants dense W8A16 once at startup for zero w8_dequant_bf16 during prefill while keeping W8A16 decode intact",
+    "vision_encoder": "pixtral_30l_bf16_loaded",
+    "mtp": "enabled_depth_3_w4g32_draft_head",
+    "max_context": 1048576,
+    "prefill_max_chunk": 16384,
+    "dsa_scores_mib": 512,
+    "cublaslt_workspace_mib": 64,
+    "custom_sm80_kernels": 85,
+    "ptxas_stack_and_spill_bytes": 0
+  },
+  "standalone_roofline_1512mhz": {
+    "gpu0_126sm": {
+      "lm_head_grid": 1008,
+      "lm_head_w8a16_argmax_m1_us": 490.5,
+      "lm_head_w8a16_argmax_m1_gb_s": 1644.0,
+      "lm_head_w8a16_pct_1935_4_peak": 84.94,
+      "lm_head_w4g32_argmax_m1_us": 325.12,
+      "lm_head_w4g32_argmax_m1_gb_s": 1393.3
+    },
+    "gpu1_122sm": {
+      "lm_head_grid": 976,
+      "lm_head_w8a16_argmax_m1_us": 490.5,
+      "lm_head_w8a16_argmax_m1_gb_s": 1644.0,
+      "lm_head_w8a16_pct_1935_4_peak": 84.94,
+      "lm_head_w4g32_argmax_m1_us": 326.66,
+      "lm_head_w4g32_argmax_m1_gb_s": 1386.8
+    },
+    "phase2_microbench_gpu0_126sm": {
+      "w8a16_m1_4row_vs_2row_us": {
+        "1024x3072": {
+          "4row": 12.29,
+          "2row": 12.29,
+          "speedup": 1.0
+        },
+        "3072x1024": {
+          "4row": 11.26,
+          "2row": 11.26,
+          "speedup": 1.0
+        },
+        "3072x3072": {
+          "4row": 13.31,
+          "2row": 13.31,
+          "speedup": 1.0
+        },
+        "4096x3072": {
+          "4row": 13.31,
+          "2row": 13.31,
+          "speedup": 1.0
+        },
+        "6144x3072": {
+          "4row": 14.34,
+          "2row": 14.34,
+          "speedup": 1.0
+        },
+        "10752x3072": {
+          "4row": 23.55,
+          "2row": 22.53,
+          "speedup": 1.045
+        }
+      },
+      "gdp_wy_scan_48cta_vs_96cta_us": {
+        "T=3072": {
+          "48cta": 860.16,
+          "96cta": 902.14,
+          "speedup": 0.953,
+          "verdict": "pruned_keep_48cta"
+        },
+        "T=6144": {
+          "48cta": 1705.98,
+          "96cta": 1794.05,
+          "speedup": 0.951,
+          "verdict": "pruned_keep_48cta"
+        }
+      }
+    }
+  },
+  "kernel_parity_sm80": {
+    "gpu0_126sm_all_pass": true,
+    "gpu1_122sm_all_pass": true,
+    "total_suites": 41,
+    "phase2_additions": {
+      "embed_lookup_bf16": {
+        "exact": true,
+        "pass": true
+      },
+      "w8a16_gemv_bf16_m1_2row": {
+        "max_abs_vs_m1": 0.0,
+        "pass": true
+      },
+      "gdp_wy_scan_96_vs_48": {
+        "y_bit_exact": true,
+        "state_max_abs": 0.0,
+        "pass": true
+      }
+    },
+    "phase4_additions": {
+      "gdp_conv1d_wy_prep_fused": {
+        "w_max_abs": 0.00012207,
+        "u_max_abs": 0.00012207,
+        "kt_max_abs": 0.00024414,
+        "qd_max_abs": 3.05e-05,
+        "mq_max_abs": 3.81e-06,
+        "decay_max_abs": 0.0,
+        "pass": true
+      },
+      "dsa_indexer_score_tc_v4": {
+        "rel_to_peak_vs_scalar": 6.29e-07,
+        "bit_exact_vs_v1": true,
+        "pass": true
+      },
+      "mxfp4_grouped_w1_v5_and_w2_v5": {
+        "bit_exact_vs_v1": true,
+        "pass": true
+      },
+      "dsa_mqa_tc_prefill_ldm4": {
+        "bit_exact_vs_v1": true,
+        "pass": true
+      }
+    },
+    "phase5_additions": {
+      "vit_attn_tc64_n307": {
+        "max_abs": 0.000244140625,
+        "pass": true
+      },
+      "dsa_topk_6k_heavy_ties_ordered": {
+        "exact_ordered_match": true,
+        "pass": true
+      },
+      "dsa_topk_dec_64cta_128k": {
+        "exact_ordered_match": true,
+        "self_reset_zero": true,
+        "pass": true
+      },
+      "gdp_wy_scan_cpasync_96": {
+        "y_max_abs": 0.0,
+        "ssm_max_abs": 0.0,
+        "pass": true
+      }
+    }
+  },
+  "benchmarks_phase1_ab_gpu0_126sm": {
+    "c3072_225w": {
+      "vram_gib": 62.76,
+      "prose_k0": 207.81,
+      "k0_prefill_5k8_14k8_29k1": [
+        9326.6,
+        9412.3,
+        9207.3
+      ],
+      "max_gpu_c": 51,
+      "max_mem_c": 62,
+      "ecc_clean": true
+    },
+    "c3072_250w": {
+      "vram_gib": 62.76,
+      "prose_k0": 211.46,
+      "k0_prefill_5k8_14k8_29k1": [
+        9498.9,
+        9656.9,
+        9445.1
+      ],
+      "max_gpu_c": 59,
+      "max_mem_c": 66,
+      "ecc_clean": true
+    },
+    "c3072_300w": {
+      "vram_gib": 62.76,
+      "prose_k0": 213.75,
+      "k0_prefill_5k8_14k8_29k1": [
+        9908.0,
+        10016.9,
+        9782.8
+      ],
+      "max_gpu_c": 66,
+      "max_mem_c": 71,
+      "ecc_clean": true
+    },
+    "c6144_300w_hostemb": {
+      "vram_gib": 63.93,
+      "prose_k0": 213.68,
+      "k0_prefill_5k8_14k8_29k1": [
+        10283.6,
+        10628.1,
+        10296.5
+      ],
+      "max_gpu_c": 67,
+      "max_mem_c": 72,
+      "ecc_clean": true
+    }
+  },
+  "benchmarks_phase2_qualified": {
+    "gpu0_126sm_300w_c6144_gpuemb": {
+      "load_time_s": 41.7,
+      "measured_vram_gib": 65.43,
+      "vram_headroom_gib": 14.57,
+      "short_prose_256tok": {
+        "eager_k0_tok_s": 200.22,
+        "graph_k0_tok_s": 214.22,
+        "graph_mtp_k1_tok_s": 269.14,
+        "graph_mtp_k1_accept_rate": 0.6242,
+        "graph_mtp_k2_tok_s": 263.46,
+        "graph_mtp_k2_accept_rate": 0.4903,
+        "sampled_t06_graph_k0_tok_s": 183.27,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "9e69184dd44bede6"
+      },
+      "short_code_256tok": {
+        "graph_k0_tok_s": 214.24,
+        "graph_mtp_k1_tok_s": 259.81,
+        "graph_mtp_k1_accept_rate": 0.5776,
+        "graph_mtp_k2_tok_s": 252.91,
+        "graph_mtp_k2_accept_rate": 0.4566,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "980c79ee22ceecbb"
+      },
+      "long_context_cold_prefill_and_needles": {
+        "5k8_6332tok": {
+          "k0_prefill_tok_s": 10929.1,
+          "mtp_prefill_tok_s": 10126.9,
+          "k0_decode_tok_s": 187.26,
+          "k1_decode_tok_s": 247.59,
+          "k2_decode_tok_s": 255.73,
+          "needle": "AMBER-4729",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true
+        },
+        "14k8_16020tok": {
+          "k0_prefill_tok_s": 11098.0,
+          "mtp_prefill_tok_s": 10350.1,
+          "k0_decode_tok_s": 180.38,
+          "k1_decode_tok_s": 208.17,
+          "k2_decode_tok_s": 215.1,
+          "needle": "COBALT-9183",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": false,
+          "note": "exact COBALT-9183 in all modes; 1-ULP split-K cuBLASLt prefill reasoning trace toggle"
+        },
+        "29k1_31533tok": {
+          "k0_prefill_tok_s": 10664.4,
+          "mtp_prefill_tok_s": 9737.9,
+          "k0_decode_tok_s": 165.99,
+          "k1_decode_tok_s": 220.71,
+          "k2_decode_tok_s": 231.56,
+          "needle": "QUARTZ-5518",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true
+        }
+      },
+      "multimodal_pixtral_vit": {
+        "prefill_ms": 50.85,
+        "decode_tok_s": 200.79,
+        "response": "Red",
+        "pass": true
+      },
+      "telemetry": {
+        "med_power_w": 278.54,
+        "max_power_w": 307.95,
+        "med_sm_mhz": 1365,
+        "max_sm_mhz": 1410,
+        "max_gpu_c": 61,
+        "max_mem_c": 66,
+        "ecc_clean": true,
+        "xid_delta": 0
+      }
+    },
+    "gpu0_126sm_250w_c6144_gpuemb": {
+      "load_time_s": 41.55,
+      "measured_vram_gib": 65.43,
+      "prose_k0_tok_s": 211.35,
+      "prose_mtp_k1_tok_s": 259.23,
+      "prose_mtp_k2_tok_s": 250.04,
+      "code_mtp_k1_tok_s": 250.33,
+      "k0_prefill_5k8_14k8_29k1_tok_s": [
+        10413.5,
+        10587.4,
+        10199.1
+      ],
+      "mtp_prefill_5k8_14k8_29k1_tok_s": [
+        9638.2,
+        9877.0,
+        9308.2
+      ],
+      "vit_prefill_ms": 57.58,
+      "vit_pass": true,
+      "needles_exact_all_modes": true,
+      "short_greedy_bit_exact_k0_k1_k2": true,
+      "telemetry": {
+        "med_power_w": 247.87,
+        "max_power_w": 305.55,
+        "med_sm_mhz": 1245,
+        "max_gpu_c": 60,
+        "max_mem_c": 67,
+        "ecc_clean": true,
+        "xid_delta": 0
+      }
+    },
+    "gpu0_126sm_225w_c6144_gpuemb": {
+      "load_time_s": 40.44,
+      "measured_vram_gib": 65.43,
+      "prose_k0_tok_s": 207.29,
+      "prose_mtp_k1_tok_s": 251.85,
+      "prose_mtp_k2_tok_s": 240.89,
+      "code_mtp_k1_tok_s": 243.61,
+      "k0_prefill_5k8_14k8_29k1_tok_s": [
+        10075.7,
+        10223.2,
+        9847.7
+      ],
+      "mtp_prefill_5k8_14k8_29k1_tok_s": [
+        9322.0,
+        9538.7,
+        8998.7
+      ],
+      "vit_prefill_ms": 52.44,
+      "vit_pass": true,
+      "needles_exact_all_modes": true,
+      "short_greedy_bit_exact_k0_k1_k2": true,
+      "telemetry": {
+        "med_power_w": 223.97,
+        "max_power_w": 265.37,
+        "med_sm_mhz": 1170,
+        "max_gpu_c": 57,
+        "max_mem_c": 65,
+        "ecc_clean": true,
+        "xid_delta": 0
+      }
+    },
+    "gpu1_122sm_300w_c6144_gpuemb": {
+      "load_time_s": 32.2,
+      "measured_vram_gib": 65.41,
+      "vram_headroom_gib": 14.59,
+      "prose_eager_k0_tok_s": 200.28,
+      "prose_graph_k0_tok_s": 214.18,
+      "prose_mtp_k1_tok_s": 269.29,
+      "prose_mtp_k2_tok_s": 262.37,
+      "code_mtp_k1_tok_s": 259.9,
+      "code_mtp_k2_tok_s": 251.65,
+      "sampled_t06_graph_k0_tok_s": 185.9,
+      "k0_prefill_5k8_14k8_29k1_tok_s": [
+        10893.0,
+        11050.5,
+        10596.0
+      ],
+      "mtp_prefill_5k8_14k8_29k1_tok_s": [
+        10061.5,
+        10276.5,
+        9647.6
+      ],
+      "vit_prefill_ms": 50.94,
+      "vit_pass": true,
+      "needles_exact_all_modes": true,
+      "short_greedy_bit_exact_k0_k1_k2": true,
+      "cross_gpu_sha16_matches_gpu0": true,
+      "telemetry": {
+        "med_power_w": 285.55,
+        "max_power_w": 310.04,
+        "med_sm_mhz": 1380,
+        "max_sm_mhz": 1410,
+        "max_gpu_c": 62,
+        "max_mem_c": 69,
+        "ecc_clean": true,
+        "xid_delta": 0
+      }
+    }
+  },
+  "benchmarks_phase3_qualified": {
+    "date": "2026-12-22",
+    "levers_kept": [
+      "nemochonk_gdp_wy_scan_cpasync_96 (sm_count>=96) / _cpasync (sm_count<96): 2.934x / 2.286x isolated, +4.6..4.9% live prefill, 0.00e+00 bit-exact",
+      "auto bit-exact BF16 prefill dense-weight cache (+6.13 GiB on 80 GiB A100, auto-off on 64 GiB): eliminates 9.47 ms/chunk w8_dequant_bf16, +1.7..1.9% live prefill, 0% decode regression",
+      "prefill --max-chunk 8192 (72.34 / 80 GiB VRAM, 7.66 GiB free): lifts 5.8K MTP prefill +22.1% (single chunk) and 14.8K/29.1K prefill to 12.08K / 11.52K tok/s"
+    ],
+    "levers_pruned": [
+      "standalone 126-SM cuBLASLt autotune table (-1.2..-1.7% live overlapped prefill due to aux_stream MoE contention; --cublaslt-tuning kept opt-in)",
+      "128x128 2-block MXFP4 MoE prefill (0.896x vs 256x64 4-block due to 2x Z reads and 2x sync barriers)",
+      "2-row/warp GDP w_qkvg M=1 decode (0.982x vs 4-row/warp)",
+      "DSA MQA cp.async.ca (0.982x vs cp.async.cg)",
+      "MXFP4 K_lo/K_hi split decode-HMMA (0.941x vs single uint4 LDS.128)"
+    ],
+    "gpu0_126sm_300w_c8192_bf16cache": {
+      "load_time_s": 41.58,
+      "measured_vram_gib": 72.34,
+      "vram_headroom_gib": 7.66,
+      "short_prose_256tok": {
+        "eager_k0_tok_s": 199.87,
+        "graph_k0_tok_s": 214.45,
+        "graph_mtp_k1_tok_s": 268.98,
+        "graph_mtp_k2_tok_s": 263.07,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "9e69184dd44bede6"
+      },
+      "short_code_256tok": {
+        "graph_mtp_k1_tok_s": 259.67,
+        "graph_mtp_k2_tok_s": 252.71,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "980c79ee22ceecbb"
+      },
+      "long_context_cold_prefill_and_needles": {
+        "5k8_6332tok": {
+          "k0_prefill_tok_s": 12379.1,
+          "mtp_prefill_tok_s": 12368.5,
+          "k0_decode_tok_s": 185.58,
+          "needle": "AMBER-4729",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true
+        },
+        "14k8_16020tok": {
+          "k0_prefill_tok_s": 12080.9,
+          "mtp_prefill_tok_s": 11518.5,
+          "k0_decode_tok_s": 179.5,
+          "needle": "COBALT-9183",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true
+        },
+        "29k1_31533tok": {
+          "k0_prefill_tok_s": 11520.2,
+          "mtp_prefill_tok_s": 10638.6,
+          "k0_decode_tok_s": 165.43,
+          "needle": "QUARTZ-5518",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true
+        }
+      },
+      "multimodal_pixtral_vit": {
+        "prefill_ms": 44.4,
+        "response": "Red",
+        "pass": true
+      },
+      "telemetry": {
+        "med_power_w": 277.97,
+        "max_power_w": 308.61,
+        "med_sm_mhz": 1372,
+        "max_sm_mhz": 1410,
+        "max_gpu_c": 60,
+        "max_mem_c": 66,
+        "ecc_clean": true,
+        "xid_delta": 0
+      }
+    },
+    "gpu1_122sm_300w_c8192_bf16cache": {
+      "load_time_s": 31.66,
+      "measured_vram_gib": 72.33,
+      "vram_headroom_gib": 7.67,
+      "short_prose_256tok": {
+        "eager_k0_tok_s": 198.63,
+        "graph_k0_tok_s": 214.11,
+        "graph_mtp_k1_tok_s": 269.54,
+        "graph_mtp_k2_tok_s": 262.29,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "9e69184dd44bede6"
+      },
+      "short_code_256tok": {
+        "graph_mtp_k1_tok_s": 260.06,
+        "graph_mtp_k2_tok_s": 251.05,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "980c79ee22ceecbb"
+      },
+      "long_context_cold_prefill_and_needles": {
+        "5k8_6332tok": {
+          "k0_prefill_tok_s": 12314.1,
+          "mtp_prefill_tok_s": 12326.5,
+          "needle": "AMBER-4729",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true
+        },
+        "14k8_16020tok": {
+          "k0_prefill_tok_s": 11980.4,
+          "mtp_prefill_tok_s": 11386.1,
+          "needle": "COBALT-9183",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": false,
+          "note": "exact COBALT-9183 across all modes; 1-ULP split-K cuBLASLt reasoning toggle on k2"
+        },
+        "29k1_31533tok": {
+          "k0_prefill_tok_s": 11464.0,
+          "mtp_prefill_tok_s": 10595.6,
+          "needle": "QUARTZ-5518",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true
+        }
+      },
+      "multimodal_pixtral_vit": {
+        "prefill_ms": 45.23,
+        "response": "Red",
+        "pass": true
+      },
+      "telemetry": {
+        "med_power_w": 287.85,
+        "max_power_w": 308.33,
+        "med_sm_mhz": 1380,
+        "max_sm_mhz": 1410,
+        "max_gpu_c": 61,
+        "max_mem_c": 68,
+        "ecc_clean": true,
+        "xid_delta": 0
+      }
+    }
+  },
+  "benchmarks_phase4_qualified": {
+    "date": "2026-12-22",
+    "levers_kept": [
+      "nemochonk_dsa_indexer_score_tc V4 (256t = 32 query tok/CTA, Q held in 32 regs/warp via ldmatrix.x4, 1024-key persistent strip, STS.64 + alignment-safe float2 STG.64, 80 regs, 18.7 KiB SMEM, 0 B spills): 3.55x at m=16384 pos=0 (34.07 -> 9.61 ms) & 3.58x at pos=16384 (102.14 -> 28.53 ms), 100% bit-exact",
+      "nemochonk_gdp_conv1d_wy_prep_fused (fuses 4-tap causal conv1d+SiLU into WY prep directly from packed gdp_qkvg, eliminates 17.7 GB yq/yk/yv HBM traffic, paired LDS.32 column transpose, single-array A/T^T union 28.8 KiB SMEM -> 5 CTAs/SM, TC Stage 5b 16x16 matmuls, 64 regs, 0 B spills): 1.825x (61.70 -> 33.80 ms at m=8192), <= 1 FP16 ULP",
+      "nemochonk_mxfp4_grouped_w1_relu2 V5 & w2_exp V5 (XOR-swizzled sh_w32 removing quad_transpose_u4, branchless n_tok_groups==8 fast path, interleaved decode-HMMA, per-lb sh_s reload for 0 B spills): 1.048x w1 (94.96 -> 90.64 ms) & 1.056x w2 (99.95 -> 94.67 ms), 100% bit-exact",
+      "nemochonk_dsa_mqa_tc_prefill ldm4 (__launch_bounds__(256, 4) -> 63 regs / 4 CTAs/SM = 50% occ, float4 coalesced scale load, ldmatrix.x4 on sh_q, 0 B spills): 1.041x (55.89 -> 53.67 ms), 100% bit-exact",
+      "prefill --max-chunk 16384 (75.47 / 80 GiB VRAM, 4.53 GiB free, 1M ctx + ViT + MTP): fits 14.8K prompt in 1 chunk (+15.8% MTP 14.8K prefill vs Phase 3) and lifts MoE full-tile fill on 29.1K"
+    ],
+    "levers_pruned": [
+      "fused w8a16_gemv + wide_write_read_norm M=1 decode (0.945x/0.929x due to __threadfence + atomicAdd contention)",
+      "sh_x staging on qkvg_db M=1 decode (+33.2 us slower: 1,459 vs 1,499 GB/s)",
+      "4-way preloaded mxfp4_w2_exp_gemv M=1 decode (0.90..0.98x slower)",
+      "MXFP4 256x128 8-warp (0.829x), 256x64 4-warp (0.754x), and V4 xv0..xv3 preload (40 B spill, 0.958x)",
+      "DSA MQA double-buffered sh_v + shfl_sync (0.944x) and 11-bit 2048-bin un-aggregated topk (0.945x)",
+      "bitwise ALU FP8->FP16 in dsa_indexer_score_tc V4 (12.69/38.79 ms vs 9.54/28.05 ms sh_lut)"
+    ],
+    "gpu0_126sm_300w_c16384": {
+      "load_time_s": 40.77,
+      "measured_vram_gib": 75.47,
+      "vram_headroom_gib": 4.53,
+      "all_exact": true,
+      "short_prose_256tok": {
+        "eager_k0_tok_s": 199.88,
+        "graph_k0_tok_s": 214.17,
+        "graph_mtp_k1_tok_s": 276.32,
+        "graph_mtp_k1_accept_rate": 0.6711,
+        "graph_mtp_k2_tok_s": 280.37,
+        "graph_mtp_k2_accept_rate": 0.5607,
+        "sampled_t06_graph_k0_tok_s": 183.88,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "31630010361f1f31"
+      },
+      "short_code_256tok": {
+        "graph_k0_tok_s": 214.23,
+        "graph_mtp_k1_tok_s": 279.12,
+        "graph_mtp_k1_accept_rate": 0.6933,
+        "graph_mtp_k2_tok_s": 278.25,
+        "graph_mtp_k2_accept_rate": 0.5607,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "8cafa1c40560e30d"
+      },
+      "long_context_cold_prefill_and_needles": {
+        "5k8_6332tok": {
+          "k0_prefill_tok_s": 13248.2,
+          "mtp_prefill_tok_s": 13198.9,
+          "k0_decode_tok_s": 184.7,
+          "needle": "AMBER-4729",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true,
+          "sha16": "10e5de30a13e2f5d"
+        },
+        "14k8_16020tok": {
+          "k0_prefill_tok_s": 13379.6,
+          "mtp_prefill_tok_s": 13341.2,
+          "k0_decode_tok_s": 178.69,
+          "needle": "COBALT-9183",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true,
+          "sha16": "0039d4aedcddb42d"
+        },
+        "29k1_31533tok": {
+          "k0_prefill_tok_s": 12918.3,
+          "mtp_prefill_tok_s": 12224.8,
+          "k0_decode_tok_s": 164.46,
+          "needle": "QUARTZ-5518",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true,
+          "sha16": "c2d18c7c6329df4a"
+        }
+      },
+      "multimodal_pixtral_vit": {
+        "prefill_ms": 43.37,
+        "decode_tok_s": 200.58,
+        "response": "Red",
+        "pass": true
+      },
+      "telemetry": {
+        "med_power_w": 277.69,
+        "max_power_w": 323.67,
+        "med_sm_mhz": 1365,
+        "max_sm_mhz": 1410,
+        "max_gpu_c": 59,
+        "max_mem_c": 66,
+        "ecc_clean": true,
+        "xid_delta": 0
+      }
+    },
+    "gpu1_122sm_300w_c16384": {
+      "load_time_s": 31.71,
+      "measured_vram_gib": 75.46,
+      "vram_headroom_gib": 4.54,
+      "short_prose_256tok": {
+        "eager_k0_tok_s": 198.86,
+        "graph_k0_tok_s": 214.01,
+        "graph_mtp_k1_tok_s": 276.39,
+        "graph_mtp_k1_accept_rate": 0.6711,
+        "graph_mtp_k2_tok_s": 280.17,
+        "graph_mtp_k2_accept_rate": 0.5607,
+        "sampled_t06_graph_k0_tok_s": 186.74,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "31630010361f1f31"
+      },
+      "short_code_256tok": {
+        "graph_k0_tok_s": 213.92,
+        "graph_mtp_k1_tok_s": 278.64,
+        "graph_mtp_k1_accept_rate": 0.6933,
+        "graph_mtp_k2_tok_s": 278.57,
+        "graph_mtp_k2_accept_rate": 0.5607,
+        "greedy_bit_exact_k0_k1_k2": true,
+        "sha16": "8cafa1c40560e30d"
+      },
+      "long_context_cold_prefill_and_needles": {
+        "5k8_6332tok": {
+          "k0_prefill_tok_s": 13310.2,
+          "mtp_prefill_tok_s": 13272.6,
+          "k0_decode_tok_s": 184.31,
+          "needle": "AMBER-4729",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true,
+          "sha16": "10e5de30a13e2f5d"
+        },
+        "14k8_16020tok": {
+          "k0_prefill_tok_s": 13392.6,
+          "mtp_prefill_tok_s": 13337.1,
+          "k0_decode_tok_s": 177.39,
+          "needle": "COBALT-9183",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": false,
+          "note": "exact COBALT-9183 across all modes; 1-ULP atomic-topk reasoning trace toggle"
+        },
+        "29k1_31533tok": {
+          "k0_prefill_tok_s": 12993.5,
+          "mtp_prefill_tok_s": 12273.2,
+          "k0_decode_tok_s": 163.98,
+          "needle": "QUARTZ-5518",
+          "exact_all_modes": true,
+          "bit_exact_k0_k1_k2": true,
+          "sha16": "c2d18c7c6329df4a"
+        }
+      },
+      "multimodal_pixtral_vit": {
+        "prefill_ms": 43.95,
+        "decode_tok_s": 200.14,
+        "response": "Red",
+        "pass": true
+      },
+      "telemetry": {
+        "med_power_w": 285.26,
+        "max_power_w": 313.07,
+        "med_sm_mhz": 1380,
+        "max_sm_mhz": 1410,
+        "max_gpu_c": 60,
+        "max_mem_c": 69,
+        "ecc_clean": true,
+        "xid_delta": 0
+      }
+    },
+    "gpu0_126sm_300w_c8192_same_chunk_ab": {
+      "load_time_s": 40.78,
+      "measured_vram_gib": 72.34,
+      "vram_headroom_gib": 7.66,
+      "all_exact": true,
+      "prose_k0_k1_k2": [
+        214.06,
+        275.67,
+        280.13
+      ],
+      "code_k1_k2": [
+        278.68,
+        277.83
+      ],
+      "k0_prefill_5k8_14k8_29k1_tok_s": [
+        13191.0,
+        13003.5,
+        12530.7
+      ],
+      "mtp_prefill_5k8_14k8_29k1_tok_s": [
+        13179.1,
+        12326.3,
+        11520.3
+      ],
+      "vit_prefill_ms": 44.08,
+      "telemetry": {
+        "med_power_w": 280.25,
+        "max_power_w": 312.82,
+        "med_sm_mhz": 1365,
+        "max_gpu_c": 60,
+        "max_mem_c": 67,
+        "ecc_clean": true,
+        "xid_delta": 0
+      }
+    }
+  },
+  "benchmarks_phase5_qualified": {
+    "date": "2026-12-22",
+    "source_reviews": [
+      "GPT 6.3 Astra Max (3 parallel reviewers)",
+      "Claude Opus 5.6 Max (8 parallel reviewers)"
+    ],
+    "levers_shipped": [
+      "nemochonk_vit_attn_bf16 64x64 Tensor-Core FlashAttention (cp.async.cg, 32 KiB SMEM, 0 B spills): 45.0x isolated on 1160x1500 PDF page (6,740.7 -> 149.8 ms), 10.67x end-to-end (6,222.4 -> 582.9 ms cold, 26.8 ms cached via SHA-256 ViT cache) + separable Catmull-Rom resize + in-process image crate decode",
+      "nemochonk_dsa_indexer_topk vectorized float4 LDG.128 strictly-ascending deterministic emission (1,172 B SMEM, 4 CTAs/SM, 0 B spills): fixes >2K non-determinism (unique_shas 3 -> 1, both GPU 0 & GPU 1 100% all_exact=true across all prompts!)",
+      "64-CTA 3-phase self-resetting deep-context decode top-k (p1_hist11/p2_collect/p3_finish, 0 B spills, 2-tier CUDA Graph >=16K): 5.47x isolated at 128K (4.04 -> 0.739 ms), 128K decode 103.31 -> 148.09 tok/s (+43.3%), 64K decode 137.70 -> 167.49 tok/s (+21.6%)",
+      "KV-only MTP prefill (run_mtp_kv_fill inside prefill + m=1 graphed draft_0): eliminates ~138 ms token-2 stall at c16384; 29.1K MTP prefill 12,225 -> 12,903/13,051 tok/s (+5.5%/+6.3%), 14.8K k1/k2 decode 128.7/133.9 -> 238.0/242.7 (GPU 0) & 250.2/272.9 (GPU 1)",
+      "Packed branch-free MXFP4 w1 epilogue (cvt.rn.bf16x2.f32, 0 B spills) + dead last-block Dense FFN skip on non-MTP prefill + 31-row gdp_q_c/k_c/v_c VRAM trim (-590 MiB -> 74.88 GiB at c16384)",
+      "Lean pinned zero-copy sample_bf16 (k0 T=0.6: 183.9 -> 204.4/207.2 tok/s) + coupled lossless speculative MTP at T>0 (default k=1: T=0.6 184.7 -> 251.8 tok/s +36.3%, T=1.0 184.8 -> 245.6 tok/s +32.9%, 100% bit-exact sha16 vs k=0!)",
+      "8-thread parallel expert pread + zero-copy little-endian BF16 pread: startup 40.8 -> 30.8 s (GPU 0) and 31.7 -> 20.8 s (GPU 1, -34%)",
+      "Multi-slot prefix reuse (hot GPU Slot 0 + 1.0 GiB HBM2e DtoD LRU archive ~0.075 ms): 16K 4-turn follow-ups 1,226-1,232 -> 20.2-21.1 ms (58-61x faster prefill!)",
+      "True incremental token-by-token SSE streaming (TTFT 1,095 ms earlier on 256-tok prose) + client-disconnect cancellation + bounded queue (429) + safety 400s + dual-GPU DP=2 (--devices 0,1) sticky prefix-affinity serving"
+    ],
+    "gpu0_126sm_300w_c16384_cold_qual": {
+      "load_time_s": 30.79,
+      "measured_vram_gib": 74.88,
+      "all_exact": true,
+      "prose_k0_k1_k2": [
+        214.51,
+        275.46,
+        279.67
+      ],
+      "code_k0_k1_k2": [
+        214.45,
+        278.18,
+        278.4
+      ],
+      "sampled_t06_k0_tok_s": 204.41,
+      "cold_prefill_5k8_14k8_29k1": [
+        13386.1,
+        13516.2,
+        13131.1
+      ],
+      "mtp_prefill_5k8_14k8_29k1": [
+        13155.2,
+        13276.7,
+        12902.6
+      ],
+      "long_k1_dec_5k8_14k8_29k1": [
+        249.3,
+        237.98,
+        238.65
+      ],
+      "long_k2_dec_5k8_14k8_29k1": [
+        254.6,
+        242.66,
+        245.76
+      ],
+      "vit_224_cold_and_cached_ms": [
+        38.45,
+        26.73
+      ],
+      "ecc_clean": true,
+      "xid_delta": 0
+    },
+    "gpu1_122sm_300w_c16384_cold_qual": {
+      "load_time_s": 20.84,
+      "measured_vram_gib": 74.87,
+      "all_exact": true,
+      "prose_k0_k1_k2": [
+        214.34,
+        276.67,
+        280.54
+      ],
+      "code_k0_k1_k2": [
+        214.27,
+        279.08,
+        278.71
+      ],
+      "sampled_t06_k0_tok_s": 207.22,
+      "cold_prefill_5k8_14k8_29k1": [
+        13538.1,
+        13626.0,
+        13317.3
+      ],
+      "mtp_prefill_5k8_14k8_29k1": [
+        13297.5,
+        13402.2,
+        13051.3
+      ],
+      "long_k1_dec_5k8_14k8_29k1": [
+        249.9,
+        250.23,
+        238.56
+      ],
+      "long_k2_dec_5k8_14k8_29k1": [
+        256.81,
+        272.92,
+        245.18
+      ],
+      "vit_224_cold_and_cached_ms": [
+        38.18,
+        26.81
+      ],
+      "ecc_clean": true,
+      "xid_delta": 0
+    },
+    "phase5_workloads_gpu0_and_dp2": {
+      "vit_1160x1500_pdf_page_ms": {
+        "before": 6222.4,
+        "after_cold": 582.9,
+        "after_cached": 26.8,
+        "speedup_cold": 10.67
+      },
+      "sampled_mtp_t06_tok_s": {
+        "before": 184.66,
+        "after": 251.76,
+        "accept_rate": 0.6346,
+        "bit_exact_sha16": "6cad1ed8c2806d0f"
+      },
+      "sampled_mtp_t10_tok_s": {
+        "before": 184.79,
+        "after": 245.55,
+        "accept_rate": 0.5975,
+        "bit_exact_sha16": "a248da3f6580b78f"
+      },
+      "det_16k_5x_unique_shas": {
+        "before": 3,
+        "after": 1,
+        "sha16": "e312f320d791e75b"
+      },
+      "deep_ctx_64k_k0": {
+        "before_pf": 12335.1,
+        "after_pf": 12801.6,
+        "before_dec": 137.7,
+        "after_dec": 167.49,
+        "needle_ok": true
+      },
+      "deep_ctx_128k_k0": {
+        "before_pf": 11149.6,
+        "after_pf": 11776.6,
+        "before_dec": 103.31,
+        "after_dec": 148.09,
+        "needle_ok": true
+      },
+      "prefix_4turn_16k_ms": {
+        "before": [
+          1222.7,
+          1225.6,
+          1228.6,
+          1231.6
+        ],
+        "after": [
+          1189.5,
+          21.1,
+          20.9,
+          20.2
+        ]
+      },
+      "streaming_sse_256tok": {
+        "ttft_ms": 222.97,
+        "total_ms": 1317.52,
+        "earlier_ms": 1094.55,
+        "chunks": 256
+      },
+      "cancel_mid_stream_pass": true,
+      "safety_400s_pass": true,
+      "dp2_concurrent": {
+        "startup_s": 31.31,
+        "agg_decode_2x_tok_s": 451.48,
+        "agg_prefill_2x_wall_tok_s": 22426.5,
+        "devices": [
+          0,
+          1
+        ]
+      }
+    }
+  }
+}

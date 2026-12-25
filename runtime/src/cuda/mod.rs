@@ -221,6 +221,7 @@ impl Drop for ContextInner {
 pub struct Context {
     inner: Rc<ContextInner>,
     info: DeviceInfo,
+    sm_count: u32,
 }
 
 impl Context {
@@ -244,6 +245,9 @@ impl Context {
             driver.device_attribute(device, ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let compute_capability_minor =
             driver.device_attribute(device, ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+        let sm_count = driver
+            .device_attribute(device, ffi::DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
+            .max(1) as u32;
         let handle = driver.context_create(device)?;
         let id = NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed);
         note_current_context(id, handle);
@@ -259,6 +263,7 @@ impl Context {
                 compute_capability_major,
                 compute_capability_minor,
             },
+            sm_count,
         })
     }
 
@@ -276,6 +281,13 @@ impl Context {
 
     pub fn device_info(&self) -> DeviceInfo {
         self.info
+    }
+
+    /// Cached live `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT` (`>= 1`) queried once at
+    /// context initialization (e.g. `70`/`74` CMP 170HX, `80` RTX 3080 Ti, `108` stock A100,
+    /// `122`/`126` unlocked A100 80GB).
+    pub fn sm_count(&self) -> u32 {
+        self.sm_count
     }
 
     pub fn multi_processor_count(&self) -> Result<i32> {
