@@ -1,5 +1,9 @@
 # Project status
 
+## December 25 NemoChonk notices a failed GPU and cleans up
+
+**NemoChonk's `/health` now answers 503 when it cannot serve, and a failed request can no longer spoil the next reply.** Tests of the health fix showed that NemoChonk could go on from a half-copied prompt or from leftover counts after a failure. It now cleans up after every failed request. The fix held for [5,187 failures with a stand-in driver](docs/dead-code-2026-12-24.md#nemochonk-notices-a-failed-gpu-and-cleans-up). It has been live on VM131 since 10:40 PST, with the same replies and speed as before. All 327 Rust and 315 Python tests pass.
+
 ## December 25 Qwen 3.8 27B recovers too
 
 **One failed GPU call or one odd request can no longer stop the Qwen 3.8 27B server until somebody restarts it.** Its `/health` now answers 503 when it cannot serve. The fix held for [3,747 failures and 1,046 odd requests with a stand-in driver](docs/dead-code-2026-12-24.md#qwen-38-27b-recovers-too). It has not run on a real card. The new program has been in place on VM131 since 09:27 PST, but the server is not running there. All 326 Rust and 315 Python tests pass.

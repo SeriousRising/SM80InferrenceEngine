@@ -93,7 +93,7 @@ The CPU checks covered window inclusion for every length from 1 through 262,144 
 |---|---|---|
 | Muse short prefill | Sweep uncached text tails around 16, 32, 48, 64, 80 and 81 tokens. Compare the current 16-row chunks against one BF16 call. Measure images separately. | Stop if gains are within timing variation or change greedy outputs. The cutoff depends on prompt shape. |
 | Muse long context | Profile full-attention time and memory traffic at 2K, 32K, 64K, 128K and 250K. The [16-row kernel](../kernels/muse_glimmer_cuda/muse_ops.cu#L2929) uses four groups of four queries. Try more reuse per block only if memory reads dominate. | Four groups do not prove four HBM reads. L2 may serve duplicates. Reject spills, failed retrieval or changed token IDs. |
-| NemoChonk sampling | [The current verifier copies BF16 logits to the host](../runtime/src/nemochonk/engine.rs#L3420). Measure how many entries survive the existing minimum-probability filter before testing GPU compaction. | A fixed top 64 can change top-p normalization. Preserve token order, cutoff, ties and RNG, with a full fallback on overflow. |
+| NemoChonk sampling | [The current verifier copies BF16 logits to the host](../runtime/src/nemochonk/engine.rs#L3430). Measure how many entries survive the existing minimum-probability filter before testing GPU compaction. | A fixed top 64 can change top-p normalization. Preserve token order, cutoff, ties and RNG, with a full fallback on overflow. |
 
 ## Bend 2.0.41
 

@@ -1550,6 +1550,16 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         self.stream.synchronize().map_err(|e| e.to_string())
     }
 
+    /// Clears what a failed request leaves behind: work on either stream, and counts that only the last of the three
+    /// deep top-k launches sets back to zero.
+    pub fn clean_up(&self) -> Result<(), String> {
+        self.aux_stream.synchronize().map_err(|e| e.to_string())?;
+        for counts in [&self.scratch.topk_hist11, &self.scratch.topk_cnts] {
+            self.stream.memset_zero(counts).map_err(|e| e.to_string())?;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())
+    }
+
     /// Zero-replay MTP rollback: restores every GDP layer's conv & SSM state to post-token `slot`
     /// (`slot = accepted` in `0..k`), written directly by the verify pass.
     fn restore_gdp_snapshot_slot(&self, slot: usize) -> Result<(), String> {
@@ -3663,13 +3673,13 @@ impl<'ctx> NemoChonkEngine<'ctx> {
         }
         let d = self.cfg.dim;
         if let Some(ap) = self.active_prefix.as_mut() {
+            ap.prompt_ids.clear(); // matches no request if a copy fails
             for (st, snap) in self.gdp_states.iter().zip(&ap.gdp_snap) {
                 snap.copy_from(&self.stream, st)?;
             }
             self.stream
                 .copy_device_range(&self.scratch.last_target_h, 0, &ap.last_target_h, 0, d)
                 .map_err(|e| e.to_string())?;
-            ap.prompt_ids.clear();
             ap.prompt_ids.extend_from_slice(prompt_ids);
             ap.image_hashes.clear();
             ap.image_hashes.extend_from_slice(image_hashes);
@@ -3818,6 +3828,9 @@ impl<'ctx> NemoChonkEngine<'ctx> {
             let arch = self.prefix_archive.remove(arch_idx);
             self.prefix_archive_bytes = self.prefix_archive_bytes.saturating_sub(arch.vram_bytes);
             self.archive_current_active_prefix()?;
+            if let Some(ap) = self.active_prefix.as_mut() {
+                ap.prompt_ids.clear(); // its K/V rows are overwritten from here on
+            }
             for (st, cached) in self.dsa_states.iter().zip(&arch.dsa) {
                 cached.copy_prefix_to(&self.stream, st, arch_len)?;
             }
@@ -3837,6 +3850,7 @@ impl<'ctx> NemoChonkEngine<'ctx> {
 
     /// Generate tokens for a multimodal or text prompt, invoking `on_token(id) -> bool` for each emitted token.
     /// Returning `false` from `on_token` cancels generation immediately (`finish_reason = "cancelled"`).
+    /// After an error, the next request needs a successful [`Self::clean_up`] first.
     pub fn generate<F>(
         &mut self,
         req: &GenerateRequest,
@@ -4570,5 +4584,7 @@ mod tests {
             &[],
             true
         ));
+        // An emptied saved prompt matches nothing: a failed copy may have left its state half overwritten
+        assert!(!NemoChonkEngine::prefix_matches(&[], &[], true, &[1, 2, 3], &[], true));
     }
 }

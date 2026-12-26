@@ -9,7 +9,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -361,7 +361,8 @@ struct WorkerJob {
 struct WorkerHandle {
     device: i32,
     tx: mpsc::SyncSender<WorkerJob>,
-    alive: Arc<AtomicBool>,
+    /// False while the GPU has not recovered from a failed request, gone once the worker has crashed.
+    gpu_ok: Weak<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
     last_prefix_hash: Arc<Mutex<u64>>,
     load_time_s: f64,
@@ -370,6 +371,10 @@ struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    fn can_serve(&self) -> bool {
+        self.gpu_ok.upgrade().is_some_and(|ok| ok.load(Ordering::Acquire))
+    }
+
     /// Queues a request. If the worker cannot take it, returns the error reply for the client.
     fn enqueue(
         &self,
@@ -561,10 +566,11 @@ struct ServerState {
 
 impl ServerState {
     fn select_worker(&self, affinity_hash: u64) -> Option<&WorkerHandle> {
+        // Not `can_serve`: after a failure, only the next request can show that the GPU works again.
         let alive: Vec<&WorkerHandle> = self
             .workers
             .iter()
-            .filter(|w| w.alive.load(Ordering::Acquire))
+            .filter(|w| w.gpu_ok.strong_count() > 0)
             .collect();
         if alive.is_empty() {
             return None;
@@ -601,7 +607,7 @@ async fn handle_request(
         let alive_count = state
             .workers
             .iter()
-            .filter(|w| w.alive.load(Ordering::Acquire))
+            .filter(|w| w.can_serve())
             .count();
         let status = if alive_count == state.workers.len() && alive_count > 0 {
             StatusCode::OK
@@ -1020,21 +1026,14 @@ async fn main() {
         };
         let (worker_tx, worker_rx) = mpsc::sync_channel::<WorkerJob>(args.max_queue);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(f64, usize, usize, bool), String>>();
-        let alive = Arc::new(AtomicBool::new(false));
-        let alive_w = Arc::clone(&alive);
+        let worker_gpu_ok = Arc::new(AtomicBool::new(true));
+        let gpu_ok = Arc::downgrade(&worker_gpu_ok);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let last_prefix_hash = Arc::new(Mutex::new(0u64));
 
         std::thread::Builder::new()
             .name(format!("nemochonk-gpu-worker-{dev_id}"))
             .spawn(move || {
-                struct AliveGuard(Arc<AtomicBool>);
-                impl Drop for AliveGuard {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _guard = AliveGuard(Arc::clone(&alive_w));
                 let ctx = match Context::new(ecfg.device) {
                     Ok(c) => c,
                     Err(e) => {
@@ -1049,35 +1048,46 @@ async fn main() {
                         return;
                     }
                 };
-                alive_w.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok((
                     engine.load_time_s,
                     engine.footprint.total_vram_bytes,
                     engine.measured_vram_bytes,
                     engine.embeddings_on_gpu,
                 )));
+                // Declared after `engine`, so that a panic drops it before the engine starts to free its memory.
+                let gpu_ok = worker_gpu_ok;
                 while let Ok(job) = worker_rx.recv() {
-                    let res = if let Some(stx) = &job.stream_tx {
-                        let r = engine.generate(&job.req, |tok| {
-                            stx.blocking_send(StreamEvent::Token(tok)).is_ok()
-                        });
-                        let _ = stx.blocking_send(StreamEvent::Done(r));
-                        None
+                    // If the GPU did not recover from the last failure, it may have by now.
+                    let ready = if gpu_ok.load(Ordering::Acquire) { Ok(()) } else { engine.clean_up() };
+                    let res = ready.and_then(|()| {
+                        engine.generate(&job.req, |tok| {
+                            job.stream_tx
+                                .as_ref()
+                                .is_none_or(|stx| stx.blocking_send(StreamEvent::Token(tok)).is_ok())
+                        })
+                    });
+                    if let Err(e) = &res {
+                        eprintln!("request failed: {e}");
+                    }
+                    // Before the reply, so that a client who saw the error can trust /health.
+                    gpu_ok.store(res.is_ok() || engine.clean_up().is_ok(), Ordering::Release);
+                    if let Some(stx) = job.stream_tx {
+                        let _ = stx.blocking_send(StreamEvent::Done(res));
+                        job.in_flight.fetch_sub(1, Ordering::AcqRel);
                     } else {
-                        Some(engine.generate(&job.req, |_| true))
-                    };
-                    job.in_flight.fetch_sub(1, Ordering::AcqRel);
-                    if let (Some(rep), Some(r)) = (job.reply, res) {
-                        let _ = rep.send(r);
+                        job.in_flight.fetch_sub(1, Ordering::AcqRel);
+                        if let Some(rep) = job.reply {
+                            let _ = rep.send(res);
+                        }
                     }
                 }
             })
             .expect("spawn nemochonk gpu worker");
-        pending_workers.push((dev_id, worker_tx, alive, in_flight, last_prefix_hash, ready_rx));
+        pending_workers.push((dev_id, worker_tx, gpu_ok, in_flight, last_prefix_hash, ready_rx));
     }
 
     let mut workers = Vec::with_capacity(pending_workers.len());
-    for (dev_id, tx, alive, in_flight, last_prefix_hash, ready_rx) in pending_workers {
+    for (dev_id, tx, gpu_ok, in_flight, last_prefix_hash, ready_rx) in pending_workers {
         let (load_time_s, est_vram_bytes, measured_vram_bytes, embeddings_on_gpu) =
             or_exit(ready_rx.recv().unwrap_or_else(|_| {
                 Err(format!("GPU {dev_id} engine worker exited during startup"))
@@ -1095,7 +1105,7 @@ async fn main() {
         workers.push(WorkerHandle {
             device: dev_id,
             tx,
-            alive,
+            gpu_ok,
             in_flight,
             last_prefix_hash,
             load_time_s,
@@ -1141,6 +1151,39 @@ mod tests {
         assert!(a.load_vision);
         assert!(a.load_mtp);
         assert_eq!(a.max_context, 1_048_576);
+    }
+
+    #[test]
+    fn a_worker_whose_gpu_failed_cannot_serve_but_still_gets_requests() {
+        let gpu_ok = Arc::new(AtomicBool::new(true));
+        let worker = WorkerHandle {
+            device: 0,
+            tx: mpsc::sync_channel(1).0,
+            gpu_ok: Arc::downgrade(&gpu_ok),
+            in_flight: Arc::default(),
+            last_prefix_hash: Arc::default(),
+            load_time_s: 0.0,
+            measured_vram_bytes: 0,
+            embeddings_on_gpu: true,
+        };
+        let state = ServerState {
+            model_name: String::new(),
+            precision: String::new(),
+            max_context: 1,
+            vision_patch_size: 14,
+            vision_merge_size: 2,
+            vision_max_image_size: 1540,
+            tokenizer: TekkenTokenizer::synthetic_ascii(),
+            default_thinking_answer_reserve: None,
+            workers: vec![worker],
+        };
+        assert!(state.workers[0].can_serve() && state.select_worker(0).is_some());
+
+        gpu_ok.store(false, Ordering::Release);
+        assert!(!state.workers[0].can_serve() && state.select_worker(0).is_some());
+
+        drop(gpu_ok); // the worker crashed
+        assert!(!state.workers[0].can_serve() && state.select_worker(0).is_none());
     }
 
     #[test]
